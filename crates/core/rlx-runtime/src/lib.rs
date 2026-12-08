@@ -158,6 +158,43 @@ pub fn with_param_sharing_scope<R>(label: &str, f: impl FnOnce() -> R) -> R {
     out
 }
 
+/// Opaque backend-owned GPU input handle exported from an executable (see
+/// [`CompiledGraph::export_gpu_handle`]) so another executable compiled inside
+/// [`with_shared_gpu_handles`] can alias the same device memory without
+/// duplicating the allocation.
+#[derive(Clone)]
+pub struct SharedGpuHandle(pub std::sync::Arc<dyn std::any::Any + Send + Sync>);
+
+/// Compile `f` with `handles` available as shared GPU-resident input slots.
+pub fn with_shared_gpu_handles<R>(
+    handles: &[(&str, SharedGpuHandle)],
+    f: impl FnOnce() -> R,
+) -> R {
+    let _section = scope_section::enter();
+    #[cfg(all(feature = "metal", target_vendor = "apple", not(target_os = "watchos")))]
+    {
+        struct Restore(std::collections::HashMap<String, rlx_metal::op_registry::SharedInputHandle>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                rlx_metal::op_registry::swap_shared_input_handles(std::mem::take(&mut self.0));
+            }
+        }
+        let mut map = std::collections::HashMap::new();
+        for (name, h) in handles {
+            if let Some(mh) = h.0.downcast_ref::<rlx_metal::op_registry::SharedInputHandle>() {
+                map.insert((*name).to_string(), mh.clone());
+            }
+        }
+        let _restore = Restore(rlx_metal::op_registry::swap_shared_input_handles(map));
+        f()
+    }
+    #[cfg(not(all(feature = "metal", target_vendor = "apple", not(target_os = "watchos"))))]
+    {
+        let _ = handles;
+        f()
+    }
+}
+
 /// Run `f` with strict f32 matmuls where a backend's default trades precision
 /// for speed: CUDA's TF32 tensor cores (as `RLX_CUDA_NO_TF32=1` would, for
 /// `f`'s duration). For a computation whose result is a discrete decision on

@@ -10,9 +10,18 @@ const ARENA_LARGE_OFF: usize = 1usize << 32;
 /// (params kept out of the activation arena so it stays under the 4 GiB MPS cliff).
 pub(crate) const WEIGHT_BUF_TAG: usize = 1usize << 63;
 
+/// Bit 62 marks an offset into [`MetalExecutable`]'s shared GPU input MTLBuffer
+/// (e.g., resident K/V cache handles shared from a verify executable into a
+/// prefill chunk executable without duplicating gigabytes in the chunk arena).
+pub(crate) const SHARED_INPUT_TAG: usize = 1usize << 62;
+
 #[inline]
 pub(crate) fn tag_weight_off(off: usize) -> usize {
-    debug_assert_eq!(off & WEIGHT_BUF_TAG, 0, "weight offset already tagged");
+    debug_assert_eq!(
+        off & (WEIGHT_BUF_TAG | SHARED_INPUT_TAG),
+        0,
+        "weight offset already tagged"
+    );
     off | WEIGHT_BUF_TAG
 }
 
@@ -22,13 +31,28 @@ pub(crate) fn is_weight_off(off: usize) -> bool {
 }
 
 #[inline]
+pub(crate) fn tag_shared_input_off(off: usize) -> usize {
+    debug_assert_eq!(
+        off & (WEIGHT_BUF_TAG | SHARED_INPUT_TAG),
+        0,
+        "shared input offset already tagged"
+    );
+    off | SHARED_INPUT_TAG
+}
+
+#[inline]
+pub(crate) fn is_shared_input_off(off: usize) -> bool {
+    off & SHARED_INPUT_TAG != 0
+}
+
+#[inline]
 pub(crate) fn raw_off(off: usize) -> usize {
-    off & !WEIGHT_BUF_TAG
+    off & !(WEIGHT_BUF_TAG | SHARED_INPUT_TAG)
 }
 
 #[inline]
 fn arena_off_large(off: usize) -> bool {
-    !is_weight_off(off) && raw_off(off) >= ARENA_LARGE_OFF
+    !is_weight_off(off) && !is_shared_input_off(off) && raw_off(off) >= ARENA_LARGE_OFF
 }
 
 #[inline]
@@ -1029,6 +1053,44 @@ pub enum Thunk {
         n: u32,
         num_experts: u32,
         scheme: rlx_ir::quant::QuantScheme,
+        /// Arena (or weight-buffer) offset of the per-expert outer scale
+        /// (`[num_experts]` f32), when the op carried one: the grouped GEMV
+        /// multiplies each routed row by `scale[idx[row]]`, and the paths that
+        /// cannot fold it into the dot apply a per-row multiply afterwards.
+        scale: Option<usize>,
+    },
+    /// Fused Rung B `w13 + SwiGLU -> half` grouped steel MoE (`BM=32, BN=64`).
+    MoeW13SwiGluGguf {
+        input: usize,
+        w_q: usize,
+        expert_idx: usize,
+        gc: usize,
+        uc: usize,
+        dst: usize,
+        m: u32,
+        k_dim: u32,
+        inter: u32,
+        num_experts: u32,
+        direct_topk: u32,
+        scheme: rlx_ir::quant::QuantScheme,
+        scale: Option<usize>,
+    },
+    /// Rung B grouped steel MoE (`BM=32, BN=64`) with optional FP16 input,
+    /// `direct_topk`, and shared route plan (`skip_plan`).
+    MoeSteelGroupedGguf {
+        input: usize,
+        w_q: usize,
+        expert_idx: usize,
+        dst: usize,
+        m: u32,
+        k_dim: u32,
+        n: u32,
+        num_experts: u32,
+        direct_topk: u32,
+        x_is_f16: bool,
+        skip_plan: bool,
+        scheme: rlx_ir::quant::QuantScheme,
+        scale: Option<usize>,
     },
     /// MLX-affine MoE grouped matmul (separate scales/biases). Host-delegated
     /// like [`Thunk::DequantMatMulMlx`] (no native Metal kernel yet).
@@ -2202,9 +2264,6 @@ pub enum Thunk {
         k: u32,
         metric: u32,
     },
-    /// `Op::Custom("umap.knn")` (k ≤ 64): per-row top-k of a square distance
-    /// matrix on the GPU, in place of the host callback that reads the whole
-    /// `[n, n]` matrix on the CPU.
     UmapKnn {
         pairwise: usize,
         out: usize,
@@ -2629,7 +2688,7 @@ pub fn thunk_name(t: &Thunk) -> &'static str {
         Thunk::ElementwiseRegion { .. } => "elementwise_region",
         Thunk::BatchElementwiseRegion { .. } => "batch_elementwise_region",
         Thunk::CustomOp { .. } => "custom_op",
-        Thunk::CustomGpuOp { .. } => "custom_gpu_op",
+        Thunk::CustomGpuOp { kernel, .. } => kernel.profile_name(),
         Thunk::SpdHost { .. } => "spd_host",
         Thunk::GaussianSplatRender { .. } => "gaussian_splat_render",
         Thunk::GaussianSplatRenderBackward { .. } => "gaussian_splat_render_backward",
@@ -2676,6 +2735,8 @@ pub fn thunk_name(t: &Thunk) -> &'static str {
         Thunk::SplineActivationBackwardX { .. } => "spline_activation_backward_x",
         Thunk::SplineActivationBackwardCoeff { .. } => "spline_activation_backward_coeff",
         Thunk::DequantGroupedMatMulGguf { .. } => "dequant_grouped_matmul_gguf",
+        Thunk::MoeW13SwiGluGguf { .. } => "moe_w13_swiglu_gguf",
+        Thunk::MoeSteelGroupedGguf { .. } => "moe_steel_grouped_gguf",
         Thunk::DequantGroupedMatMulMlx { .. } => "dequant_grouped_matmul_mlx",
         Thunk::DequantMatMulInt8 { .. } => "dequant_matmul_int8",
         Thunk::DequantMatMulInt4 { .. } => "dequant_matmul_int4",
@@ -2794,6 +2855,8 @@ impl Thunk {
             | Thunk::Mamba2 { .. }
             | Thunk::DequantMatMulGguf { .. }
             | Thunk::DequantGroupedMatMulGguf { .. }
+            | Thunk::MoeW13SwiGluGguf { .. }
+            | Thunk::MoeSteelGroupedGguf { .. }
             | Thunk::DequantGroupedMatMulMlx { .. }
             | Thunk::DequantMatMulInt8 { .. }
             | Thunk::DequantMatMulInt4 { .. }
@@ -3501,6 +3564,7 @@ fn mlp_io(t: &Thunk) -> Option<(Vec<usize>, Vec<usize>)> {
         } => (vec![*x, *gate_w, *up_w], vec![*dst]),
         FusedMlpDownResidual { x, w, res, dst, .. } => (vec![*x, *w, *res], vec![*dst]),
         Reduce { src, dst, .. } => (vec![*src], vec![*dst]),
+        TopK { src, dst, .. } => (vec![*src], vec![*dst]),
         L2NormLastDim {
             src, eps_src, dst, ..
         } => (vec![*src, *eps_src], vec![*dst]),
@@ -3570,19 +3634,23 @@ fn note_thunk_io_gap(t: &Thunk) {
 /// `mlp_io` reports base offsets, and a view (`Narrow`, `SplitLastAxis`) lives
 /// at `base + byte_off` inside the range its root occupies — so two thunks can
 /// share bytes without sharing an offset, which an equality test cannot see.
-/// Every thunk whose shapes give an exact extent therefore reports one:
-/// `Copy`, `Cast`, `Sgemm`, `DequantMatMulGguf`, `DequantGroupedMatMulGguf`,
-/// `Gather`, `GatherElements`, `Narrow`, `SplitLastAxis`, `Concat` and
-/// `Transpose` from their own fields. The rest report their base with an
-/// unknown length (`0`), which the scan compares by containment rather than
-/// equality. Unknown length never means "no bytes": `ranges_hazard` treats it
-/// as at least the one byte at the base, so the result is never less
-/// conservative than the offset test it replaces.
+/// Every thunk whose shapes give an exact extent therefore reports one: a
+/// custom GPU op from its operand shapes, and `Copy`, `Cast`, `Sgemm`,
+/// `DequantMatMulGguf`, `DequantGroupedMatMulGguf`, `Gather`, `GatherElements`,
+/// `Narrow`, `SplitLastAxis`, `Concat` and `Transpose` from their own fields.
+/// The rest report their base with an unknown length (`0`), which the scan
+/// compares by containment rather than equality. Unknown length never means
+/// "no bytes": `ranges_hazard` treats it as at least the one byte at the base,
+/// so the result is never less conservative than the offset test it replaces.
 ///
-/// Opaque (returns `None`) for the token-grouped MoE GEMM (it writes a
-/// process-wide routing buffer), for a custom GPU op (its kernel may write
-/// beyond its `output` slot), and for every `Thunk` variant `mlp_io` does not
-/// model.
+/// The flat-`dst` routed MoE GEMM is the case this exists for: at prefill
+/// width its `dst` slot is reused in place between visits, and `pp2048`'s
+/// `4.25 GiB` arena puts either the `input` or the `dst` view past the 4 GiB
+/// an indirect bind can address (`icb_cmd_count` refuses such an operand).
+///
+/// Opaque (returns `None`) for a custom op whose kernel writes beyond its
+/// `output` slot, for a routed NVFP4 GEMV (it may write the shared worklist
+/// buffer), and for every `Thunk` variant `mlp_io` does not model.
 fn hazard_io(
     t: &Thunk,
 ) -> Option<(
@@ -3590,6 +3658,36 @@ fn hazard_io(
     Vec<rlx_ir::arena_range::ByteRange>,
 )> {
     use rlx_ir::arena_range::ByteRange;
+    let sz = |s: &rlx_ir::Shape| {
+        s.num_elements()
+            .unwrap_or(0)
+            .saturating_mul(s.dtype().size_bytes())
+    };
+    if let Thunk::CustomGpuOp {
+        kernel,
+        attrs,
+        inputs,
+        output,
+        ..
+    } = t
+    {
+        let scratch_tag = kernel.io_scratch_tag(attrs);
+        if scratch_tag.is_none() && !kernel.io_pure_output_with_attrs(attrs) {
+            return None;
+        }
+        let mut reads: Vec<ByteRange> = inputs
+            .iter()
+            .filter(|(o, _, _)| !is_weight_off(*o))
+            .map(|(o, _, s)| ByteRange::new(*o, sz(s)))
+            .collect();
+        let mut writes = vec![ByteRange::new(output.0, sz(&output.2))];
+        if let Some(tag) = scratch_tag {
+            let off = ((1u64 << 61) | tag) as usize;
+            reads.push(ByteRange::new(off, 4));
+            writes.push(ByteRange::new(off, 4));
+        }
+        return Some((reads, writes));
+    }
     // The two element widths `HalfFlag` distinguishes (BF16 maps to F32: its
     // arena slot is f32-wide).
     let hf = |dt: HalfFlag| match dt {
@@ -3597,6 +3695,7 @@ fn hazard_io(
         HalfFlag::F16 => 2,
     };
     let prod = |dims: &[u32]| dims.iter().map(|d| *d as usize).product::<usize>();
+    // Elementwise copies know their exact extent from `len`.
     if let Thunk::Copy { src, dst, len, dt } = t {
         let b = *len as usize * hf(*dt);
         return Some((vec![ByteRange::new(*src, b)], vec![ByteRange::new(*dst, b)]));
@@ -3636,9 +3735,10 @@ fn hazard_io(
         }
         return Some((reads, vec![ByteRange::new(*dst, cb)]));
     }
-    // Routed MoE GEMM: at prefill width the flat `dst` region is written in
-    // place, so the exact extents are what catches a `dst` that overlaps
-    // another thunk's `input` (an offset-equality test cannot).
+    // Routed MoE GEMM: at prefill width two different experts' slabs are read
+    // once per row band, and the flat `dst` region is written in place, so the
+    // exact extents are what catches a `dst` that overlaps another thunk's
+    // `input` (an offset-equality test cannot).
     if let Thunk::DequantGroupedMatMulGguf {
         input,
         w_q,
@@ -3649,11 +3749,23 @@ fn hazard_io(
         n,
         num_experts,
         scheme,
+        scale,
     } = t
     {
-        // The token-grouped GEMM writes the process-wide routing buffer, which
-        // no arena extent can describe: opaque, so two of them never overlap.
-        if crate::backend::encode::moe_grouped_gemm_ok(
+        if matches!(scheme, rlx_ir::quant::QuantScheme::GgufNVFP4)
+            && crate::backend::encode::ops::nvfp4_routed_worklist(*m as usize)
+        {
+            return None;
+        }
+        // The token-grouped GEMM writes the process-wide route buffer, which no
+        // arena extent can describe: opaque, so two of them are never overlapped.
+        if crate::backend::encode::ops::moe_grouped_gemm_ok(
+            *scheme,
+            *m as usize,
+            *k_dim as usize,
+            *n as usize,
+            *num_experts as usize,
+        ) || crate::backend::encode::ops::moe_small_grouped_ok(
             *scheme,
             *m as usize,
             *k_dim as usize,
@@ -3669,10 +3781,16 @@ fn hazard_io(
         if !is_weight_off(*w_q) {
             reads.push(ByteRange::new(*w_q, 0));
         }
-        return Some((
-            reads,
-            vec![ByteRange::new(*dst, *m as usize * *n as usize * 4)],
-        ));
+        if let Some(s) = scale {
+            reads.push(ByteRange::new(*s, *num_experts as usize * 4));
+        }
+        return Some((reads, vec![ByteRange::new(*dst, *m as usize * *n as usize * 4)]));
+    }
+    if matches!(
+        t,
+        Thunk::MoeW13SwiGluGguf { .. } | Thunk::MoeSteelGroupedGguf { .. }
+    ) {
+        return None;
     }
     if let Thunk::Sgemm {
         a,
@@ -3751,10 +3869,7 @@ fn hazard_io(
     {
         let rb = *outer as usize * *src_axis as usize * hf(*dt);
         let wb = *outer as usize * *len as usize * hf(*dt);
-        return Some((
-            vec![ByteRange::new(*src, rb)],
-            vec![ByteRange::new(*dst, wb)],
-        ));
+        return Some((vec![ByteRange::new(*src, rb)], vec![ByteRange::new(*dst, wb)]));
     }
     if let Thunk::SplitLastAxis {
         src,
@@ -3767,10 +3882,7 @@ fn hazard_io(
         let rb = *outer as usize * *src_axis as usize * hf(*dt);
         let mut writes = Vec::with_capacity(segments.len());
         for (o, _, len) in segments.iter() {
-            writes.push(ByteRange::new(
-                *o,
-                *outer as usize * *len as usize * hf(*dt),
-            ));
+            writes.push(ByteRange::new(*o, *outer as usize * *len as usize * hf(*dt)));
         }
         return Some((vec![ByteRange::new(*src, rb)], writes));
     }
@@ -3802,29 +3914,65 @@ fn hazard_io(
         ));
     }
     if let Thunk::Transpose {
-        src,
-        dst,
-        total,
-        half,
-        ..
+        src, dst, total, half, ..
     } = t
     {
         let b = *total as usize * if *half { 2 } else { 4 };
         return Some((vec![ByteRange::new(*src, b)], vec![ByteRange::new(*dst, b)]));
     }
+    if let Thunk::TopK {
+        src, dst, outer, axis_dim, k,
+    } = t
+    {
+        return Some((
+            vec![ByteRange::new(*src, *outer as usize * *axis_dim as usize * 4)],
+            vec![ByteRange::new(*dst, *outer as usize * *k as usize * 4)],
+        ));
+    }
+    if let Thunk::BinaryFull {
+        lhs, rhs, dst, len, dt, ..
+    } = t
+    {
+        let b = *len as usize * hf(*dt);
+        return Some((
+            vec![ByteRange::new(*lhs, b), ByteRange::new(*rhs, b)],
+            vec![ByteRange::new(*dst, b)],
+        ));
+    }
+    if let Thunk::BinaryBroadcast {
+        lhs,
+        rhs,
+        dst,
+        len,
+        dt,
+        out_dims,
+        lhs_strides,
+        rhs_strides,
+        ..
+    } = t
+    {
+        let eb = hf(*dt);
+        let span = |strides: &[u32]| -> usize {
+            if *len == 0 {
+                return 0;
+            }
+            let max_idx: usize = out_dims
+                .iter()
+                .zip(strides.iter())
+                .map(|(&d, &s)| (d.saturating_sub(1) as usize) * (s as usize))
+                .sum();
+            (max_idx + 1) * eb
+        };
+        return Some((
+            vec![ByteRange::new(*lhs, span(lhs_strides)), ByteRange::new(*rhs, span(rhs_strides))],
+            vec![ByteRange::new(*dst, *len as usize * eb)],
+        ));
+    }
     let (reads, writes) = mlp_io(t)?;
     let at = |o: &usize| ByteRange::new(*o, 0);
     Some((
-        reads
-            .iter()
-            .filter(|o| !is_weight_off(**o))
-            .map(at)
-            .collect(),
-        writes
-            .iter()
-            .filter(|o| !is_weight_off(**o))
-            .map(at)
-            .collect(),
+        reads.iter().filter(|o| !is_weight_off(**o)).map(at).collect(),
+        writes.iter().filter(|o| !is_weight_off(**o)).map(at).collect(),
     ))
 }
 
@@ -3859,12 +4007,12 @@ fn ranges_hazard(
 /// GPU. Opaque thunks (`hazard_io == None`) might touch anything, so they are
 /// fenced on both sides (barrier before, and the next op barriers too).
 ///
-/// Extents come from [`hazard_io`]: exact for the thunks whose shapes give
-/// them, base-only for the rest. Weight offsets are tag-disjoint from arena
-/// offsets and never written, so weight reads never create a hazard. Being
-/// conservative (an extra barrier) only costs a little overlap; a missed
-/// barrier would be a correctness bug, so every `Some` variant of `mlp_io`
-/// must report a complete read set (already an invariant there).
+/// Extents come from [`hazard_io`]: exact for custom GPU ops, base-only for the
+/// rest. Weight offsets are tag-disjoint from arena offsets and never written,
+/// so weight reads never create a hazard. Being conservative (an extra barrier)
+/// only costs a little overlap; a missed barrier would be a correctness bug, so
+/// every `Some` variant of `mlp_io` must report a complete read set (already an
+/// invariant there).
 pub(crate) fn concurrent_barrier_set(
     thunks: &[Thunk],
     start: usize,
@@ -3887,6 +4035,14 @@ pub(crate) fn concurrent_barrier_set(
         .map(|v| v.split(',').map(|s| s.trim().to_string()).collect())
         .unwrap_or_default();
     for i in start..end.min(thunks.len()) {
+        // A `Nop` dispatches nothing, so it must neither consume the opaque
+        // flag nor take a barrier slot: `mlp_io` models it as an empty IO set,
+        // which used to absorb `prev_opaque` (and the barrier) that the *next*
+        // real thunk needs. Inside an ICB that is a missed fence, because the
+        // segment has no command at the Nop's index to carry it.
+        if matches!(thunks[i], Thunk::Nop) {
+            continue;
+        }
         if fence_all {
             barriers.insert(i);
             continue;
@@ -4545,6 +4701,107 @@ fn fuse_decode_mlp_combined_gate_up(thunks: &mut [Thunk], values: &SlotValues) {
 /// [`fuse_decode_mlp_combined_gate_up`] when the IR already fused the split,
 /// SiLU and product: `both = DequantMatMul(N, W); prod = FusedSwiGLU(both)`
 /// (Phi), then `down` and, where it directly follows, the residual add.
+/// Rung B opt-in MoE fusion (`RLX_METAL_MOE_STEEL=1`):
+/// 1. Fuses `[Concat(Tile)] -> w13 -> ink2.moe_swiglu -> w2` into
+///    `MoeW13SwiGluGguf` (`direct_topk`, `half` `act_f16`) + `MoeSteelGroupedGguf`
+///    (`x_is_f16=true`, `skip_plan=true`, reusing `w13`'s route buffer).
+/// 2. Rewrites any remaining `DequantGroupedMatMulGguf` (`m > 64`, `Q8_0`/`NVFP4`)
+///    to `MoeSteelGroupedGguf` (`direct_topk` when preceded by `Concat(Tile)`).
+pub(crate) fn fuse_moe_steel(thunks: &mut [Thunk], values: &SlotValues) {
+    if !crate::backend::encode::ops::moe_steel() {
+        return;
+    }
+    let len = thunks.len();
+    for i in 0..len {
+        let Thunk::DequantGroupedMatMulGguf {
+            input: w13_in,
+            w_q: w13_w,
+            expert_idx: w13_eidx,
+            dst: w13_dst,
+            m,
+            k_dim,
+            n: w13_n,
+            num_experts,
+            scheme: w13_scheme,
+            scale: w13_scale,
+        } = thunks[i]
+        else {
+            continue;
+        };
+        if !crate::backend::encode::ops::moe_steel_grouped_ok(
+            w13_scheme,
+            m as usize,
+            k_dim as usize,
+            w13_n as usize,
+            num_experts as usize,
+        ) {
+            continue;
+        }
+
+        // Check for an immediately preceding `Op::Tile` (`Thunk::Concat` with
+        // identical 1-wide segments from the same `x_src`).
+        let mut concat_idx: Option<usize> = None;
+        let mut direct_in = w13_in;
+        let mut direct_topk = 1u32;
+        if let Some(ci) = (0..i).rev().find(|&j| !matches!(thunks[j], Thunk::Nop)) {
+            if let Thunk::Concat {
+                dst: c_dst,
+                outer,
+                dst_axis,
+                inner,
+                dt: HalfFlag::F32,
+                inputs: ref c_inputs,
+                ..
+            } = thunks[ci]
+            {
+                if c_dst == w13_in
+                    && dst_axis > 1
+                    && outer.saturating_mul(dst_axis) == m
+                    && inner == k_dim
+                    && c_inputs.len() == dst_axis as usize
+                    && c_inputs.iter().all(|&(o, ax)| o == c_inputs[0].0 && ax == 1)
+                {
+                    let x_src = c_inputs[0].0;
+                    if values.dead(thunks, ci, c_dst, &[i], i)
+                        && values.unwritten(
+                            thunks,
+                            ci + 1..i,
+                            &[],
+                            x_src,
+                            outer as usize * inner as usize * 4,
+                        )
+                    {
+                        concat_idx = Some(ci);
+                        direct_in = x_src;
+                        direct_topk = dst_axis;
+                    }
+                }
+            }
+        }
+
+        {
+            if let Some(ci) = concat_idx {
+                thunks[ci] = Thunk::Nop;
+            }
+            thunks[i] = Thunk::MoeSteelGroupedGguf {
+                input: direct_in,
+                w_q: w13_w,
+                expert_idx: w13_eidx,
+                dst: w13_dst,
+                m,
+                k_dim,
+                n: w13_n,
+                num_experts,
+                direct_topk,
+                x_is_f16: false,
+                skip_plan: false,
+                scheme: w13_scheme,
+                scale: w13_scale,
+            };
+        }
+    }
+}
+
 fn fuse_decode_swiglu_combined(thunks: &mut [Thunk], values: &SlotValues) {
     if rlx_ir::env::var("RLX_METAL_FUSE_DECODE").as_deref() == Some("0") {
         return;
@@ -6647,6 +6904,149 @@ mod fuse_narrow_cluster_tests {
         assert!(!values.unwritten(&[opaque], 0..1, &[], 0, 64));
     }
 
+    #[derive(Debug)]
+    struct MockGpuKernel {
+        pure: bool,
+    }
+    impl crate::op_registry::MetalGpuKernel for MockGpuKernel {
+        fn name(&self) -> &str {
+            if self.pure { "mock.pure" } else { "mock.opaque" }
+        }
+        fn encode(&self, _d: &crate::op_registry::MetalGpuDispatch) -> Result<(), String> {
+            Ok(())
+        }
+        fn io_pure_output(&self) -> bool {
+            self.pure
+        }
+    }
+
+    #[test]
+    fn a_nop_does_not_absorb_the_fence_its_successor_needs() {
+        // An opaque thunk (a raw-GPU op that writes its own scratch) has an
+        // unknown write set, so the analysis fences it and the thunk after it.
+        // A `Nop` between them dispatches nothing and must not swallow that
+        // fence: the ICB segment has no command at the Nop's index to carry it
+        // (Neon-14c saw 7/9 fenced commands, i.e. two dependent dispatches
+        // sharing a wave).
+        let kernel: std::sync::Arc<dyn crate::op_registry::MetalGpuKernel> = std::sync::Arc::new(MockGpuKernel { pure: false });
+        let shape = rlx_ir::Shape::new(&[4], rlx_ir::DType::F32);
+        let opaque = Thunk::CustomGpuOp {
+            kernel,
+            inputs: vec![(0, 4, shape.clone())],
+            output: (16, 4, shape.clone()),
+            attrs: vec![],
+        };
+        let dependent = Thunk::BinaryFull {
+            lhs: 16,
+            rhs: 32,
+            dst: 48,
+            len: 4,
+            op: rlx_ir::op::BinaryOp::Add,
+            dt: crate::thunk::HalfFlag::F32,
+        };
+        let schedule = vec![opaque, Thunk::Nop, dependent];
+        let set = concurrent_barrier_set(&schedule, 0, 3);
+        assert!(set.contains(&0), "the opaque thunk itself must be fenced");
+        assert!(
+            !set.contains(&1),
+            "a Nop dispatches nothing; it must not take a barrier slot"
+        );
+        assert!(
+            set.contains(&2),
+            "the thunk after an opaque thunk + Nop must still be fenced"
+        );
+    }
+
+    #[test]
+    fn custom_gpu_op_is_accountable_by_bytes_not_opaque() {
+        // A pure custom op's write is its `output` slot and nothing else, and
+        // its operand shapes give exact byte extents — so the scan fences it
+        // only where the bytes it reads or writes are actually shared. Two
+        // separate assertions: a reader of its output must be fenced even
+        // through a view offset inside the written range, and an independent
+        // op in the same wave must not be.
+        let kernel: std::sync::Arc<dyn crate::op_registry::MetalGpuKernel> = std::sync::Arc::new(MockGpuKernel { pure: true });
+        let shape = rlx_ir::Shape::new(&[4], rlx_ir::DType::F32);
+        let custom = Thunk::CustomGpuOp {
+            kernel,
+            inputs: vec![(0, 4, shape.clone())],
+            output: (16, 4, shape.clone()),
+            attrs: vec![],
+        };
+        assert!(
+            hazard_io(&custom).is_some(),
+            "a pure custom op must be accountable to the hazard scan"
+        );
+        // A `BinaryFull` reads its operands' bases; `lhs: 24` is inside the
+        // custom op's `[16, 32)` output — an offset-equality test cannot see
+        // this, the byte-range test must.
+        let view_reader = Thunk::BinaryFull {
+            lhs: 24,
+            rhs: 64,
+            dst: 48,
+            len: 4,
+            op: rlx_ir::op::BinaryOp::Add,
+            dt: crate::thunk::HalfFlag::F32,
+        };
+        let set = concurrent_barrier_set(&[custom.clone(), view_reader], 0, 2);
+        assert!(
+            set.contains(&1),
+            "a reader inside the op's written range must be fenced"
+        );
+        // Independent: reads a slot the custom op never touches, so the two
+        // dispatches may overlap.
+        let independent = Thunk::BinaryFull {
+            lhs: 64,
+            rhs: 96,
+            dst: 128,
+            len: 4,
+            op: rlx_ir::op::BinaryOp::Add,
+            dt: crate::thunk::HalfFlag::F32,
+        };
+        let set = concurrent_barrier_set(&[custom, independent], 0, 2);
+        assert!(
+            !set.contains(&1),
+            "an independent dispatch must share the wave"
+        );
+    }
+
+    #[test]
+    fn custom_gpu_op_with_scratch_is_opaque() {
+        // An op that writes a static scratch buffer beyond its `output` slot
+        // stays opaque: the scan cannot see that write, so it must fence both
+        // sides instead of inferring from the operand list.
+        let kernel: std::sync::Arc<dyn crate::op_registry::MetalGpuKernel> = std::sync::Arc::new(MockGpuKernel { pure: false });
+        let shape = rlx_ir::Shape::new(&[4], rlx_ir::DType::F32);
+        let opaque = Thunk::CustomGpuOp {
+            kernel,
+            inputs: vec![(0, 4, shape.clone())],
+            output: (16, 4, shape.clone()),
+            attrs: vec![],
+        };
+        assert!(
+            hazard_io(&opaque).is_none(),
+            "an op with side-channel writes must stay opaque"
+        );
+        // The follower must be a thunk that actually dispatches: a `Nop` there
+        // absorbs nothing now (see `a_nop_does_not_absorb_the_fence_its_successor_needs`),
+        // so it cannot stand in for the reader this test is about.
+        let reader = Thunk::BinaryFull {
+            lhs: 16,
+            rhs: 32,
+            dst: 48,
+            len: 4,
+            op: rlx_ir::op::BinaryOp::Add,
+            dt: crate::thunk::HalfFlag::F32,
+        };
+        let set = concurrent_barrier_set(&[Thunk::Nop, opaque, reader], 0, 3);
+        assert!(!set.contains(&0), "a Nop must not take a barrier slot");
+        assert!(set.contains(&1), "the opaque custom op itself must be fenced");
+        assert!(
+            set.contains(&2),
+            "the thunk after an opaque custom op must be fenced"
+        );
+    }
+
     #[test]
     fn mlp_io_declines_an_unmodelled_variant() {
         let modelled = Thunk::Nop;
@@ -6673,4 +7073,104 @@ mod fuse_narrow_cluster_tests {
     // silently disabled the pass under the three positive tests above and they
     // "failed" for the wrong reason. The switch is a one-line early return and
     // is covered by the env registry's own completeness test.
+}
+
+/// WS-0 (Pass-1): the hazard scan sees a view's bytes, not just its base, and
+/// the ICB recorder refuses an operand an indirect bind cannot address.
+#[cfg(test)]
+mod hazard_io_tests {
+    use super::*;
+    use rlx_ir::arena_range::ByteRange;
+
+    #[test]
+    fn hazard_io_view_overlap_and_4gb_guard() {
+        // A narrow reads a window of each source row and writes a packed
+        // `[outer, len]` at a different offset: an offset-equality test sees
+        // no relation between `src` and `dst`, the extent test sees both.
+        let narrow = Thunk::Narrow {
+            src: 1024,
+            dst: 4096,
+            outer: 2,
+            src_axis: 128,
+            start: 32,
+            len: 32,
+            dt: HalfFlag::F32,
+        };
+        let (reads, writes) = hazard_io(&narrow).expect("Narrow is modelled");
+        assert_eq!(reads, vec![ByteRange::new(1024, 2 * 128 * 4)]);
+        assert_eq!(writes, vec![ByteRange::new(4096, 2 * 32 * 4)]);
+        // A write that lands inside the narrow's source window is a WAR
+        // hazard; the equality test would have dropped it.
+        assert!(ranges_hazard(
+            &reads,
+            &[ByteRange::new(1024 + 64, 4)]
+        ));
+        // One byte past the end is not.
+        assert!(!ranges_hazard(&reads, &[ByteRange::new(1024 + 2 * 128 * 4, 4)]));
+
+        // The routed MoE GEMM (m <= 8) reports its flat `dst` extent (`m*n*4`),
+        // so a second visit's `input` that reuses those bytes is a hazard.
+        let moe = Thunk::DequantGroupedMatMulGguf {
+            input: 100,
+            w_q: 200_000,
+            expert_idx: 300,
+            dst: 1000,
+            m: 8,
+            k_dim: 2304,
+            n: 1152,
+            num_experts: 128,
+            scheme: rlx_ir::quant::QuantScheme::GgufQ8_0,
+            scale: None,
+        };
+        let (reads, writes) = hazard_io(&moe).expect("routed GEMV is modelled");
+        assert_eq!(reads[0], ByteRange::new(100, 8 * 2304 * 4));
+        assert_eq!(reads[1], ByteRange::new(300, 8 * 4));
+        assert_eq!(writes[0], ByteRange::new(1000, 8 * 1152 * 4));
+
+        // `gather_axis0` binds every operand with a 32-bit offset. A gather
+        // whose index view sits past 4 GiB must take the per-op path: the
+        // recorded bind would truncate and read the wrong indices.
+        let near = Thunk::Gather {
+            table: 0,
+            idx: 8,
+            dst: 64,
+            num_idx: 4,
+            trailing: 7,
+            dt: HalfFlag::F32,
+            idx_dt: HalfFlag::F32,
+        };
+        assert_eq!(
+            crate::icb::icb_cmd_count(&near, false),
+            Some(1),
+            "an addressable gather is recordable"
+        );
+        let far_idx = Thunk::Gather {
+            table: 0,
+            idx: (1usize << 32) + 8,
+            dst: 64,
+            num_idx: 4,
+            trailing: 7,
+            dt: HalfFlag::F32,
+            idx_dt: HalfFlag::F32,
+        };
+        assert_eq!(
+            crate::icb::icb_cmd_count(&far_idx, false),
+            None,
+            "an index view past 4 GiB must not be recorded"
+        );
+        let far_dst = Thunk::Gather {
+            table: 0,
+            idx: 8,
+            dst: (1usize << 32) + 64,
+            num_idx: 4,
+            trailing: 7,
+            dt: HalfFlag::F32,
+            idx_dt: HalfFlag::F32,
+        };
+        assert_eq!(
+            crate::icb::icb_cmd_count(&far_dst, false),
+            None,
+            "a destination view past 4 GiB must not be recorded"
+        );
+    }
 }

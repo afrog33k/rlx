@@ -84,12 +84,12 @@ fn icb_gelu_add_mul_matches_cpu() {
         },
     ];
 
-    let segment = icb::try_compile(&thunks, &buf, &dev.device).expect("ICB compiles");
+    let segment = icb::try_compile(&thunks, &buf, None, &dev.device).expect("ICB compiles");
     assert_eq!(segment.command_count, 3);
 
     let cb = dev.queue.new_command_buffer();
     let enc = cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-    segment.execute_on(enc, &buf);
+    segment.execute_on(enc, &buf, None);
     enc.end_encoding();
     cb.commit();
     cb.wait_until_completed();
@@ -166,12 +166,12 @@ fn icb_copy_and_bias_add_match_cpu() {
         },
     ];
 
-    let segment = icb::try_compile(&thunks, &buf, &dev.device).expect("ICB compiles");
+    let segment = icb::try_compile(&thunks, &buf, None, &dev.device).expect("ICB compiles");
     assert_eq!(segment.command_count, 2);
 
     let cb = dev.queue.new_command_buffer();
     let enc = cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
-    segment.execute_on(enc, &buf);
+    segment.execute_on(enc, &buf, None);
     enc.end_encoding();
     cb.commit();
     cb.wait_until_completed();
@@ -229,12 +229,12 @@ fn icb_refuses_operands_past_4gib() {
     };
     // Two thunks is the minimum run; `compile_segments` splits on
     // compatibility, so a refused thunk yields no segment covering it.
-    let small = icb::compile_segments(&[near.clone(), near], &buf, &dev.device);
+    let small = icb::compile_segments(&[near.clone(), near], &buf, None, &dev.device);
     assert!(
         !small.is_empty(),
         "two addressable narrows must be recorded into a segment"
     );
-    let large = icb::compile_segments(&[far.clone(), far], &buf, &dev.device);
+    let large = icb::compile_segments(&[far.clone(), far], &buf, None, &dev.device);
     assert!(
         large.is_empty(),
         "an operand past 4 GiB must not be recorded into a segment"

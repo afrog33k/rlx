@@ -200,10 +200,22 @@ const GEMV_SMALL_N_OUTPUTS_MAX: usize = 1024;
 
 /// Whether [`metal_sgemm_bufs`] runs an `m × k × n` product with `n < 64` as
 /// `gemv_small_n_f32`. `RLX_METAL_GEMV_SMALL_N=0` restores MPS / the tiled sgemm.
+pub(crate) fn small_k_sgemm(m: usize, k: usize, n: usize) -> bool {
+    let _ = (m, k, n);
+    /* small_k_sgemm disabled: 5 TGs starved 60-core GPU; GQA_ATTN_REL folds m=1 rel_proj instead */
+    false
+}
+
 pub(crate) fn small_n_gemv(m: usize, n: usize) -> bool {
     n < 64
         && m >= 1
         && m * n <= GEMV_SMALL_N_OUTPUTS_MAX
+        && rlx_ir::env::var("RLX_METAL_GEMV_SMALL_N").as_deref() != Some("0")
+}
+
+pub(crate) fn small_n_rows_sgemm(m: usize, n: usize) -> bool {
+    (1..=8).contains(&m)
+        && (64..=256).contains(&n)
         && rlx_ir::env::var("RLX_METAL_GEMV_SMALL_N").as_deref() != Some("0")
 }
 
@@ -244,6 +256,22 @@ pub fn metal_sgemm_bufs(
     // which does not saturate bandwidth. Route to the deterministic K-split kernel
     // (threadgroup reduction, not the atomic-accumulate Simd64SplitK). Mirrors the
     // f16 gate above. `RLX_METAL_GEMV_SPLITK=0` opts out.
+    if small_n_rows_sgemm(m, n) {
+        enc.set_compute_pipeline_state(&kernels().sgemm_small_n_rows);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: n as u64,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+        return;
+    }
     if small_n_gemv(m, n) {
         enc.set_compute_pipeline_state(&kernels().gemv_small_n_f32);
         enc.set_bytes(3, 4, &k_u as *const _ as *const _);
@@ -252,6 +280,22 @@ pub fn metal_sgemm_bufs(
             MTLSize {
                 width: (m * n) as u64,
                 height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+        return;
+    }
+    if small_k_sgemm(m, k, n) {
+        enc.set_compute_pipeline_state(&kernels().sgemm_small_k);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: (n as u64).div_ceil(256),
+                height: (m as u64).div_ceil(24),
                 depth: 1,
             },
             MTLSize {
@@ -366,6 +410,49 @@ pub fn metal_sgemm_bufs(
         return;
     }
     dispatch_sgemm_variant(enc, m, k, n);
+}
+
+pub(crate) fn metal_sgemm_steel_off_bufs(
+    enc: &ComputeCommandEncoderRef,
+    a: &Buffer,
+    a_off: usize,
+    b: &Buffer,
+    b_off: usize,
+    c: &Buffer,
+    c_off: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    let kk = kernels();
+    let a_u = a_off as u64;
+    let b_u = b_off as u64;
+    let c_u = c_off as u64;
+    let m_u = m as u32;
+    let k_u = k as u32;
+    let n_u = n as u32;
+    let _ = c;
+    enc.set_compute_pipeline_state(&kk.sgemm_steel_f32_off);
+    enc.set_buffer(0, Some(a), 0);
+    enc.set_bytes(1, 8, &a_u as *const _ as *const _);
+    enc.set_bytes(2, 8, &b_u as *const _ as *const _);
+    enc.set_bytes(3, 8, &c_u as *const _ as *const _);
+    enc.set_bytes(4, 4, &m_u as *const _ as *const _);
+    enc.set_bytes(5, 4, &k_u as *const _ as *const _);
+    enc.set_bytes(6, 4, &n_u as *const _ as *const _);
+    enc.set_buffer(7, Some(b), 0);
+    enc.dispatch_thread_groups(
+        MTLSize {
+            width: n.div_ceil(32) as u64,
+            height: m.div_ceil(32) as u64,
+            depth: 1,
+        },
+        MTLSize {
+            width: 128,
+            height: 1,
+            depth: 1,
+        },
+    );
 }
 
 pub fn metal_sgemm(
@@ -549,6 +636,61 @@ pub fn metal_sgemm_f16w_bufs(
             depth: 1,
         };
         enc.dispatch_thread_groups(tg_count, tg);
+        return;
+    }
+    if (2..=16).contains(&m)
+        && k.is_multiple_of(32)
+        && n >= 32
+        && n.is_multiple_of(32)
+        && rlx_ir::env::var("RLX_METAL_F16W_MMA").as_deref() != Some("0")
+    {
+        let pipe = if m <= 8 {
+            &kk.sgemm_f16w_mma_m8
+        } else {
+            &kk.sgemm_f16w_mma_m16
+        };
+        enc.set_compute_pipeline_state(pipe);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: (n as u64).div_ceil(32),
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+        return;
+    }
+    if m == 1
+        && n >= 64
+        && n.is_multiple_of(8)
+        && rlx_ir::env::var("RLX_METAL_GEMV_SPLITK").as_deref() != Some("0")
+    {
+        let (tile, pipe, tg) = if n <= 2048 && n.is_multiple_of(16) {
+            (16usize, &kk.gemv_f16w_splitk8_n16_rows, (2u64, 32u64))
+        } else if n <= 4096 && n.is_multiple_of(32) {
+            (32usize, &kk.gemv_f16w_splitk8_n32_rows, (4u64, 32u64))
+        } else if n.is_multiple_of(64) && n.div_ceil(256) < 64 {
+            (64usize, &kk.gemv_f16w_splitk8_n64_rows, (8u64, 64u64))
+        } else {
+            (256usize, &kk.gemv_f16w_splitk8_rows, (32u64, 16u64))
+        };
+        enc.set_compute_pipeline_state(pipe);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: (n as u64).div_ceil(tile as u64),
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: tg.0,
+                height: tg.1,
+                depth: 1,
+            },
+        );
         return;
     }
     // Prefer small-M column kernel for CFG decode (M=2): shares B loads across

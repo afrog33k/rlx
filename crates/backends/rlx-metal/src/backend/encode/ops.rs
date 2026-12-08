@@ -564,6 +564,41 @@ pub(crate) fn encode_gelu_approx_out(
     );
 }
 
+/// The f32 scalar in-place activation kernel `encode_activation` runs for `act`
+/// (its `(device float* data, constant uint& len)` ABI, `len` at buffer 1).
+/// `None` = no plain f32 pipeline for that activation, so an out-of-place form
+/// of it stays per-op.
+///
+/// Mirrors `encode_activation`'s `(_, act)` arms; the ICB arm uses it to record
+/// a scalar `ActivationOut` as `copy_f32` + this kernel.
+pub(crate) fn activation_inplace_f32(
+    k: &crate::kernels::Kernels,
+    act: rlx_ir::op::Activation,
+) -> Option<&crate::kernels::LazyPipeline> {
+    use rlx_ir::op::Activation as A;
+    Some(match act {
+        A::Gelu => &k.gelu_inplace,
+        A::GeluApprox => &k.gelu_approx_inplace,
+        A::Silu => &k.silu_inplace,
+        A::Relu => &k.relu_inplace,
+        A::Sigmoid => &k.sigmoid_inplace,
+        A::Tanh => &k.tanh_inplace,
+        A::Exp => &k.exp_inplace,
+        A::Log => &k.log_inplace,
+        A::Sqrt => &k.sqrt_inplace,
+        A::Rsqrt => &k.rsqrt_inplace,
+        A::Neg => &k.neg_inplace,
+        A::Abs => &k.abs_inplace,
+        A::Sin => &k.sin_inplace,
+        A::Cos => &k.cos_inplace,
+        A::Tan => &k.tan_inplace,
+        A::Atan => &k.atan_inplace,
+        A::Recip => &k.rec_inplace,
+        A::Round => &k.round_inplace,
+        _ => return None,
+    })
+}
+
 pub(crate) fn encode_activation(
     enc: &crate::mtl::ComputeCommandEncoderRef,
     k: &crate::kernels::Kernels,
@@ -1115,6 +1150,172 @@ pub(crate) fn detect_single_axis_broadcast(
         return Some((rows, cols, mid, false));
     }
     None
+}
+
+/// Which `binary_broadcast_*` kernel a thunk runs, from the thunk's own shape.
+///
+/// Both encoders take this branch list and only differ in how they hand the
+/// command to Metal: the per-op path binds with `set_buffer`/`set_bytes` on a
+/// live encoder, the ICB arm with `set_kernel_buffer` and the segment's
+/// constants slice. Keeping the *choice* here is what stops the two from
+/// disagreeing about which kernel/grid a shape gets — the same reason
+/// `gate_down_pipe` is shared.
+///
+/// `Sub`/`Div`/`Pow` are not commutative, and every fast path swaps operands
+/// when the *lhs* is the broadcast side (the kernels compute `a OP b` with
+/// `a = rhs`), so a swapping fast path is taken only when no swap happens or
+/// the op is commutative; otherwise the order-preserving `Rank2`/`General`
+/// kernels run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BroadcastPlan {
+    /// `binary_broadcast_rhs_scalar[_4]`: three arena views + `len` + `op`.
+    Scalar { rhs_is_broadcast: bool },
+    /// `binary_broadcast_rhs_col[_4]`: three arena views + `rows`/`cols`/`op`.
+    Col {
+        rows: u32,
+        cols: u32,
+        rhs_is_broadcast: bool,
+    },
+    /// `binary_broadcast_rhs_row[_4]`.
+    Row {
+        rows: u32,
+        cols: u32,
+        rhs_is_broadcast: bool,
+    },
+    /// `binary_broadcast_1ax[_f32|4]`: one mid axis broadcast.
+    OneAxis {
+        rows: u32,
+        cols: u32,
+        mid: u32,
+        rhs_is_broadcast: bool,
+    },
+    /// `binary_broadcast_rank2[_f32|4]`: explicit two-axis strides.
+    Rank2 {
+        dim0: u32,
+        dim1: u32,
+        lhs0: u32,
+        lhs1: u32,
+        rhs0: u32,
+        rhs1: u32,
+    },
+    /// `binary_broadcast_f32`: `rank`/dims/strides in the command's constants.
+    General,
+}
+
+/// The kernel `encode_binary_broadcast` (per op) and the ICB arm both run.
+/// `out_dims`/`lhs_strides`/`rhs_strides` are the thunk's own vectors.
+pub(crate) fn broadcast_plan(
+    rank: u32,
+    out_dims: &[u32],
+    lhs_strides: &[u32],
+    rhs_strides: &[u32],
+    op: rlx_ir::op::BinaryOp,
+) -> BroadcastPlan {
+    use rlx_ir::op::BinaryOp;
+    let commutative = matches!(
+        op,
+        BinaryOp::Add | BinaryOp::Mul | BinaryOp::Max | BinaryOp::Min
+    );
+    if let Some(rhs_is_broadcast) = detect_scalar_broadcast(rank, out_dims, lhs_strides, rhs_strides)
+        .filter(|&rhs_is_broadcast| rhs_is_broadcast || commutative)
+    {
+        return BroadcastPlan::Scalar { rhs_is_broadcast };
+    }
+    if let Some((rows, cols, rhs_is_broadcast)) =
+        detect_last_axis_col_broadcast(rank, out_dims, lhs_strides, rhs_strides)
+            .filter(|&(_, _, rhs_is_broadcast)| rhs_is_broadcast || commutative)
+    {
+        return BroadcastPlan::Col {
+            rows,
+            cols,
+            rhs_is_broadcast,
+        };
+    }
+    if let Some((rows, cols, rhs_is_broadcast)) =
+        detect_last_axis_row_broadcast(rank, out_dims, lhs_strides, rhs_strides)
+            .filter(|&(_, _, rhs_is_broadcast)| rhs_is_broadcast || commutative)
+    {
+        return BroadcastPlan::Row {
+            rows,
+            cols,
+            rhs_is_broadcast,
+        };
+    }
+    if let Some((rows, cols, mid, rhs_is_broadcast)) =
+        detect_single_axis_broadcast(rank, out_dims, lhs_strides, rhs_strides)
+            .filter(|&(_, _, _, rhs_is_broadcast)| rhs_is_broadcast || commutative)
+    {
+        return BroadcastPlan::OneAxis {
+            rows,
+            cols,
+            mid,
+            rhs_is_broadcast,
+        };
+    }
+    if rank == 2 && out_dims.len() >= 2 && lhs_strides.len() >= 2 && rhs_strides.len() >= 2 {
+        return BroadcastPlan::Rank2 {
+            dim0: out_dims[0],
+            dim1: out_dims[1],
+            lhs0: lhs_strides[0],
+            lhs1: lhs_strides[1],
+            rhs0: rhs_strides[0],
+            rhs1: rhs_strides[1],
+        };
+    }
+    BroadcastPlan::General
+}
+
+/// Order-preserving fallback: `rank`, the output dims and both strides tables
+/// travel in the command's constants, so any shape and either operand order
+/// runs without a swap. Used for rank ≥ 3 broadcasts and for the
+/// non-commutative ops whose *lhs* is the broadcast side.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_binary_broadcast_general(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    lhs: usize,
+    rhs: usize,
+    dst: usize,
+    len: u32,
+    rank: u32,
+    out_dims: &[u32],
+    lhs_strides: &[u32],
+    rhs_strides: &[u32],
+    op: u32,
+) {
+    enc.set_compute_pipeline_state(&k.binary_broadcast_f32);
+    enc.set_buffer(0, Some(buffer), lhs as u64);
+    enc.set_buffer(1, Some(buffer), rhs as u64);
+    enc.set_buffer(2, Some(buffer), dst as u64);
+    enc.set_bytes(3, 4, &len as *const u32 as *const _);
+    enc.set_bytes(4, 4, &rank as *const u32 as *const _);
+    enc.set_bytes(5, (out_dims.len() * 4) as u64, out_dims.as_ptr() as *const _);
+    enc.set_bytes(
+        6,
+        (lhs_strides.len() * 4) as u64,
+        lhs_strides.as_ptr() as *const _,
+    );
+    enc.set_bytes(
+        7,
+        (rhs_strides.len() * 4) as u64,
+        rhs_strides.as_ptr() as *const _,
+    );
+    enc.set_bytes(8, 4, &op as *const u32 as *const _);
+    let total = len as u64;
+    let tg_w = k.binary_broadcast_f32.thread_execution_width().min(total);
+    enc.dispatch_threads(
+        crate::mtl::MTLSize {
+            width: total,
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: tg_w,
+            height: 1,
+            depth: 1,
+        },
+    );
 }
 
 pub(crate) fn encode_binary_broadcast_1ax(
@@ -5181,6 +5382,18 @@ pub(crate) fn dequant_gguf_scratch_bytes(graph: &Graph) -> usize {
             let m = in_shape.dim(in_shape.rank() - 2).unwrap_static();
             let k = in_shape.dim(in_shape.rank() - 1).unwrap_static();
             let n = node.shape.dim(node.shape.rank() - 1).unwrap_static();
+            // The routed GEMV (which serves every `m` for Q8_0 / NVFP4, and is
+            // what the token-grouped GEMM replaces above 64 rows) reads the
+            // packed slabs directly: no f32 dequant slab, no pack-in, no
+            // pack-out. Reserving this scratch for such a node is dead arena —
+            // ~190 MB at pp512. Must agree with `routed` in `encode/mod.rs`.
+            let rcfg = crate::runtime_config();
+            if !rcfg.dequant_gpu_disable
+                && let Op::DequantGroupedMatMul { scheme, .. } = &node.op
+                && crate::backend::encode::ops::grouped_mv_routed_ok(*scheme, k)
+            {
+                continue;
+            }
             max = max.max(k * n * 4 + m * k * 4 + m * n * 4);
         }
     }
@@ -5317,8 +5530,40 @@ macro_rules! sg_mv_encoder {
 // per simdgroup; Q6_K/Q3_K reduce a whole 256-wide super-block row per simdgroup
 // so they emit one row each (NR0 = 1).
 sg_mv_encoder!(encode_q8_0_mv_f32_sg_arena, q8_0_mv_f32_sg, 4, 2);
+sg_mv_encoder!(encode_q8_0_mv_f32_sg_nr1_arena, q8_0_mv_f32_sg_nr1, 4, 1);
 
-/// Simdgroup Q8_0 GEMV (`NSG = 2`, `NR0 = 4`) on the arena.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_q8_0_mv_f32_sg_nr1(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    encode_q8_0_mv_f32_sg_nr1_wb(enc, k, buffer, buffer, x, w_q, dst, k_dim, n_dim)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_q8_0_mv_f32_sg_nr1_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    enc.set_buffer(6, Some(w_buffer), 0);
+    encode_q8_0_mv_f32_sg_nr1_arena(enc, k, buffer, x, w_q, dst, k_dim, n_dim);
+}
+
+/// Simdgroup Q8_0 GEMV (`NSG = 4`, `NR0 = 2` → 8 columns per 128-thread group) on
+/// the arena.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_q8_0_mv_f32_sg(
     enc: &crate::mtl::ComputeCommandEncoderRef,
@@ -5348,6 +5593,124 @@ pub(crate) fn encode_q8_0_mv_f32_sg_wb(
 ) {
     enc.set_buffer(6, Some(w_buffer), 0);
     encode_q8_0_mv_f32_sg_arena(enc, k, buffer, x, w_q, dst, k_dim, n_dim);
+}
+
+/// One matrix of a [`encode_q8_0_multi_mv_f32_sg`] dispatch. `repr(C)` so the
+/// 24-byte layout is the MSL `Q8MultiItem`'s: `q8_0_multi_mv_f32_sg` reads it
+/// as `constant Q8MultiItem*` and 8-byte alignment of the `ulong`s matters.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Q8MultiItem {
+    /// Weight byte offset inside the bound weight buffer.
+    pub w_off: u64,
+    /// Output byte offset inside the arena.
+    pub dst_off: u64,
+    /// Activation byte offset inside the arena.
+    pub x_off: u64,
+    /// Output columns of this matrix.
+    pub n_dim: u32,
+    /// Cumulative threadgroups through this item (`div_ceil(n_dim, 8)` added up).
+    pub tg_end: u32,
+}
+
+/// How many matrices one [`encode_q8_0_multi_mv_f32_sg`] dispatch may carry
+/// (the item table is 5 × 24 B and the ICB constants slice is 256 B).
+pub(crate) const Q8_MULTI_MAX: usize = 5;
+
+/// Threadgroup width of `q8_0_multi_mv_f32_sg` (`Q8_0_NSG · 32`).
+pub(crate) const Q8_MULTI_THREADS: u64 = 128;
+
+/// Pack `(w_off, dst_off, n)` triples into `q8_0_multi_mv_f32_sg`'s item table,
+/// computing each `tg_end` as the running sum of `div_ceil(n, 8)`. Returns the
+/// table and the total threadgroups the dispatch needs.
+pub(crate) fn q8_multi_pack_step_x(
+    items: &[(usize, usize, usize, u32)],
+    cols_per_tg: u32,
+) -> ([Q8MultiItem; Q8_MULTI_MAX], u32) {
+    debug_assert!(!items.is_empty() && items.len() <= Q8_MULTI_MAX);
+    let mut table = [Q8MultiItem::default(); Q8_MULTI_MAX];
+    let mut tg_end = 0u32;
+    for (slot, &(x_off, w_off, dst_off, n_dim)) in table.iter_mut().zip(items) {
+        tg_end += n_dim.div_ceil(cols_per_tg);
+        *slot = Q8MultiItem {
+            w_off: w_off as u64,
+            dst_off: dst_off as u64,
+            x_off: x_off as u64,
+            n_dim,
+            tg_end,
+        };
+    }
+    (table, tg_end)
+}
+
+pub(crate) fn q8_multi_pack_step(
+    items: &[(usize, usize, u32)],
+    cols_per_tg: u32,
+    default_x: usize,
+) -> ([Q8MultiItem; Q8_MULTI_MAX], u32) {
+    let mut tmp = [(0usize, 0usize, 0usize, 0u32); Q8_MULTI_MAX];
+    for (i, &(w_off, dst_off, n_dim)) in items.iter().enumerate() {
+        tmp[i] = (default_x, w_off, dst_off, n_dim);
+    }
+    q8_multi_pack_step_x(&tmp[..items.len()], cols_per_tg)
+}
+
+pub(crate) fn q8_multi_pack(items: &[(usize, usize, u32)]) -> ([Q8MultiItem; Q8_MULTI_MAX], u32) {
+    q8_multi_pack_step(items, 8, 0)
+}
+
+/// Up to [`Q8_MULTI_MAX`] Q8_0 decode GEMVs that share one `x`, in ONE dispatch
+/// (`q8_0_multi_mv_f32_sg`). `items` is `(weight byte offset into `w_buffer`,
+/// output byte offset in the arena, output columns)`; every item must have the
+/// same `k_dim`. Bit-identical to the same number of [`encode_q8_0_mv_f32_sg`]
+/// calls — same lane mapping, block order and `simd_sum`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_q8_0_multi_mv_f32_sg(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    x: usize,
+    k_dim: usize,
+    w_buffer: &crate::mtl::Buffer,
+    items: &[(usize, usize, u32)],
+) {
+    let nr1 = rlx_ir::env::flag("RLX_Q8_NR1");
+    let (table, tgs) = q8_multi_pack_step(items, if nr1 { 4 } else { 8 }, x);
+    enc.set_compute_pipeline_state(if nr1 {
+        &k.q8_0_multi_mv_f32_sg_nr1
+    } else {
+        &k.q8_0_multi_mv_f32_sg
+    });
+    // Buffer 0 is the arena; the caller's `x`/`dst` are offsets into it, so the
+    // arena is bound by the caller-side encoder helper below.
+    let x_u = x as u64;
+    enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
+    let k_u = k_dim as u32;
+    enc.set_bytes(2, 4, &k_u as *const u32 as *const _);
+    enc.set_buffer(3, Some(w_buffer), 0);
+    let count = items.len() as u32;
+    enc.set_bytes(4, 4, &count as *const u32 as *const _);
+    let bytes = (items.len() * std::mem::size_of::<Q8MultiItem>()) as u64;
+    enc.set_bytes(5, bytes, table.as_ptr() as *const _);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize { width: tgs as u64, height: 1, depth: 1 },
+        crate::mtl::MTLSize { width: Q8_MULTI_THREADS, height: 1, depth: 1 },
+    );
+}
+
+/// [`encode_q8_0_multi_mv_f32_sg`] with the arena bound at buffer 0 (the shape
+/// the per-op encoder path uses).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_q8_0_multi_mv_f32_sg_arena(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    x: usize,
+    k_dim: usize,
+    w_buffer: &crate::mtl::Buffer,
+    items: &[(usize, usize, u32)],
+) {
+    enc.set_buffer(0, Some(buffer), 0);
+    encode_q8_0_multi_mv_f32_sg(enc, k, x, k_dim, w_buffer, items)
 }
 
 /// `fp8b128_mv_f32_sg`: the `sg_mv_encoder!` shape (NSG = 2, NR0 = 4) plus the
@@ -5516,6 +5879,357 @@ pub(crate) fn encode_q8_0_mm_f32_sg_wb(
     enc.dispatch_thread_groups(grid, tg);
 }
 
+/// `nvfp4_mm_f32_sg`: the dense NVFP4 GEMM for `m > 8`, one 256-thread group
+/// per 64×64 output tile, row tiles fastest. Same `_off` ABI as
+/// `q8_0_mm_f32_sg`. Must match `NVF_SG_T` in `dequant_gguf.msl`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_nvfp4_mm_f32_sg_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    enc.set_compute_pipeline_state(&k.nvfp4_mm_f32_sg);
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_buffer(7, Some(w_buffer), 0);
+    let x_u = x as u64;
+    enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
+    let w_u = w_q as u64;
+    enc.set_bytes(2, 8, &w_u as *const u64 as *const _);
+    let d_u = dst as u64;
+    enc.set_bytes(3, 8, &d_u as *const u64 as *const _);
+    let m_u = m_dim as u32;
+    enc.set_bytes(4, 4, &m_u as *const u32 as *const _);
+    let k_u = k_dim as u32;
+    enc.set_bytes(5, 4, &k_u as *const u32 as *const _);
+    let n_u = n_dim as u32;
+    enc.set_bytes(6, 4, &n_u as *const u32 as *const _);
+    const T: u64 = 64;
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (m_dim as u64).div_ceil(T),
+            height: (n_dim as u64).div_ceil(T),
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+}
+
+/// `RLX_METAL_F16_MMA=1`: take the `half`-staged tensor-core variants of the
+/// simdgroup GEMMs. OFF by default — casting the activations and the decoded
+/// weights to half is a rounding the f32 path does not do, so this is pinned at
+/// 2e-3 and never bit-exact.
+pub(crate) fn f16_mma() -> bool {
+    rlx_ir::env::flag_or("RLX_METAL_F16_MMA", false)
+}
+
+pub(crate) fn m8_mma() -> bool {
+    rlx_ir::env::flag_or("RLX_METAL_M8_MMA", true)
+}
+
+/// `RLX_METAL_STEEL_GEMM=1`: take the steel `2×2` warp-tiled F16 GEMMs (bank-
+/// padded SMEM, output tile aliased over the staging tiles) instead of the
+/// `8×1` F16 / f32 tiles. OFF by default — its half staging is a rounding the
+/// f32 path does not do, so it is pinned at 2e-3 and promoted only after a live
+/// check.
+pub(crate) fn steel_gemm() -> bool {
+    rlx_ir::env::flag_or("RLX_METAL_STEEL_GEMM", false)
+}
+
+/// `RLX_METAL_MOE_STEEL=1`: opt-in Rung B grouped steel MoE (`BM=32, BN=64`,
+/// `direct_used=true`, shared route plan across `w13` & `w2`, and fused
+/// `w13 + SwiGLU -> half` feeding `w2`). OFF by default.
+pub(crate) fn moe_steel() -> bool {
+    rlx_ir::env::flag_or("RLX_METAL_MOE_STEEL", false)
+}
+
+pub fn moe_steel_grouped_ok(
+    scheme: rlx_ir::quant::QuantScheme,
+    m: usize,
+    k_dim: usize,
+    n: usize,
+    num_experts: usize,
+) -> bool {
+    use rlx_ir::quant::QuantScheme as Q;
+    if !moe_steel()
+        || rlx_ir::env::flag("RLX_METAL_GROUPED_GEMV_DISABLE")
+        || crate::runtime_config().dequant_gpu_disable
+    {
+        return false;
+    }
+    // Ciru-inspired split: M <= 8 decode GEMV vs M >= 16 tiled steel MoE.
+    if m < 16
+        || m > MOE_ROUTE_ROWS_CAP
+        || n == 0
+        || num_experts == 0
+        || num_experts > MOE_ROUTE_E_CAP
+    {
+        return false;
+    }
+    match scheme {
+        Q::GgufQ8_0 => k_dim.is_multiple_of(32),
+        Q::GgufNVFP4 => k_dim.is_multiple_of(64),
+        _ => false,
+    }
+}
+
+/// One 128-thread threadgroup per 64×64 output tile, for the steel kernels
+/// (`STEEL_T = 64`, `STEEL_K = 32` in `dequant_gguf.msl`). Same `_off` ABI.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_steel_mm_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    pipeline: &crate::mtl::ComputePipelineState,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    enc.set_compute_pipeline_state(pipeline);
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_buffer(7, Some(w_buffer), 0);
+    let x_u = x as u64;
+    enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
+    let w_u = w_q as u64;
+    enc.set_bytes(2, 8, &w_u as *const u64 as *const _);
+    let d_u = dst as u64;
+    enc.set_bytes(3, 8, &d_u as *const u64 as *const _);
+    let m_u = m_dim as u32;
+    enc.set_bytes(4, 4, &m_u as *const u32 as *const _);
+    let k_u = k_dim as u32;
+    enc.set_bytes(5, 4, &k_u as *const u32 as *const _);
+    let n_u = n_dim as u32;
+    enc.set_bytes(6, 4, &n_u as *const u32 as *const _);
+    const T: u64 = 64;
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (m_dim as u64).div_ceil(T),
+            height: (n_dim as u64).div_ceil(T),
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 128,
+            height: 1,
+            depth: 1,
+        },
+    );
+}
+
+/// `q8_0_mm_steel_f16` / `nvfp4_mm_steel_f16` launchers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_q8_0_mm_steel_f16_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    encode_steel_mm_wb(
+        enc, &k.q8_0_mm_steel_f16, buffer, w_buffer, x, w_q, dst, m_dim, k_dim, n_dim,
+    )
+}
+
+/// [`encode_q8_0_mm_steel_f16_wb`] for an NVFP4 weight.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_nvfp4_mm_steel_f16_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    encode_steel_mm_wb(
+        enc, &k.nvfp4_mm_steel_f16, buffer, w_buffer, x, w_q, dst, m_dim, k_dim, n_dim,
+    )
+}
+
+/// One 256-thread threadgroup per 64×64 output tile — the launch every
+/// simdgroup GEMM here uses (`_off` ABI: `0` arena, `1/2/3` x/w/dst `ulong`
+/// offsets, `4/5/6` m/k/n, `7` the weight buffer).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_mm_sg_tile_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    pipeline: &crate::mtl::ComputePipelineState,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    enc.set_compute_pipeline_state(pipeline);
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_buffer(7, Some(w_buffer), 0);
+    let x_u = x as u64;
+    enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
+    let w_u = w_q as u64;
+    enc.set_bytes(2, 8, &w_u as *const u64 as *const _);
+    let d_u = dst as u64;
+    enc.set_bytes(3, 8, &d_u as *const u64 as *const _);
+    let m_u = m_dim as u32;
+    enc.set_bytes(4, 4, &m_u as *const u32 as *const _);
+    let k_u = k_dim as u32;
+    enc.set_bytes(5, 4, &k_u as *const u32 as *const _);
+    let n_u = n_dim as u32;
+    enc.set_bytes(6, 4, &n_u as *const u32 as *const _);
+    const T: u64 = 64;
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (m_dim as u64).div_ceil(T),
+            height: (n_dim as u64).div_ceil(T),
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+}
+
+/// `q8_0_mm_f16_sg` / `nvfp4_mm_f16_sg`: the F16 tensor-core tiles.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_q8_0_mm_f16_sg_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    encode_mm_sg_tile_wb(
+        enc, &k.q8_0_mm_f16_sg, buffer, w_buffer, x, w_q, dst, m_dim, k_dim, n_dim,
+    )
+}
+
+/// [`encode_q8_0_mm_f16_sg_wb`] for an NVFP4 weight.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_nvfp4_mm_f16_sg_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    encode_mm_sg_tile_wb(
+        enc, &k.nvfp4_mm_f16_sg, buffer, w_buffer, x, w_q, dst, m_dim, k_dim, n_dim,
+    )
+}
+
+/// Small-M (`2..=8`) medium-N (`n < 16384`) Q8_0 4-way split-K MMA (`BM=8, BN=8, BK=128`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_q8_0_mm_f16_m8_k4_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    let use_bn16 = k_dim.is_multiple_of(256) && rlx_ir::env::var("RLX_Q8_BN16").as_deref() == Some("1");
+    enc.set_compute_pipeline_state(if use_bn16 { &k.q8_0_mm_f16_m8_k8_bn16 } else { &k.q8_0_mm_f16_m8_k4 });
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_buffer(7, Some(w_buffer), 0);
+    let x_u = x as u64;
+    enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
+    let w_u = w_q as u64;
+    enc.set_bytes(2, 8, &w_u as *const u64 as *const _);
+    let d_u = dst as u64;
+    enc.set_bytes(3, 8, &d_u as *const u64 as *const _);
+    let m_u = m_dim as u32;
+    enc.set_bytes(4, 4, &m_u as *const u32 as *const _);
+    let k_u = k_dim as u32;
+    enc.set_bytes(5, 4, &k_u as *const u32 as *const _);
+    let n_u = n_dim as u32;
+    enc.set_bytes(6, 4, &n_u as *const u32 as *const _);
+    let cols_per_tg = if use_bn16 { 16u64 } else { 8u64 };
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (n_dim as u64).div_ceil(cols_per_tg),
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize { width: 128, height: 1, depth: 1 },
+    );
+}
+
+/// Small-M (`2..=8`) F16 `simdgroup_half8x8` tile (`BM=8, BN=32, BK=32`, 128 thr).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_mm_m8_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    pipeline: &crate::mtl::ComputePipelineState,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    enc.set_compute_pipeline_state(pipeline);
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_buffer(7, Some(w_buffer), 0);
+    let x_u = x as u64;
+    enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
+    let w_u = w_q as u64;
+    enc.set_bytes(2, 8, &w_u as *const u64 as *const _);
+    let d_u = dst as u64;
+    enc.set_bytes(3, 8, &d_u as *const u64 as *const _);
+    let m_u = m_dim as u32;
+    enc.set_bytes(4, 4, &m_u as *const u32 as *const _);
+    let k_u = k_dim as u32;
+    enc.set_bytes(5, 4, &k_u as *const u32 as *const _);
+    let n_u = n_dim as u32;
+    enc.set_bytes(6, 4, &n_u as *const u32 as *const _);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (n_dim as u64).div_ceil(32),
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize { width: 128, height: 1, depth: 1 },
+    );
+}
+
 pub(crate) fn encode_qk_mm_f32_xs(
     enc: &crate::mtl::ComputeCommandEncoderRef,
     pipeline: &crate::mtl::ComputePipelineState,
@@ -5575,6 +6289,96 @@ pub(crate) fn encode_qk_mm_f32_xs_wb(
         height: 1,
         depth: 1,
     };
+    enc.dispatch_thread_groups(grid, tg);
+}
+
+/// `nvfp4_mm_f32_tm4` / `tm8`: `m` (2..=8) rows against one NVFP4 weight
+/// matrix, the `_off` ABI (`0` arena, `1/2/3` x/w/dst byte offsets, `4/5/6`
+/// m/k/n, `7` the weight buffer). Each row's dot is the plain GEMV's, so a row
+/// is bit-identical to running it alone.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_nvfp4_mm_f32_sm(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    pipeline: &crate::mtl::ComputePipelineState,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    enc.set_compute_pipeline_state(pipeline);
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_buffer(7, Some(w_buffer), 0);
+    let x_u = x as u64;
+    enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
+    let w_u = w_q as u64;
+    enc.set_bytes(2, 8, &w_u as *const u64 as *const _);
+    let d_u = dst as u64;
+    enc.set_bytes(3, 8, &d_u as *const u64 as *const _);
+    let m_u = m_dim as u32;
+    enc.set_bytes(4, 4, &m_u as *const u32 as *const _);
+    let k_u = k_dim as u32;
+    enc.set_bytes(5, 4, &k_u as *const u32 as *const _);
+    let n_u = n_dim as u32;
+    enc.set_bytes(6, 4, &n_u as *const u32 as *const _);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (n_dim as u64).div_ceil(8),
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize { width: 64, height: 1, depth: 1 },
+    );
+}
+
+/// Simdgroup Q8_0 GEMM for a **small M** (a verify pass: 2..=8 rows).
+///
+/// One threadgroup per 8 output columns (`Q8_0_NSG · Q8_0_NR0`), 128 threads,
+/// one dispatch for all `m_dim` rows: each 34-byte weight block is read once
+/// and feeds every active row, and every row reduces with its own 32-lane
+/// `simd_sum` — the same layout `q8_0_mv_f32_sg` uses, so row `m` is
+/// bit-identical to running the GEMV on that row. `pipeline` is
+/// `q8_0_mm_f32_sg_tm4` for `m <= 4` and `q8_0_mm_f32_sg_tm8` for `m <= 8`.
+pub(crate) fn encode_q8_0_mm_f32_sg_mm_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    pipeline: &crate::mtl::ComputePipelineState,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    enc.set_compute_pipeline_state(pipeline);
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_buffer(7, Some(w_buffer), 0);
+    let x_u = x as u64;
+    enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
+    let w_u = w_q as u64;
+    enc.set_bytes(2, 8, &w_u as *const u64 as *const _);
+    let d_u = dst as u64;
+    enc.set_bytes(3, 8, &d_u as *const u64 as *const _);
+    let m_u = m_dim as u32;
+    enc.set_bytes(4, 4, &m_u as *const u32 as *const _);
+    let k_u = k_dim as u32;
+    enc.set_bytes(5, 4, &k_u as *const u32 as *const _);
+    let n_u = n_dim as u32;
+    enc.set_bytes(6, 4, &n_u as *const u32 as *const _);
+    // Must match `Q8_0_NSG` columns per 128-thread threadgroup in
+    // `dequant_gguf.msl`: one column per simdgroup for BOTH
+    // `q8_0_mm_f32_sg_tm4` and `q8_0_mm_f32_sg_tm8`, so `sumf[TM]` stays at
+    // 4 or 8 floats and the kernel does not spill.
+    let grid = crate::mtl::MTLSize {
+        width: (n_dim as u64).div_ceil(4),
+        height: 1,
+        depth: 1,
+    };
+    let tg = crate::mtl::MTLSize { width: 128, height: 1, depth: 1 };
     enc.dispatch_thread_groups(grid, tg);
 }
 
@@ -6550,6 +7354,104 @@ fn routed_row_dot_reads_lut(scheme: rlx_ir::quant::QuantScheme) -> Option<bool> 
     }
 }
 
+
+/// `dst[i, :] *= scale[idx[i]]` — the per-expert outer scale of a grouped
+/// matmul on the paths that cannot fold it into the GEMV (host dequant,
+/// per-row GEMV, grouped GEMM). One f32 multiply per element, exactly what the
+/// decomposed graph's `Mul` did.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_grouped_row_scale(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    dst: usize,
+    expert_idx: usize,
+    scale: (&crate::mtl::Buffer, usize),
+    rows: usize,
+    cols: usize,
+    num_experts: usize,
+) {
+    if rows == 0 || cols == 0 {
+        return;
+    }
+    let (s_buf, s_off) = scale;
+    enc.set_compute_pipeline_state(&k.grouped_row_scale_f32);
+    enc.set_buffer(0, Some(buffer), 0);
+    let d_u = dst as u64;
+    enc.set_bytes(1, 8, &d_u as *const u64 as *const _);
+    let i_u = expert_idx as u64;
+    enc.set_bytes(2, 8, &i_u as *const u64 as *const _);
+    let s_u = s_off as u64;
+    enc.set_bytes(3, 8, &s_u as *const u64 as *const _);
+    let (r_u, c_u, e_u) = (rows as u32, cols as u32, num_experts as u32);
+    enc.set_bytes(4, 4, &r_u as *const u32 as *const _);
+    enc.set_bytes(5, 4, &c_u as *const u32 as *const _);
+    enc.set_bytes(6, 4, &e_u as *const u32 as *const _);
+    enc.set_buffer(7, Some(s_buf), 0);
+    let total = (rows * cols) as u64;
+    let ew = k.grouped_row_scale_f32.thread_execution_width().max(1);
+    enc.dispatch_threads(
+        crate::mtl::MTLSize { width: total, height: 1, depth: 1 },
+        crate::mtl::MTLSize { width: ew.min(total).max(1), height: 1, depth: 1 },
+    );
+}
+
+/// Whether the routed NVFP4 GEMV takes the BINNED verify kernel
+/// (`nvfp4_mm_routed_f32_binned`): a GPU prelude partitions the rows by expert
+/// and each active slab is then read once across its rows.
+///
+/// Only the 16..=64 (token, expert) verify band has repeated experts to
+/// exploit; solo decode (`m <= 8`) and prefill (`m > 64`) keep the plain GEMV.
+/// The prelude's counters are sized for `NVFP4_BIN_MAX_EXPERTS` experts.
+///
+/// OPT IN with `RLX_METAL_NVFP4_BINNED=1`. Default OFF: Neon-14c measured the
+/// binned pass cost +21.98 ms against the plain kernel in the shipped verify
+/// shape (61.81 tok/s vs 75.49), so the prelude is dead weight on that path —
+/// the partition is correct (parity tests cover it) but the shape does not pay.
+pub fn nvfp4_routed_binned(m: usize, num_experts: usize) -> bool {
+    (16..=64).contains(&m)
+        && num_experts <= crate::kernels::NVFP4_BIN_MAX_EXPERTS
+        && rlx_ir::env::flag_or("RLX_METAL_NVFP4_BINNED", false)
+}
+
+/// Whether the routed NVFP4 GEMV takes the coalesced verify kernel
+/// (`nvfp4_mm_routed_f32_coalesced`) rather than the plain one.
+///
+/// The older in-kernel grouping: every threadgroup scans `idx[0..row]` for its
+/// leader and up to 4 rows share a slab. `nvfp4_routed_binned` supersedes it
+/// where the bin prelude is available, so this is now an OPT-IN A/B knob
+/// (`RLX_METAL_NVFP4_COALESCE=1`): 2k measured the plain kernel faster than
+/// this one, and 2j before that spilled in the wide `acc[4][8]` form.
+///
+/// The ICB arm in `icb.rs` calls this too — the two paths must agree or a
+/// segment records a kernel/grid the predicate counted differently.
+pub fn nvfp4_routed_coalesced(m: usize) -> bool {
+    (16..=64).contains(&m) && rlx_ir::env::flag_or("RLX_METAL_NVFP4_COALESCE", false)
+}
+
+/// Whether the routed NVFP4 GEMV takes the compact active-worklist form
+/// (`nvfp4_mm_routed_f32_worklist`): a one-threadgroup prelude writes one item
+/// per run of consecutive rows naming the same expert, and the GEMV launches
+/// `ceil(n/16) · m` threadgroups (16 columns per 128-thread threadgroup,
+/// matching the plain kernel) instead of the binned form's
+/// `ceil(n/8) · 129 · ceil(m/8)`.
+///
+/// Only the 9..=64 (token, expert) verify band is shaped for it: below that
+/// there is nothing to group, above it the routing is spread over many experts
+/// and the plain GEMV is already launch-light.
+///
+/// **Default OFF** (Pass-3c, `=1` opts in). Measured on `zeus` at `ctx=4096`:
+/// `66.88 tok/s` with the worklist against `77.72 tok/s` without (`-14.0%`);
+/// on `terminus` (`ctx=256`) the 96 `dequant_grouped_matmul_gguf` ops cost
+/// `43.67–67.90 ms` with it against `30.61–45.44 ms` without. The extra
+/// one-threadgroup prelude plus a second fenced command in every segment does
+/// not pay for itself at the shipped verify shape. The plain GEMV (and the
+/// binned/coalesced opt-ins) is the fast default until an `m = 64` kernel
+/// beats it on hardware.
+pub fn nvfp4_routed_worklist(m: usize) -> bool {
+    (9..=64).contains(&m) && rlx_ir::env::flag_or("RLX_METAL_NVFP4_WORKLIST", false)
+}
+
 /// MoE GEMV for `m` rows in one dispatch, row `r` against expert
 /// `expert_idx[r]` (f32, read on the GPU) of the bank at `w_q` in `w_buffer`.
 /// Unlike [`encode_dequant_grouped_matmul_gguf_per_row`] it needs no host read
@@ -6569,11 +7471,33 @@ pub(crate) fn encode_grouped_mv_routed(
     n: usize,
     num_experts: usize,
     scheme: rlx_ir::quant::QuantScheme,
+    // Per-expert outer scale: the buffer it lives in (arena or weight buffer)
+    // and its byte offset. Only the Q8_0 and NVFP4 routed kernels have the
+    // binding, so anything else must apply it with
+    // `encode_grouped_row_scale` instead.
+    scale: Option<(&crate::mtl::Buffer, usize)>,
 ) {
     use rlx_ir::quant::QuantScheme as Q;
+    // Three MSL functions can serve `GgufNVFP4`: the plain GEMV, the in-kernel
+    // coalesced form (opt-in) and the binned form (default in the verify band).
+    // The pipeline, the grid and the binds below all follow these two flags.
+    let binned = matches!(scheme, Q::GgufNVFP4) && !nvfp4_routed_worklist(m) && nvfp4_routed_binned(m, num_experts);
+    let coalesced =
+        !binned && matches!(scheme, Q::GgufNVFP4) && nvfp4_routed_coalesced(m);
+    let worklist = matches!(scheme, Q::GgufNVFP4) && nvfp4_routed_worklist(m);
     let pipeline = match scheme {
         Q::GgufQ8_0 => &k.q8_0_mv_routed_f32,
-        Q::GgufNVFP4 => &k.nvfp4_mv_routed_f32,
+        Q::GgufNVFP4 => {
+            if worklist {
+                &k.nvfp4_mm_routed_f32_worklist
+            } else if binned {
+                &k.nvfp4_mm_routed_f32_binned
+            } else if coalesced {
+                &k.nvfp4_mm_routed_f32_coalesced
+            } else {
+                &k.nvfp4_mv_routed_f32
+            }
+        }
         Q::GgufQ5K => &k.q5k_mv_routed_f32,
         Q::GgufQ3K => &k.q3k_mv_routed_f32,
         Q::GgufIQ4NL => &k.iq4_nl_mv_routed_f32,
@@ -6589,17 +7513,120 @@ pub(crate) fn encode_grouped_mv_routed(
         Q::GgufBF16 => &k.bf16_mv_routed_f32,
         _ => unreachable!("routed GEMV scheme guard"),
     };
-    if routed_row_dot_reads_lut(scheme) == Some(true) {
+    let reads_lut = routed_row_dot_reads_lut(scheme) == Some(true);
+    if reads_lut {
+        // Buffer 10 is the IQ codebook on those schemes; the scale takes the
+        // same slot on the two kernels that have it, so they cannot coexist.
+        assert!(
+            scale.is_none(),
+            "{scheme:?} reads a codebook LUT at buffer 10 and has no per-expert \
+             scale binding"
+        );
         enc.set_buffer(10, Some(k.iq_grid_buffer()), 0);
+    } else {
+        let (s_buf, s_off) = scale.unwrap_or((buffer, 0));
+        enc.set_buffer(10, Some(s_buf), 0);
+        let s_off = s_off as u64;
+        enc.set_bytes(11, 8, &s_off as *const u64 as *const _);
+        let has = u32::from(scale.is_some());
+        enc.set_bytes(12, 4, &has as *const u32 as *const _);
     }
     let slab = ((k_dim * n) / scheme.gguf_block_size() as usize
         * scheme.gguf_block_bytes() as usize) as u64;
+    if binned {
+        // The prelude partitions the rows by expert; the GEMV below reads the
+        // table it writes, so on a Concurrent encoder the two need an explicit
+        // order (the per-op path runs this encoder type under RLX_USE_ICB=1).
+        enc.set_compute_pipeline_state(&k.nvfp4_bin_rows_u32);
+        enc.set_buffer(0, Some(buffer), expert_idx as u64);
+        let m_u = m as u32;
+        enc.set_bytes(1, 4, &m_u as *const u32 as *const _);
+        let e_u = num_experts as u32;
+        enc.set_bytes(2, 4, &e_u as *const u32 as *const _);
+        enc.set_buffer(3, Some(k.nvfp4_bin_buffer()), 0);
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize { width: 1, height: 1, depth: 1 },
+            crate::mtl::MTLSize { width: 256, height: 1, depth: 1 },
+        );
+        enc.memory_barrier_buffers();
+    }
+    if worklist {
+        // One threadgroup writes the item table the GEMV reads; a Concurrent
+        // encoder needs the explicit order.
+        enc.set_compute_pipeline_state(&k.nvfp4_build_worklist_u32);
+        enc.set_buffer(0, Some(buffer), expert_idx as u64);
+        enc.set_buffer(
+            1,
+            Some(k.nvfp4_worklist_buffer()),
+            crate::kernels::NVFP4_WORKLIST_ITEMS as u64,
+        );
+        enc.set_buffer(2, Some(k.nvfp4_worklist_buffer()), 0);
+        let m_u = m as u32;
+        enc.set_bytes(3, 4, &m_u as *const u32 as *const _);
+        let e_u = num_experts as u32;
+        enc.set_bytes(4, 4, &e_u as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize { width: 1, height: 1, depth: 1 },
+            crate::mtl::MTLSize { width: 256, height: 1, depth: 1 },
+        );
+        enc.memory_barrier_buffers();
+    }
     enc.set_compute_pipeline_state(pipeline);
     enc.set_buffer(0, Some(buffer), 0);
+    let (k_u, n_u, e_u) = (k_dim as u32, n as u32, num_experts as u32);
+    if worklist {
+        // Worklist layout: 1/2/3 offsets, 4/5 k/n, 6 weights, 7 items, 8 hdr,
+        // 9 the slab stride (10/11/12 are the scale, bound above).
+        for (i, v) in [input as u64, w_q as u64, dst as u64].iter().enumerate() {
+            enc.set_bytes(1 + i as u64, 8, v as *const u64 as *const _);
+        }
+        enc.set_bytes(4, 4, &k_u as *const u32 as *const _);
+        enc.set_bytes(5, 4, &n_u as *const u32 as *const _);
+        enc.set_buffer(6, Some(w_buffer), 0);
+        enc.set_buffer(
+            7,
+            Some(k.nvfp4_worklist_buffer()),
+            crate::kernels::NVFP4_WORKLIST_ITEMS as u64,
+        );
+        enc.set_buffer(8, Some(k.nvfp4_worklist_buffer()), 0);
+        enc.set_bytes(9, 8, &slab as *const u64 as *const _);
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize {
+                width: (n as u64).div_ceil(16),
+                height: m as u64,
+                depth: 1,
+            },
+            crate::mtl::MTLSize { width: 128, height: 1, depth: 1 },
+        );
+        return;
+    }
+    if binned {
+        // Binned layout: 1/2/3 offsets, 4/5 k/n, 6 weights, 7 the bin table,
+        // 8 n_bins, 9 the slab stride (10/11/12 are the scale, bound above).
+        for (i, v) in [input as u64, w_q as u64, dst as u64].iter().enumerate() {
+            enc.set_bytes(1 + i as u64, 8, v as *const u64 as *const _);
+        }
+        enc.set_bytes(4, 4, &k_u as *const u32 as *const _);
+        enc.set_bytes(5, 4, &n_u as *const u32 as *const _);
+        enc.set_buffer(6, Some(w_buffer), 0);
+        enc.set_buffer(7, Some(k.nvfp4_bin_buffer()), 0);
+        let nb_u = e_u + 1;
+        enc.set_bytes(8, 4, &nb_u as *const u32 as *const _);
+        enc.set_bytes(9, 8, &slab as *const u64 as *const _);
+        let (cols, chunk) = (8u64, 8u64);
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize {
+                width: (n as u64).div_ceil(cols),
+                height: nb_u as u64,
+                depth: (m as u64).div_ceil(chunk),
+            },
+            crate::mtl::MTLSize { width: 128, height: 1, depth: 1 },
+        );
+        return;
+    }
     for (i, v) in [input as u64, w_q as u64, dst as u64].iter().enumerate() {
         enc.set_bytes(1 + i as u64, 8, v as *const u64 as *const _);
     }
-    let (k_u, n_u, e_u) = (k_dim as u32, n as u32, num_experts as u32);
     enc.set_bytes(4, 4, &k_u as *const u32 as *const _);
     enc.set_bytes(5, 4, &n_u as *const u32 as *const _);
     enc.set_buffer(6, Some(w_buffer), 0);
@@ -6607,35 +7634,57 @@ pub(crate) fn encode_grouped_mv_routed(
     enc.set_bytes(7, 8, &idx_u as *const u64 as *const _);
     enc.set_bytes(8, 8, &slab as *const u64 as *const _);
     enc.set_bytes(9, 4, &e_u as *const u32 as *const _);
-    // Q8_0's routed kernel is simdgroup-cooperative: one 128-thread group per
-    // (8-column band, row), so it is launched by threadgroup. Every other
-    // routed scheme still runs one thread per output element.
-    if matches!(scheme, Q::GgufQ8_0) {
-        enc.dispatch_thread_groups(
-            crate::mtl::MTLSize {
-                width: (n as u64).div_ceil(8),
-                height: m as u64,
-                depth: 1,
-            },
-            crate::mtl::MTLSize {
-                width: 128,
-                height: 1,
-                depth: 1,
-            },
-        );
-        return;
+    if matches!(scheme, Q::GgufNVFP4) {
+        // Plain: NR0=4, NSG=4 (128 thr/TG = 16 cols/TG), one threadgroup per
+        // (column group, row). Coalesced: NR0=2 (8 cols/TG) and it groups the
+        // rows that share an expert, so it also needs the row count at
+        // buffer 13.
+        let cols: u64 = if coalesced { 8 } else { 16 };
+        if coalesced {
+            let m_u = m as u32;
+            enc.set_bytes(13, 4, &m_u as *const u32 as *const _);
+        }
+        let tgs = crate::mtl::MTLSize {
+            width: (n as u64).div_ceil(cols),
+            height: m as u64,
+            depth: 1,
+        };
+        let tg = crate::mtl::MTLSize {
+            width: 128,
+            height: 1,
+            depth: 1,
+        };
+        enc.dispatch_thread_groups(tgs, tg);
+    } else if matches!(scheme, Q::GgufQ8_0) {
+        // Simdgroup-cooperative NR0=2, NSG=4 (128 thr/TG = 8 cols/TG), the same
+        // shape `q8_0_mv_f32_sg` uses: one threadgroup per 8 columns of one
+        // routed row, so a decode GEMV fills the GPU instead of launching one
+        // thread per column. MUST match `Q8_0_R_NR0` / `Q8_0_R_NSG` in
+        // dequant_gguf.msl.
+        let tgs = crate::mtl::MTLSize {
+            width: n.div_ceil(8) as u64,
+            height: m as u64,
+            depth: 1,
+        };
+        let tg = crate::mtl::MTLSize {
+            width: 128,
+            height: 1,
+            depth: 1,
+        };
+        enc.dispatch_thread_groups(tgs, tg);
+    } else {
+        let grid = crate::mtl::MTLSize {
+            width: n as u64,
+            height: m as u64,
+            depth: 1,
+        };
+        let tg = crate::mtl::MTLSize {
+            width: 256.min(n) as u64,
+            height: 1,
+            depth: 1,
+        };
+        enc.dispatch_threads(grid, tg);
     }
-    let grid = crate::mtl::MTLSize {
-        width: n as u64,
-        height: m as u64,
-        depth: 1,
-    };
-    let tg = crate::mtl::MTLSize {
-        width: 256.min(n) as u64,
-        height: 1,
-        depth: 1,
-    };
-    enc.dispatch_threads(grid, tg);
 }
 
 /// Fused NVFP4 GEMV (`k % 64 == 0`), weight from `w_buffer` (the arena or
@@ -6661,17 +7710,18 @@ pub(crate) fn encode_nvfp4_mv_f32_wb(
     enc.set_bytes(4, 4, &k_u as *const u32 as *const _);
     enc.set_bytes(5, 4, &n_u as *const u32 as *const _);
     enc.set_buffer(6, Some(w_buffer), 0);
-    let grid = crate::mtl::MTLSize {
-        width: n_dim as u64,
+    // Simdgroup-cooperative NR0=4, NSG=2 (64 thr/TG = 8 cols/TG).
+    let tgs = crate::mtl::MTLSize {
+        width: n_dim.div_ceil(8) as u64,
         height: 1,
         depth: 1,
     };
     let tg = crate::mtl::MTLSize {
-        width: 256.min(n_dim) as u64,
+        width: 64,
         height: 1,
         depth: 1,
     };
-    enc.dispatch_threads(grid, tg);
+    enc.dispatch_thread_groups(tgs, tg);
 }
 
 /// [`encode_q8_0_mv_f32`] reading the weight from `w_buffer` (the shared
@@ -7395,11 +8445,13 @@ pub(crate) fn gguf_fused_gemm_taken(scheme: rlx_ir::QuantScheme, m: usize, k: us
         Q::GgufQ5K => capped && !rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE"),
         Q::GgufQ6K => capped && !rlx_ir::env::flag("RLX_METAL_Q6K_GEMM_DISABLE"),
         Q::GgufQ8_0 => {
+            let sg_ok = !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_SG_DISABLE");
             !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_DISABLE")
                 && (capped
-                    || (m >= 48
-                        && k.is_multiple_of(32)
-                        && !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_SG_DISABLE")))
+                    // The small-M simdgroup GEMM (`use_q8_0_mm_sg_small`) takes
+                    // 2..=8 rows at any 32-element multiple, k%256 included.
+                    || ((2..=8).contains(&m) && k.is_multiple_of(32) && sg_ok)
+                    || (m > 8 && k.is_multiple_of(32) && sg_ok))
         }
         _ => false,
     }
@@ -7586,6 +8638,549 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf_per_row(
             _ => unreachable!("per-row grouped scheme guard"),
         }
     }
+}
+
+/// Rows the grouped-MoE route buffer sorts (`m = seq · topk` at prefill).
+const MOE_ROUTE_ROWS_CAP: usize = 32768;
+/// Experts the route buffer's counters cover.
+const MOE_ROUTE_E_CAP: usize = 512;
+const MOE_ROUTE_TILES32_CAP: usize = MOE_ROUTE_ROWS_CAP / 32 + MOE_ROUTE_E_CAP + 2;
+
+/// Word offsets into the persistent route buffer, and its total length:
+/// `counts[E+1] ‖ offsets[E+2] ‖ cursors[E+1] ‖ sorted_rows[ROWS] ‖ tile32_map`.
+pub(crate) fn moe_route_layout() -> ([u32; 4], usize) {
+    let counts_at = 0usize;
+    let offsets_at = counts_at + MOE_ROUTE_E_CAP + 1;
+    let cursors_at = offsets_at + MOE_ROUTE_E_CAP + 2;
+    let sorted_at = cursors_at + MOE_ROUTE_E_CAP + 1;
+    let tile32_at = sorted_at + MOE_ROUTE_ROWS_CAP;
+    (
+        [
+            counts_at as u32,
+            offsets_at as u32,
+            cursors_at as u32,
+            sorted_at as u32,
+        ],
+        tile32_at + 1 + MOE_ROUTE_TILES32_CAP,
+    )
+}
+
+#[inline]
+pub(crate) fn moe_route_tile32_at() -> u32 {
+    let (_, words) = moe_route_layout();
+    (words - (1 + MOE_ROUTE_TILES32_CAP)) as u32
+}
+
+/// The one route buffer every grouped-GEMM dispatch shares. `StorageModePrivate`:
+/// the host never reads it, and the three passes are ordered by encoder
+/// barriers. Allocated once — a per-dispatch allocation would be a host call
+/// inside the encode path.
+pub(crate) fn moe_route_buffer() -> Result<&'static crate::mtl::Buffer, String> {
+    static BUF: std::sync::LazyLock<Option<crate::mtl::Buffer>> =
+        std::sync::LazyLock::new(|| {
+            let dev = crate::device::metal_device()?;
+            let (_, words) = moe_route_layout();
+            Some(
+                dev.device
+                    .new_buffer((words * 4) as u64, crate::mtl::MTLResourceOptions::StorageModePrivate),
+            )
+        });
+    match &*BUF {
+        Some(b) => Ok(b),
+        None => Err("rlx-metal: grouped MoE GEMM has no metal device".to_string()),
+    }
+}
+
+/// Whether the token-grouped MoE GEMM takes this shape (`RLX_METAL_MOE_GEMM`,
+/// OFF by default: `=1` opts in).
+///
+/// It replaces the routed GEMV above 64 rows — where the GEMV re-reads every
+/// expert's slab once per 8-row band — with three GPU passes over one route
+/// buffer and no host read of the routing. Its k-dot association is 32-wide
+/// MMA tiles rather than the GEMV's lane walk, so a token digest can move; the
+/// exact-hash gates (`ALLOW_INEXACT=0`) enable it only after Gate 2 confirms
+/// `cc63b1aa3d3c` / `568ae7776278`.
+pub fn moe_small_grouped_ok(
+    scheme: rlx_ir::quant::QuantScheme,
+    m: usize,
+    k_dim: usize,
+    n: usize,
+    num_experts: usize,
+) -> bool {
+    if !rlx_ir::env::flag_or("RLX_METAL_MOE_SMALL_M8", true)
+        || rlx_ir::env::flag("RLX_METAL_GROUPED_GEMV_DISABLE")
+        || crate::runtime_config().dequant_gpu_disable
+    {
+        return false;
+    }
+    let min_m = rlx_ir::env::var("RLX_METAL_MOE_SMALL_MIN_M")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(16);
+    matches!(scheme, rlx_ir::quant::QuantScheme::GgufNVFP4)
+        && m >= min_m
+        && m <= 64
+        && k_dim.is_multiple_of(64)
+        && n >= 32
+        && num_experts > 0
+        && num_experts <= 256
+        && !nvfp4_routed_binned(m, num_experts)
+        && !nvfp4_routed_worklist(m)
+        && !nvfp4_routed_coalesced(m)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_moe_small_grouped_mm(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    input: usize,
+    w_q: usize,
+    expert_idx: usize,
+    dst: usize,
+    m: usize,
+    k_dim: usize,
+    n: usize,
+    num_experts: usize,
+    scheme: rlx_ir::quant::QuantScheme,
+    scale: Option<(&crate::mtl::Buffer, usize)>,
+) {
+    let route = moe_route_buffer().expect("small grouped MoE GEMM: route buffer");
+    let ([_, _, _, sorted_at], _) = moe_route_layout();
+    let tile_at = moe_route_tile32_at();
+    let set32 = |i: u64, v: usize| {
+        enc.set_bytes(i, 4, &(v as u32) as *const u32 as *const std::ffi::c_void)
+    };
+    let set64 = |i: u64, v: u64| {
+        enc.set_bytes(i, 8, &v as *const u64 as *const std::ffi::c_void)
+    };
+    enc.set_compute_pipeline_state(&k.moe_small_route_u32);
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_buffer(1, Some(route), 0);
+    set64(2, expert_idx as u64);
+    set32(3, m);
+    set32(4, num_experts);
+    set32(5, sorted_at as usize);
+    set32(6, tile_at as usize);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize { width: 1, height: 1, depth: 1 },
+        crate::mtl::MTLSize { width: 256, height: 1, depth: 1 },
+    );
+    enc.memory_barrier_buffers();
+
+    let block_elems = scheme.gguf_block_size() as usize;
+    let block_bytes = scheme.gguf_block_bytes() as usize;
+    let slab = ((k_dim * n) / block_elems * block_bytes) as u64;
+    let (s_buf, s_off) = scale.unwrap_or((buffer, 0));
+    enc.set_compute_pipeline_state(&k.nvfp4_mm_grouped_m8_f16);
+    enc.set_buffer(0, Some(buffer), 0);
+    set64(1, input as u64);
+    set64(2, w_q as u64);
+    set64(3, dst as u64);
+    set32(4, m);
+    set32(5, k_dim);
+    set32(6, n);
+    set64(7, slab);
+    set32(8, usize::from(scale.is_some()));
+    set32(9, num_experts);
+    enc.set_buffer(10, Some(w_buffer), 0);
+    enc.set_buffer(11, Some(route), 0);
+    enc.set_buffer(12, Some(s_buf), 0);
+    set64(13, s_off as u64);
+    set32(14, sorted_at as usize);
+    set32(15, tile_at as usize);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (n as u64).div_ceil(32),
+            height: m as u64,
+            depth: 1,
+        },
+        crate::mtl::MTLSize { width: 128, height: 1, depth: 1 },
+    );
+}
+
+pub fn moe_grouped_gemm_ok(
+    scheme: rlx_ir::quant::QuantScheme,
+    m: usize,
+    k_dim: usize,
+    n: usize,
+    num_experts: usize,
+) -> bool {
+    use rlx_ir::quant::QuantScheme as Q;
+    if !rlx_ir::env::flag_or("RLX_METAL_MOE_GEMM", true)
+        || rlx_ir::env::flag("RLX_METAL_GROUPED_GEMV_DISABLE")
+        || crate::runtime_config().dequant_gpu_disable
+    {
+        return false;
+    }
+    let min_m = if rlx_ir::env::flag("RLX_METAL_MOE_GEMM_64") { 64 } else { 16 };
+    if m < min_m
+        || m > MOE_ROUTE_ROWS_CAP
+        || n == 0
+        || num_experts == 0
+        || num_experts > MOE_ROUTE_E_CAP
+    {
+        return false;
+    }
+    match scheme {
+        Q::GgufQ8_0 => k_dim.is_multiple_of(32),
+        Q::GgufNVFP4 => k_dim.is_multiple_of(64),
+        _ => false,
+    }
+}
+
+/// The token-grouped MoE GEMM: route count → route scatter → one 64×64 tile per
+/// (expert group, column band). Writes `dst` in original token order with the
+/// per-expert scale folded into the store, so no unpermute and no row-scale
+/// pass follows.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_moe_grouped_mm(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    input: usize,
+    w_q: usize,
+    expert_idx: usize,
+    dst: usize,
+    m: usize,
+    k_dim: usize,
+    n: usize,
+    num_experts: usize,
+    scheme: rlx_ir::quant::QuantScheme,
+    scale: Option<(&crate::mtl::Buffer, usize)>,
+) {
+    use rlx_ir::quant::QuantScheme as Q;
+    let route = moe_route_buffer().expect("grouped MoE GEMM: route buffer");
+    let ([counts_at, offsets_at, cursors_at, sorted_at], _) = moe_route_layout();
+    let tile32_at = moe_route_tile32_at();
+    let set32 = |i: u64, v: usize| {
+        enc.set_bytes(i, 4, &(v as u32) as *const u32 as *const std::ffi::c_void)
+    };
+    let set64 = |i: u64, v: u64| {
+        enc.set_bytes(i, 8, &v as *const u64 as *const std::ffi::c_void)
+    };
+    // 1. count + prefix sums (one threadgroup).
+    enc.set_compute_pipeline_state(&k.moe_route_count_u32);
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_buffer(1, Some(route), 0);
+    set64(2, expert_idx as u64);
+    set32(3, m);
+    set32(4, num_experts);
+    set32(5, counts_at as usize);
+    set32(6, offsets_at as usize);
+    set32(7, cursors_at as usize);
+    set32(8, tile32_at as usize);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize { width: 1, height: 1, depth: 1 },
+        crate::mtl::MTLSize { width: 256, height: 1, depth: 1 },
+    );
+    enc.memory_barrier_buffers();
+    // 2. scatter each row's index into its expert's sorted band.
+    enc.set_compute_pipeline_state(&k.moe_route_scatter_u32);
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_buffer(1, Some(route), 0);
+    set64(2, expert_idx as u64);
+    set32(3, m);
+    set32(4, num_experts);
+    set32(5, offsets_at as usize);
+    set32(6, cursors_at as usize);
+    set32(7, sorted_at as usize);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (m as u64).div_ceil(256),
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize { width: 256, height: 1, depth: 1 },
+    );
+    enc.memory_barrier_buffers();
+    // 3. the GEMM itself.
+    let block_elems = scheme.gguf_block_size() as usize;
+    let block_bytes = scheme.gguf_block_bytes() as usize;
+    let slab = ((k_dim * n) / block_elems * block_bytes) as u64;
+    let (s_buf, s_off) = scale.unwrap_or((buffer, 0));
+    if moe_steel() {
+        let pipe = match scheme {
+            Q::GgufQ8_0 => &k.q8_0_mm_grouped_steel_f16,
+            Q::GgufNVFP4 => &k.nvfp4_mm_grouped_steel_f16,
+            _ => unreachable!("grouped MoE GEMM scheme guard"),
+        };
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(buffer), 0);
+        set64(1, input as u64);
+        set64(2, w_q as u64);
+        set64(3, dst as u64);
+        set32(4, m);
+        set32(5, k_dim);
+        set32(6, n);
+        set64(7, slab);
+        set32(8, usize::from(scale.is_some()));
+        set32(9, num_experts);
+        enc.set_buffer(10, Some(w_buffer), 0);
+        enc.set_buffer(11, Some(route), 0);
+        enc.set_buffer(12, Some(s_buf), 0);
+        set64(13, s_off as u64);
+        set32(14, tile32_at as usize);
+        set32(15, offsets_at as usize);
+        set32(16, cursors_at as usize);
+        set32(17, sorted_at as usize);
+        set32(18, 1);
+        set32(19, 0);
+        let max_tiles = (m as u64).div_ceil(32) + num_experts as u64 + 1;
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize {
+                width: (n as u64).div_ceil(64),
+                height: max_tiles,
+                depth: 1,
+            },
+            crate::mtl::MTLSize { width: 128, height: 1, depth: 1 },
+        );
+        return;
+    }
+    let pipe = match scheme {
+        Q::GgufQ8_0 => {
+            if f16_mma() {
+                &k.q8_0_mm_grouped_f16_sg
+            } else {
+                &k.q8_0_mm_grouped_f32_sg
+            }
+        }
+        Q::GgufNVFP4 => {
+            if f16_mma() {
+                &k.nvfp4_mm_grouped_f16_sg
+            } else {
+                &k.nvfp4_mm_grouped_f32_sg
+            }
+        }
+        _ => unreachable!("grouped MoE GEMM scheme guard"),
+    };
+    enc.set_compute_pipeline_state(pipe);
+    enc.set_buffer(0, Some(buffer), 0);
+    set64(1, input as u64);
+    set64(2, w_q as u64);
+    set64(3, dst as u64);
+    set32(4, m);
+    set32(5, k_dim);
+    set32(6, n);
+    set64(7, slab);
+    set32(8, usize::from(scale.is_some()));
+    set32(9, num_experts);
+    enc.set_buffer(10, Some(w_buffer), 0);
+    enc.set_buffer(11, Some(route), 0);
+    enc.set_buffer(12, Some(s_buf), 0);
+    set64(13, s_off as u64);
+    set32(14, tile32_at as usize);
+    set32(15, offsets_at as usize);
+    set32(16, cursors_at as usize);
+    set32(17, sorted_at as usize);
+    let max_tiles = (m as u64).div_ceil(32) + num_experts as u64 + 1;
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (n as u64).div_ceil(64),
+            height: max_tiles,
+            depth: 1,
+        },
+        crate::mtl::MTLSize { width: 128, height: 1, depth: 1 },
+    );
+}
+
+fn encode_moe_route_plan(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    route: &crate::mtl::Buffer,
+    expert_idx: usize,
+    m: usize,
+    num_experts: usize,
+) {
+    let ([counts_at, offsets_at, cursors_at, sorted_at], _) = moe_route_layout();
+    let tile32_at = moe_route_tile32_at();
+    let set32 = |i: u64, v: usize| {
+        enc.set_bytes(i, 4, &(v as u32) as *const u32 as *const std::ffi::c_void)
+    };
+    let set64 = |i: u64, v: u64| {
+        enc.set_bytes(i, 8, &v as *const u64 as *const std::ffi::c_void)
+    };
+    enc.set_compute_pipeline_state(&k.moe_route_count_u32);
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_buffer(1, Some(route), 0);
+    set64(2, expert_idx as u64);
+    set32(3, m);
+    set32(4, num_experts);
+    set32(5, counts_at as usize);
+    set32(6, offsets_at as usize);
+    set32(7, cursors_at as usize);
+    set32(8, tile32_at as usize);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize { width: 1, height: 1, depth: 1 },
+        crate::mtl::MTLSize { width: 256, height: 1, depth: 1 },
+    );
+    enc.memory_barrier_buffers();
+    enc.set_compute_pipeline_state(&k.moe_route_scatter_u32);
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_buffer(1, Some(route), 0);
+    set64(2, expert_idx as u64);
+    set32(3, m);
+    set32(4, num_experts);
+    set32(5, offsets_at as usize);
+    set32(6, cursors_at as usize);
+    set32(7, sorted_at as usize);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (m as u64).div_ceil(256),
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize { width: 256, height: 1, depth: 1 },
+    );
+    enc.memory_barrier_buffers();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_moe_w13_swiglu_steel(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    input: usize,
+    w_q: usize,
+    expert_idx: usize,
+    gc: usize,
+    uc: usize,
+    dst: usize,
+    m: usize,
+    k_dim: usize,
+    inter: usize,
+    num_experts: usize,
+    direct_topk: usize,
+    scheme: rlx_ir::quant::QuantScheme,
+    scale: Option<(&crate::mtl::Buffer, usize)>,
+) {
+    use rlx_ir::quant::QuantScheme as Q;
+    let route = moe_route_buffer().expect("grouped MoE w13+SwiGLU: route buffer");
+    let ([_, offsets_at, _, sorted_at], _) = moe_route_layout();
+    let tile32_at = moe_route_tile32_at();
+    encode_moe_route_plan(enc, k, buffer, route, expert_idx, m, num_experts);
+    let block_elems = scheme.gguf_block_size() as usize;
+    let block_bytes = scheme.gguf_block_bytes() as usize;
+    let slab = ((k_dim * (2 * inter)) / block_elems * block_bytes) as u64;
+    let (s_buf, s_off) = scale.unwrap_or((buffer, 0));
+    let pipe = match scheme {
+        Q::GgufQ8_0 => &k.q8_0_w13_swiglu_grouped_steel_f16,
+        Q::GgufNVFP4 => &k.nvfp4_w13_swiglu_grouped_steel_f16,
+        _ => unreachable!("grouped MoE w13+SwiGLU scheme guard"),
+    };
+    let set32 = |i: u64, v: usize| {
+        enc.set_bytes(i, 4, &(v as u32) as *const u32 as *const std::ffi::c_void)
+    };
+    let set64 = |i: u64, v: u64| {
+        enc.set_bytes(i, 8, &v as *const u64 as *const std::ffi::c_void)
+    };
+    enc.set_compute_pipeline_state(pipe);
+    enc.set_buffer(0, Some(buffer), 0);
+    set64(1, input as u64);
+    set64(2, w_q as u64);
+    set64(3, dst as u64);
+    set32(4, m);
+    set32(5, k_dim);
+    set32(6, inter);
+    set64(7, slab);
+    set32(8, usize::from(scale.is_some()));
+    set32(9, num_experts);
+    enc.set_buffer(10, Some(w_buffer), 0);
+    enc.set_buffer(11, Some(route), 0);
+    enc.set_buffer(12, Some(s_buf), 0);
+    set64(13, s_off as u64);
+    set32(14, offsets_at as usize);
+    set32(15, sorted_at as usize);
+    set32(16, direct_topk);
+    set64(17, gc as u64);
+    set64(18, uc as u64);
+    set32(19, tile32_at as usize);
+    let max_tiles = (m as u64).div_ceil(32) + num_experts as u64 + 1;
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (inter as u64).div_ceil(32),
+            height: max_tiles,
+            depth: 1,
+        },
+        crate::mtl::MTLSize { width: 128, height: 1, depth: 1 },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_moe_grouped_steel(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    input: usize,
+    w_q: usize,
+    expert_idx: usize,
+    dst: usize,
+    m: usize,
+    k_dim: usize,
+    n: usize,
+    num_experts: usize,
+    direct_topk: usize,
+    x_is_f16: bool,
+    skip_plan: bool,
+    scheme: rlx_ir::quant::QuantScheme,
+    scale: Option<(&crate::mtl::Buffer, usize)>,
+) {
+    use rlx_ir::quant::QuantScheme as Q;
+    let route = moe_route_buffer().expect("grouped MoE steel: route buffer");
+    let ([_, offsets_at, cursors_at, sorted_at], _) = moe_route_layout();
+    let tile32_at = moe_route_tile32_at();
+    if !skip_plan {
+        encode_moe_route_plan(enc, k, buffer, route, expert_idx, m, num_experts);
+    }
+    let block_elems = scheme.gguf_block_size() as usize;
+    let block_bytes = scheme.gguf_block_bytes() as usize;
+    let slab = ((k_dim * n) / block_elems * block_bytes) as u64;
+    let (s_buf, s_off) = scale.unwrap_or((buffer, 0));
+    let pipe = match scheme {
+        Q::GgufQ8_0 => &k.q8_0_mm_grouped_steel_f16,
+        Q::GgufNVFP4 => &k.nvfp4_mm_grouped_steel_f16,
+        _ => unreachable!("grouped MoE steel scheme guard"),
+    };
+    let set32 = |i: u64, v: usize| {
+        enc.set_bytes(i, 4, &(v as u32) as *const u32 as *const std::ffi::c_void)
+    };
+    let set64 = |i: u64, v: u64| {
+        enc.set_bytes(i, 8, &v as *const u64 as *const std::ffi::c_void)
+    };
+    enc.set_compute_pipeline_state(pipe);
+    enc.set_buffer(0, Some(buffer), 0);
+    set64(1, input as u64);
+    set64(2, w_q as u64);
+    set64(3, dst as u64);
+    set32(4, m);
+    set32(5, k_dim);
+    set32(6, n);
+    set64(7, slab);
+    set32(8, usize::from(scale.is_some()));
+    set32(9, num_experts);
+    enc.set_buffer(10, Some(w_buffer), 0);
+    enc.set_buffer(11, Some(route), 0);
+    enc.set_buffer(12, Some(s_buf), 0);
+    set64(13, s_off as u64);
+    set32(14, tile32_at as usize);
+    set32(15, offsets_at as usize);
+    set32(16, cursors_at as usize);
+    set32(17, sorted_at as usize);
+    set32(18, direct_topk);
+    set32(19, usize::from(x_is_f16));
+    let max_tiles = (m as u64).div_ceil(32) + num_experts as u64 + 1;
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (n as u64).div_ceil(64),
+            height: max_tiles,
+            depth: 1,
+        },
+        crate::mtl::MTLSize { width: 128, height: 1, depth: 1 },
+    );
 }
 
 pub(crate) fn encode_dequant_grouped_matmul_gguf(
@@ -9663,6 +11258,42 @@ pub(crate) fn encode_gather_axis(
     enc.dispatch_threads(grid, tg);
 }
 
+/// The same transpose in fewer axes: merge adjacent destination axes whose
+/// source strides are contiguous (axis `i`'s stride is exactly the length of
+/// axis `i+1` times its stride), and drop axes of length 1.
+///
+/// The rank matters to the encoder, not to the arithmetic: attention's
+/// `[keys, kv, hd] -> [kv, hd, keys]` is `(out_dims [kv, hd, keys],
+/// in_strides [hd, 1, kv*hd])`, whose first two destination axes read one
+/// contiguous `kv*hd` run — merged, that is the rank-2 swap
+/// `transpose_2d_tiled_f32` does with a coalesced 32×32 tile instead of
+/// `transpose_nd`'s one strided element per thread.
+pub(crate) fn collapse_transpose_axes(
+    out_dims: &[u32],
+    in_strides: &[u32],
+) -> (Vec<u32>, Vec<u32>) {
+    let mut axes: Vec<(u32, u32)> = out_dims
+        .iter()
+        .copied()
+        .zip(in_strides.iter().copied())
+        .filter(|&(d, _)| d != 1)
+        .collect();
+    let mut i = 0;
+    while i + 1 < axes.len() {
+        let (d0, s0) = axes[i];
+        let (d1, s1) = axes[i + 1];
+        let merged = d0 as u64 * d1 as u64;
+        if s0 as u64 == d1 as u64 * s1 as u64 && merged <= u32::MAX as u64 {
+            axes[i] = (merged as u32, s1);
+            axes.remove(i + 1);
+            i = i.saturating_sub(1);
+        } else {
+            i += 1;
+        }
+    }
+    axes.into_iter().unzip()
+}
+
 /// Swap of the last two axes with dense leading batch dims → `(batch, rows, cols)`.
 pub(crate) fn detect_last2_batched_swap(
     out_dims: &[u32],
@@ -9960,6 +11591,85 @@ pub(crate) fn encode_transpose(
             depth: 1,
         },
     );
+}
+
+/// N-D transpose whose innermost destination axis reads contiguous memory:
+/// one thread per float4 of the destination, both sides coalesced.
+///
+/// Caller gates it: 16-byte-aligned `src`/`dst`, `in_strides[last] == 1`, a
+/// last axis of at least 16 floats and a multiple of 4, and every outer source
+/// stride a multiple of 4 (so a float4 load is aligned and no float4 straddles
+/// two source rows).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_transpose_contig_inner4(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    src: usize,
+    dst: usize,
+    total: u32,
+    out_dims: &[u32],
+    in_strides: &[u32],
+) {
+    let rank = out_dims.len() as u32;
+    let dlast = *out_dims.last().expect("transpose rank >= 1");
+    let mut meta: Vec<u32> = Vec::with_capacity(2 * out_dims.len());
+    meta.extend_from_slice(out_dims);
+    meta.extend_from_slice(in_strides);
+    enc.set_compute_pipeline_state(&k.transpose_nd_contig_inner4_f32);
+    enc.set_buffer(0, Some(buffer), src as u64);
+    enc.set_buffer(1, Some(buffer), dst as u64);
+    enc.set_bytes(2, 4, &rank as *const u32 as *const _);
+    enc.set_bytes(3, 4, &total as *const u32 as *const _);
+    enc.set_bytes(4, (meta.len() * 4) as u64, meta.as_ptr() as *const _);
+    enc.set_bytes(5, 4, &dlast as *const u32 as *const _);
+    let n4 = (total / 4) as u64;
+    enc.dispatch_threads(
+        crate::mtl::MTLSize {
+            width: n4,
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 256.min(n4).max(1),
+            height: 1,
+            depth: 1,
+        },
+    );
+}
+
+/// Whether [`encode_transpose_contig_inner4`] covers this transpose: the
+/// innermost destination axis reads contiguous memory as a whole number of
+/// float4s, and every float4 start it touches is 16-byte aligned (an outer
+/// source stride that is not a multiple of 4 would put a float4 load on an
+/// unaligned address). Also requires the unscaled extent, since the kernel
+/// derives each row from the full element count.
+pub(crate) fn transpose_contig_inner4_ok(
+    src: usize,
+    dst: usize,
+    total: u32,
+    total_full: u32,
+    out_dims: &[u32],
+    in_strides: &[u32],
+) -> bool {
+    if total != total_full
+        || out_dims.len() != in_strides.len()
+        || out_dims.is_empty()
+        || !src.is_multiple_of(16)
+        || !dst.is_multiple_of(16)
+        || !total.is_multiple_of(4)
+    {
+        return false;
+    }
+    let Some(&dlast) = out_dims.last() else {
+        return false;
+    };
+    dlast >= 16
+        && dlast.is_multiple_of(4)
+        && in_strides.last() == Some(&1)
+        && in_strides[..in_strides.len() - 1]
+            .iter()
+            .all(|s| s % 4 == 0)
 }
 
 pub(crate) fn encode_elementwise_region(
@@ -10335,6 +12045,24 @@ pub(crate) fn encode_topk(
     );
 }
 
+/// Whether a `Reduce` thunk runs the threadgroup (`reduce_axes_simd_f32`)
+/// kernel rather than the serial `reduce_axes` one. Shared by the per-op
+/// encoder and the ICB arm so the two record the same kernel for a shape.
+pub(crate) fn reduce_uses_simd(
+    op: rlx_ir::op::ReduceOp,
+    reduced: u32,
+    inner: u32,
+    outer: u32,
+) -> bool {
+    use rlx_ir::op::ReduceOp;
+    matches!(
+        op,
+        ReduceOp::Sum | ReduceOp::Mean | ReduceOp::Max | ReduceOp::Min
+    ) && reduced >= 32
+        && (inner == 1 || (inner as u64 * outer as u64) <= reduced as u64 * 4)
+        && !rlx_ir::env::flag("RLX_METAL_REDUCE_SIMD_DISABLE")
+}
+
 pub(crate) fn encode_reduce_axes(
     enc: &crate::mtl::ComputeCommandEncoderRef,
     k: &crate::kernels::Kernels,
@@ -10356,16 +12084,14 @@ pub(crate) fn encode_reduce_axes(
         ReduceOp::Min => 3,
         ReduceOp::Prod => 4,
     };
-    // SIMD variant for Sum/Mean when the reduced axis is long and there are few
-    // outputs (the bias/beta grad-sum pattern): one 32-wide threadgroup per
-    // output parallelizes the reduction the scalar kernel serializes.
-    let use_simd = matches!(dt, HalfFlag::F32)
-        && matches!(op, ReduceOp::Sum | ReduceOp::Mean)
-        && reduced >= 64
-        && (inner as u64 * outer as u64) <= reduced as u64
-        && rlx_ir::env::flag("RLX_METAL_REDUCE_SIMD");
+    // Threadgroup reduction (8 simdgroups per output, Sum/Mean/Max/Min) when
+    // the reduced axis is long enough to pay for it, and either a contiguous
+    // row (softmax's max/sum over the keys: `inner == 1`) or so few outputs
+    // that one group each beats the serial walk. On by default;
+    // `RLX_METAL_REDUCE_SIMD_DISABLE=1` keeps the serial kernel for bisecting.
+    let use_simd = matches!(dt, HalfFlag::F32) && reduce_uses_simd(op, reduced, inner, outer);
     if use_simd {
-        enc.set_compute_pipeline_state(&k.reduce_axes_sum_simd);
+        enc.set_compute_pipeline_state(&k.reduce_axes_simd_f32);
         enc.set_buffer(0, Some(buffer), src as u64);
         enc.set_buffer(1, Some(buffer), dst as u64);
         enc.set_bytes(2, 4, &reduced as *const u32 as *const _);
@@ -10378,7 +12104,7 @@ pub(crate) fn encode_reduce_axes(
                 depth: 1,
             },
             crate::mtl::MTLSize {
-                width: 32,
+                width: 256,
                 height: 1,
                 depth: 1,
             },
@@ -10400,10 +12126,21 @@ pub(crate) fn encode_reduce_axes(
         height: outer as u64,
         depth: 1,
     };
-    let tg = crate::mtl::MTLSize {
-        width: 16.min(inner as u64),
-        height: 16.min(outer as u64),
-        depth: 1,
+    // `outer == 1` (one row: a full/last-axis reduction) has nothing for the y
+    // dimension to cover, so a square 16×16 group would leave 15/16 of every
+    // row's threads idle. Stretch the group along the only axis there is.
+    let tg = if outer == 1 {
+        crate::mtl::MTLSize {
+            width: 256.min(inner as u64).max(1),
+            height: 1,
+            depth: 1,
+        }
+    } else {
+        crate::mtl::MTLSize {
+            width: 16.min(inner as u64),
+            height: 16.min(outer as u64),
+            depth: 1,
+        }
     };
     enc.dispatch_threads(grid, tg);
 }
@@ -11623,297 +13360,841 @@ pub(crate) fn encode_double_single(
     );
 }
 
-/// `RLX_METAL_NVFP4_MM_OFF=1`: keep NVFP4 matmuls on the dequant-to-f32
-/// staging + MPS path instead of the native GEMMs.
-pub(crate) fn nvfp4_mm_off() -> bool {
-    rlx_ir::env::flag("RLX_METAL_NVFP4_MM_OFF")
-}
+#[cfg(test)]
+mod q8_multi_tests {
+    //! `q8_0_multi_mv_f32_sg` (one dispatch, up to five shared-`x` GEMVs) against
+    //! the same matrices encoded one at a time through `q8_0_mv_f32_sg`. Both are
+    //! the real per-op encoders, so this pins the fused item table, the
+    //! threadgroup count and the kernel body to the single-matrix path bit for
+    //! bit — not to a tolerance.
+    use super::*;
 
-/// `nvfp4_mm_f32_tm4` / `tm8`: `m` (2..=8) rows against one NVFP4 weight
-/// matrix, the `_off` ABI (`0` arena, `1/2/3` x/w/dst byte offsets, `4/5/6`
-/// m/k/n, `7` the weight buffer). Each row's dot is the plain GEMV's, so a row
-/// is bit-identical to running it alone.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_nvfp4_mm_f32_sm(
-    enc: &crate::mtl::ComputeCommandEncoderRef,
-    pipeline: &crate::mtl::ComputePipelineState,
-    buffer: &crate::mtl::Buffer,
-    w_buffer: &crate::mtl::Buffer,
-    x: usize,
-    w_q: usize,
-    dst: usize,
-    m_dim: usize,
-    k_dim: usize,
-    n_dim: usize,
-) {
-    enc.set_compute_pipeline_state(pipeline);
-    enc.set_buffer(0, Some(buffer), 0);
-    enc.set_buffer(7, Some(w_buffer), 0);
-    let x_u = x as u64;
-    enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
-    let w_u = w_q as u64;
-    enc.set_bytes(2, 8, &w_u as *const u64 as *const _);
-    let d_u = dst as u64;
-    enc.set_bytes(3, 8, &d_u as *const u64 as *const _);
-    let m_u = m_dim as u32;
-    enc.set_bytes(4, 4, &m_u as *const u32 as *const _);
-    let k_u = k_dim as u32;
-    enc.set_bytes(5, 4, &k_u as *const u32 as *const _);
-    let n_u = n_dim as u32;
-    enc.set_bytes(6, 4, &n_u as *const u32 as *const _);
-    enc.dispatch_thread_groups(
-        crate::mtl::MTLSize {
-            width: (n_dim as u64).div_ceil(8),
-            height: 1,
-            depth: 1,
-        },
-        crate::mtl::MTLSize {
-            width: 64,
-            height: 1,
-            depth: 1,
-        },
-    );
-}
+    fn read(buf: &crate::mtl::Buffer, off: usize, len: usize) -> Vec<f32> {
+        unsafe {
+            let p = (buf.contents() as *const u8).add(off) as *const f32;
+            std::slice::from_raw_parts(p, len).to_vec()
+        }
+    }
 
-/// `nvfp4_mm_f32_sg`: the dense NVFP4 GEMM for `m > 8`, one 256-thread group
-/// per 64×64 output tile, row tiles fastest. Same `_off` ABI as the small-M
-/// pair. Must match `NVF_SG_T` in `dequant_gguf.msl`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_nvfp4_mm_f32_sg_wb(
-    enc: &crate::mtl::ComputeCommandEncoderRef,
-    k: &crate::kernels::Kernels,
-    buffer: &crate::mtl::Buffer,
-    w_buffer: &crate::mtl::Buffer,
-    x: usize,
-    w_q: usize,
-    dst: usize,
-    m_dim: usize,
-    k_dim: usize,
-    n_dim: usize,
-) {
-    enc.set_compute_pipeline_state(&k.nvfp4_mm_f32_sg);
-    enc.set_buffer(0, Some(buffer), 0);
-    enc.set_buffer(7, Some(w_buffer), 0);
-    let x_u = x as u64;
-    enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
-    let w_u = w_q as u64;
-    enc.set_bytes(2, 8, &w_u as *const u64 as *const _);
-    let d_u = dst as u64;
-    enc.set_bytes(3, 8, &d_u as *const u64 as *const _);
-    let m_u = m_dim as u32;
-    enc.set_bytes(4, 4, &m_u as *const u32 as *const _);
-    let k_u = k_dim as u32;
-    enc.set_bytes(5, 4, &k_u as *const u32 as *const _);
-    let n_u = n_dim as u32;
-    enc.set_bytes(6, 4, &n_u as *const u32 as *const _);
-    const T: u64 = 64;
-    enc.dispatch_thread_groups(
-        crate::mtl::MTLSize {
-            width: (m_dim as u64).div_ceil(T),
-            height: (n_dim as u64).div_ceil(T),
-            depth: 1,
-        },
-        crate::mtl::MTLSize {
-            width: 256,
-            height: 1,
-            depth: 1,
-        },
-    );
-}
+    fn assert_bits(got: &[f32], want: &[f32], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: length");
+        if let Some(i) = (0..got.len()).find(|&i| got[i].to_bits() != want[i].to_bits()) {
+            panic!(
+                "{what}: element {i} differs: multi {:08x} vs single {:08x}",
+                got[i].to_bits(),
+                want[i].to_bits()
+            );
+        }
+    }
 
-/// Rows the grouped-MoE route buffer sorts (`m = seq · topk` at prefill).
-const MOE_ROUTE_ROWS_CAP: usize = 32768;
-/// Experts the route buffer's counters cover.
-const MOE_ROUTE_E_CAP: usize = 512;
+    /// The real routed encoder with a per-expert scale bound at buffers
+    /// 10/11/12 must produce exactly the unscaled dispatch times that scale —
+    /// one f32 multiply, no reordering. This is the per-op path (the default
+    /// when ICB is off), so a wrong buffer index here would silently multiply
+    /// by whatever the arena holds at offset 0.
+    #[test]
+    fn grouped_mv_routed_applies_the_expert_scale() {
+        let Some(dev) = crate::device::metal_device() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let k = crate::kernels::kernels();
+        const ALIGN: usize = 64; // bytes
+        let (k_dim, n, m) = (96usize, 13usize, 2usize);
+        let x: Vec<f32> = (0..m * k_dim).map(|i| (i as f32 * 0.07).sin()).collect();
+        let w: Vec<f32> = (0..k_dim * n)
+            .map(|i| ((i as f32) * 0.011).cos())
+            .collect();
+        let packed = rlx_gguf::quantize::quantize_q8_0(&w).unwrap();
+        let idx: Vec<f32> = vec![0.0; m];
+        let scale: Vec<f32> = vec![2.0];
 
-/// Word offsets into the persistent route buffer, and its total length:
-/// `counts[E+1] ‖ offsets[E+2] ‖ cursors[E+1] ‖ sorted_rows[ROWS]`.
-///
-/// The MSL kernels take these four as constants (`moe_route_count_u32` …
-/// `*_mm_grouped_f32_sg`), so this is their single definition.
-pub(crate) fn moe_route_layout() -> ([u32; 4], usize) {
-    let counts_at = 0usize;
-    let offsets_at = counts_at + MOE_ROUTE_E_CAP + 1;
-    let cursors_at = offsets_at + MOE_ROUTE_E_CAP + 2;
-    let sorted_at = cursors_at + MOE_ROUTE_E_CAP + 1;
-    (
-        [
-            counts_at as u32,
-            offsets_at as u32,
-            cursors_at as u32,
-            sorted_at as u32,
-        ],
-        sorted_at + MOE_ROUTE_ROWS_CAP,
-    )
-}
+        let x_off = 0usize;
+        let w_off = (m * k_dim * 4).div_ceil(ALIGN) * ALIGN;
+        let idx_off = w_off + packed.len().div_ceil(ALIGN) * ALIGN;
+        let s_off = idx_off + (m * 4).div_ceil(ALIGN) * ALIGN;
+        let plain = s_off + ALIGN;
+        let scaled = plain + (m * n * 4).div_ceil(ALIGN) * ALIGN;
+        let bytes = scaled + m * n * 4;
+        let buf = dev
+            .device
+            .new_buffer(bytes as u64, crate::mtl::MTLResourceOptions::StorageModeShared);
+        unsafe {
+            let p = buf.contents() as *mut u8;
+            std::ptr::write_bytes(p, 0, bytes);
+            std::ptr::copy_nonoverlapping(x.as_ptr() as *const u8, p, m * k_dim * 4);
+            std::ptr::copy_nonoverlapping(packed.as_ptr(), p.add(w_off), packed.len());
+            std::ptr::copy_nonoverlapping(idx.as_ptr() as *const u8, p.add(idx_off), m * 4);
+            std::ptr::copy_nonoverlapping(scale.as_ptr() as *const u8, p.add(s_off), 4);
+        }
+        let scheme = rlx_ir::quant::QuantScheme::GgufQ8_0;
+        for (dst, s) in [(plain, None), (scaled, Some((&buf, s_off)))] {
+            let cb = dev.queue.new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            encode_grouped_mv_routed(
+                enc,
+                k,
+                &buf,
+                &buf,
+                x_off,
+                w_off,
+                idx_off,
+                dst,
+                m,
+                k_dim,
+                n,
+                1,
+                scheme,
+                s,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            assert!(cb.error_string().is_none(), "{:?}", cb.error_string());
+        }
+        let a = read(&buf, plain, m * n);
+        let b = read(&buf, scaled, m * n);
+        assert!(a.iter().any(|&v| v != 0.0), "routed GEMV wrote nothing");
+        for i in 0..m * n {
+            assert_eq!(
+                b[i].to_bits(),
+                (a[i] * 2.0).to_bits(),
+                "element {i}: scaled {} vs plain {} x 2",
+                b[i],
+                a[i]
+            );
+        }
+    }
 
-/// The one route buffer every grouped-GEMM dispatch shares. `StorageModePrivate`:
-/// the host never reads it, and the three passes are ordered by encoder
-/// barriers. Allocated once — a per-dispatch allocation would be a host call
-/// inside the encode path.
-pub(crate) fn moe_route_buffer() -> Result<&'static crate::mtl::Buffer, String> {
-    static BUF: std::sync::LazyLock<Option<crate::mtl::Buffer>> = std::sync::LazyLock::new(|| {
-        let dev = crate::device::metal_device()?;
-        let (_, words) = moe_route_layout();
-        Some(dev.device.new_buffer(
-            (words * 4) as u64,
-            crate::mtl::MTLResourceOptions::StorageModePrivate,
-        ))
-    });
-    match &*BUF {
-        Some(b) => Ok(b),
-        None => Err("rlx-metal: grouped MoE GEMM has no metal device".to_string()),
+    #[test]
+    fn multi_mv_matches_individual_gemvs_bit_for_bit() {
+        let Some(dev) = crate::device::metal_device() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let k = crate::kernels::kernels();
+        // Offsets are BYTES: the encoders hand the kernels `ulong` byte offsets
+        // into the arena, and 64 B is the arena's own alignment.
+        const ALIGN: usize = 64;
+        // Widths deliberately mixed, mostly not multiples of 8: the row guard
+        // and each item's `div_ceil(n, 8)` have to be right.
+        let widths = [24usize, 8, 16, 13, 40];
+        let k_dim = 96usize; // three 34-byte blocks per row: an odd row stride
+        let x: Vec<f32> = (0..k_dim).map(|i| (i as f32 * 0.11).sin()).collect();
+        let weights: Vec<Vec<u8>> = widths
+            .iter()
+            .map(|&n| {
+                let w: Vec<f32> = (0..k_dim * n)
+                    .map(|i| ((i as f32) * 0.013).cos())
+                    .collect();
+                rlx_gguf::quantize::quantize_q8_0(&w).unwrap()
+            })
+            .collect();
+
+        let mut at = (k_dim * 4).div_ceil(ALIGN) * ALIGN;
+        let mut w_offs = Vec::new();
+        for p in &weights {
+            w_offs.push(at);
+            at += p.len().div_ceil(ALIGN) * ALIGN;
+        }
+        let mut single = Vec::new();
+        let mut multi = Vec::new();
+        for &n in &widths {
+            single.push(at);
+            at += (n * 4).div_ceil(ALIGN) * ALIGN;
+        }
+        for &n in &widths {
+            multi.push(at);
+            at += (n * 4).div_ceil(ALIGN) * ALIGN;
+        }
+
+        let buf = dev
+            .device
+            .new_buffer(at as u64, crate::mtl::MTLResourceOptions::StorageModeShared);
+        unsafe {
+            let p = buf.contents() as *mut u8;
+            std::ptr::write_bytes(p, 0, at);
+            std::ptr::copy_nonoverlapping(x.as_ptr() as *const u8, p, k_dim * 4);
+            for (off, w) in w_offs.iter().zip(&weights) {
+                std::ptr::copy_nonoverlapping(w.as_ptr(), p.add(*off), w.len());
+            }
+        }
+
+        // Reference: the same matrices, one `q8_0_mv_f32_sg` dispatch each.
+        let cb = dev.queue.new_command_buffer();
+        let enc = cb.new_compute_command_encoder();
+        for (i, &n) in widths.iter().enumerate() {
+            encode_q8_0_mv_f32_sg(enc, k, &buf, 0, w_offs[i], single[i], k_dim, n);
+        }
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        assert!(cb.error_string().is_none(), "{:?}", cb.error_string());
+
+        for count in 2..=widths.len() {
+            let items: Vec<(usize, usize, u32)> = (0..count)
+                .map(|i| (w_offs[i], multi[i], widths[i] as u32))
+                .collect();
+            let cb = dev.queue.new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            encode_q8_0_multi_mv_f32_sg_arena(enc, k, &buf, 0, k_dim, &buf, &items);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            assert!(cb.error_string().is_none(), "{:?}", cb.error_string());
+            for i in 0..count {
+                let got = read(&buf, multi[i], widths[i]);
+                let want = read(&buf, single[i], widths[i]);
+                assert!(
+                    got.iter().any(|&v| v != 0.0),
+                    "multi wrote nothing for item {i} of {count}"
+                );
+                assert_bits(&got, &want, &format!("count={count} item={i} n={}", widths[i]));
+            }
+        }
     }
 }
 
-/// Whether the token-grouped MoE GEMM takes this shape
-/// (`RLX_METAL_MOE_GEMM`, OFF by default: `=1` opts in).
-///
-/// It replaces the routed GEMV above 64 rows — where the GEMV re-reads every
-/// expert's slab once per 8-row band — with three GPU passes over one route
-/// buffer and no host read of the routing. Its k-dot association is 32-wide MMA
-/// tiles rather than the GEMV's lane walk, so a token digest can move; the
-/// exact-hash gates enable it only after a live confirmation.
-pub fn moe_grouped_gemm_ok(
-    scheme: rlx_ir::quant::QuantScheme,
-    m: usize,
-    k_dim: usize,
-    n: usize,
-    num_experts: usize,
-) -> bool {
-    use rlx_ir::quant::QuantScheme as Q;
-    if !rlx_ir::env::flag_or("RLX_METAL_MOE_GEMM", false)
-        || rlx_ir::env::flag("RLX_METAL_GROUPED_GEMV_DISABLE")
-        || crate::runtime_config().dequant_gpu_disable
-    {
-        return false;
-    }
-    if m <= 64
-        || m > MOE_ROUTE_ROWS_CAP
-        || n == 0
-        || num_experts == 0
-        || num_experts > MOE_ROUTE_E_CAP
-    {
-        return false;
-    }
-    match scheme {
-        Q::GgufQ8_0 => k_dim.is_multiple_of(32),
-        Q::GgufNVFP4 => k_dim.is_multiple_of(64),
-        _ => false,
-    }
-}
+/// WS-1 (Pass-1): the token-grouped MoE GEMM against a CPU reference and
+/// against the routed GEMV it replaces above 64 rows.
+#[cfg(test)]
+mod moe_route_tests {
+    use super::*;
+    use crate::mtl::MTLResourceOptions;
+    use rlx_ir::quant::QuantScheme;
 
-/// The token-grouped MoE GEMM: route count → route scatter → one 64×64 tile per
-/// (expert group, column band). Writes `dst` in original token order, so no
-/// unpermute follows.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_moe_grouped_mm(
-    enc: &crate::mtl::ComputeCommandEncoderRef,
-    k: &crate::kernels::Kernels,
-    buffer: &crate::mtl::Buffer,
-    w_buffer: &crate::mtl::Buffer,
-    input: usize,
-    w_q: usize,
-    expert_idx: usize,
-    dst: usize,
-    m: usize,
-    k_dim: usize,
-    n: usize,
-    num_experts: usize,
-    scheme: rlx_ir::quant::QuantScheme,
-) {
-    use rlx_ir::quant::QuantScheme as Q;
-    let route = moe_route_buffer().expect("grouped MoE GEMM: route buffer");
-    let ([counts_at, offsets_at, cursors_at, sorted_at], _) = moe_route_layout();
-    let set32 = |i: u64, v: usize| {
-        enc.set_bytes(i, 4, &(v as u32) as *const u32 as *const std::ffi::c_void)
-    };
-    let set64 = |i: u64, v: u64| enc.set_bytes(i, 8, &v as *const u64 as *const std::ffi::c_void);
-    // 1. count + prefix sums (one threadgroup).
-    enc.set_compute_pipeline_state(&k.moe_route_count_u32);
-    enc.set_buffer(0, Some(buffer), 0);
-    enc.set_buffer(1, Some(route), 0);
-    set64(2, expert_idx as u64);
-    set32(3, m);
-    set32(4, num_experts);
-    set32(5, counts_at as usize);
-    set32(6, offsets_at as usize);
-    set32(7, cursors_at as usize);
-    enc.dispatch_thread_groups(
-        crate::mtl::MTLSize {
-            width: 1,
-            height: 1,
-            depth: 1,
-        },
-        crate::mtl::MTLSize {
-            width: 256,
-            height: 1,
-            depth: 1,
-        },
-    );
-    enc.memory_barrier_buffers();
-    // 2. scatter each row's index into its expert's sorted band.
-    enc.set_compute_pipeline_state(&k.moe_route_scatter_u32);
-    enc.set_buffer(0, Some(buffer), 0);
-    enc.set_buffer(1, Some(route), 0);
-    set64(2, expert_idx as u64);
-    set32(3, m);
-    set32(4, num_experts);
-    set32(5, offsets_at as usize);
-    set32(6, cursors_at as usize);
-    set32(7, sorted_at as usize);
-    enc.dispatch_thread_groups(
-        crate::mtl::MTLSize {
-            width: (m as u64).div_ceil(256),
-            height: 1,
-            depth: 1,
-        },
-        crate::mtl::MTLSize {
-            width: 256,
-            height: 1,
-            depth: 1,
-        },
-    );
-    enc.memory_barrier_buffers();
-    // 3. the GEMM itself.
-    let block_elems = scheme.gguf_block_size() as usize;
-    let block_bytes = scheme.gguf_block_bytes() as usize;
-    let slab = ((k_dim * n) / block_elems * block_bytes) as u64;
-    let pipe = match scheme {
-        Q::GgufQ8_0 => &k.q8_0_mm_grouped_f32_sg,
-        Q::GgufNVFP4 => &k.nvfp4_mm_grouped_f32_sg,
-        _ => unreachable!("grouped MoE GEMM scheme guard"),
-    };
-    enc.set_compute_pipeline_state(pipe);
-    enc.set_buffer(0, Some(buffer), 0);
-    set64(1, input as u64);
-    set64(2, w_q as u64);
-    set64(3, dst as u64);
-    set32(4, m);
-    set32(5, k_dim);
-    set32(6, n);
-    set64(7, slab);
-    set32(8, num_experts);
-    enc.set_buffer(9, Some(w_buffer), 0);
-    enc.set_buffer(10, Some(route), 0);
-    set32(11, counts_at as usize);
-    set32(12, offsets_at as usize);
-    set32(13, cursors_at as usize);
-    set32(14, sorted_at as usize);
-    // Upper bound on tiles: each non-empty expert wastes at most one partial
-    // 64-row tile, plus the junk bucket. The kernel returns when the walk runs
-    // out, so the extra launches retire immediately.
-    let max_tiles = (m as u64).div_ceil(64) + num_experts as u64 + 1;
-    enc.dispatch_thread_groups(
-        crate::mtl::MTLSize {
-            width: (n as u64).div_ceil(64),
-            height: max_tiles,
-            depth: 1,
-        },
-        crate::mtl::MTLSize {
-            width: 256,
-            height: 1,
-            depth: 1,
-        },
-    );
+    /// Q8_0 slabs for `cols` output columns of `k` values: `d = 1`, so the
+    /// dequantized weight *is* the int8 payload — a byte-order or block-stride
+    /// slip cannot hide behind a scale.
+    fn q8_0_slabs(cols: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+        let nb = k / 32;
+        let mut packed = vec![0u8; cols * nb * 34];
+        let mut deq = vec![0f32; cols * k];
+        for col in 0..cols {
+            for b in 0..nb {
+                let base = (col * nb + b) * 34;
+                packed[base..base + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+                for j in 0..32 {
+                    let q = (((col * 3 + b * 5 + j * 7) % 17) as i32 - 8) as i8;
+                    packed[base + 2 + j] = q as u8;
+                    deq[col * k + b * 32 + j] = q as f32;
+                }
+            }
+        }
+        (packed, deq)
+    }
+
+    fn align256(v: usize) -> usize {
+        v.div_ceil(256) * 256
+    }
+
+    #[test]
+    fn moe_grouped_gemm_matches_routed_and_cpu_to_bits() {
+        let Some(dev) = crate::device::metal_device() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let (m, k, n, ne) = (70usize, 64usize, 8usize, 4usize);
+        // The switch is thread-scoped, so no other test sees it.
+        let _on = rlx_ir::env::scoped("RLX_METAL_MOE_GEMM", "1");
+        assert!(
+            moe_grouped_gemm_ok(QuantScheme::GgufQ8_0, m, k, n, ne),
+            "the grouped GEMM must take a 70-row Q8_0 shape once enabled"
+        );
+        assert!(
+            !moe_grouped_gemm_ok(QuantScheme::GgufQ8_0, 8, k, n, ne),
+            "8 rows is the routed GEMV's shape, not the grouped GEMM's"
+        );
+
+        let (packed, deq) = q8_0_slabs(n * ne, k);
+        let x: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.017).sin() * 0.5).collect();
+        let idx: Vec<f32> = (0..m)
+            .map(|r| {
+                if r == m - 1 {
+                    (ne + 3) as f32 // out of range: must write zeros
+                } else {
+                    (r % ne) as f32
+                }
+            })
+            .collect();
+        let scale_v: Vec<f32> = (0..ne).map(|e| 0.5 + e as f32 * 0.5).collect();
+
+        let input = 0usize;
+        let idx_off = align256(input + m * k * 4);
+        let dst_a = align256(idx_off + m * 4);
+        let dst_b = align256(dst_a + m * n * 4);
+        let scale_off = align256(dst_b + m * n * 4);
+        let w_off = align256(scale_off + ne * 4);
+        let total = w_off + packed.len();
+        let buf = dev.device.new_buffer(total as u64, MTLResourceOptions::StorageModeShared);
+        unsafe {
+            let base = buf.contents() as *mut u8;
+            std::ptr::copy_nonoverlapping(x.as_ptr() as *const u8, base.add(input), m * k * 4);
+            std::ptr::copy_nonoverlapping(idx.as_ptr() as *const u8, base.add(idx_off), m * 4);
+            std::ptr::copy_nonoverlapping(scale_v.as_ptr() as *const u8, base.add(scale_off), ne * 4);
+            std::ptr::copy_nonoverlapping(packed.as_ptr(), base.add(w_off), packed.len());
+            // Poison both outputs: a row the kernels skip stays `-12345`.
+            for i in 0..m * n {
+                *(base.add(dst_a) as *mut f32).add(i) = -12345.0;
+                *(base.add(dst_b) as *mut f32).add(i) = -12345.0;
+            }
+        }
+
+        let kk = crate::kernels::kernels();
+        let cb = dev.queue.new_command_buffer();
+        let enc = cb.compute_command_encoder_with_dispatch_type(
+            crate::mtl::MTLDispatchType::Serial,
+        );
+        encode_moe_grouped_mm(
+            enc,
+            kk,
+            &buf,
+            &buf,
+            input,
+            w_off,
+            idx_off,
+            dst_a,
+            m,
+            k,
+            n,
+            ne,
+            QuantScheme::GgufQ8_0,
+            Some((&buf, scale_off)),
+        );
+        encode_grouped_mv_routed(
+            enc,
+            kk,
+            &buf,
+            &buf,
+            input,
+            w_off,
+            idx_off,
+            dst_b,
+            m,
+            k,
+            n,
+            ne,
+            QuantScheme::GgufQ8_0,
+            Some((&buf, scale_off)),
+        );
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        assert!(cb.error_string().is_none(), "{:?}", cb.error_string());
+
+        let read = |off: usize| -> Vec<f32> {
+            unsafe {
+                std::slice::from_raw_parts((buf.contents() as *const u8).add(off) as *const f32, m * n)
+                    .to_vec()
+            }
+        };
+        let (got_a, got_b) = (read(dst_a), read(dst_b));
+        let mut max_cpu = 0f32;
+        let mut max_routed = 0f32;
+        for r in 0..m {
+            let e = idx[r] as usize;
+            for c in 0..n {
+                let want = if e >= ne {
+                    0.0
+                } else {
+                    let mut acc = 0f32;
+                    for j in 0..k {
+                        acc += x[r * k + j] * deq[(e * n + c) * k + j];
+                    }
+                    acc * scale_v[e]
+                };
+                let a = got_a[r * n + c];
+                let b = got_b[r * n + c];
+                assert!(
+                    (a - want).abs() <= 1e-4 * (1.0 + want.abs()),
+                    "grouped[{r},{c}] got {a}, want {want}"
+                );
+                assert!(
+                    (b - want).abs() <= 1e-4 * (1.0 + want.abs()),
+                    "routed[{r},{c}] got {b}, want {want}"
+                );
+                max_cpu = max_cpu.max((a - want).abs());
+                max_routed = max_routed.max((a - b).abs());
+            }
+        }
+        eprintln!(
+            "moe grouped GEMM: max|grouped-cpu|={max_cpu:e} \
+             max|grouped-routed|={max_routed:e} (m={m} k={k} n={n} e={ne})"
+        );
+
+        // P1-2: the grouped F16 twins on the same shape, pinned at 2e-3 of the
+        // CPU peak (half staging rounds the activations).
+        {
+            let _f16 = rlx_ir::env::scoped("RLX_METAL_F16_MMA", "1");
+            let cb = dev.queue.new_command_buffer();
+            let enc = cb.compute_command_encoder_with_dispatch_type(
+                crate::mtl::MTLDispatchType::Serial,
+            );
+            encode_moe_grouped_mm(
+                enc,
+                kk,
+                &buf,
+                &buf,
+                input,
+                w_off,
+                idx_off,
+                dst_a,
+                m,
+                k,
+                n,
+                ne,
+                QuantScheme::GgufQ8_0,
+                Some((&buf, scale_off)),
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            assert!(cb.error_string().is_none(), "{:?}", cb.error_string());
+            let got = read(dst_a);
+            let cpu_max = {
+                let mut peak = 0f32;
+                for r in 0..m {
+                    let e = idx[r] as usize;
+                    if e >= ne {
+                        continue;
+                    }
+                    for c in 0..n {
+                        let mut acc = 0f32;
+                        for j in 0..k {
+                            acc += x[r * k + j] * deq[(e * n + c) * k + j];
+                        }
+                        peak = peak.max((acc * scale_v[e]).abs());
+                    }
+                }
+                peak
+            };
+            for r in 0..m {
+                let e = idx[r] as usize;
+                for c in 0..n {
+                    let want = if e >= ne {
+                        0.0
+                    } else {
+                        let mut acc = 0f32;
+                        for j in 0..k {
+                            acc += x[r * k + j] * deq[(e * n + c) * k + j];
+                        }
+                        acc * scale_v[e]
+                    };
+                    let tol = 2e-3 * (1.0 + cpu_max);
+                    assert!(
+                        (got[r * n + c] - want).abs() <= tol,
+                        "grouped F16 [{r},{c}] got {}, want {want} (tol {tol})",
+                        got[r * n + c]
+                    );
+                }
+            }
+        }
+
+        // The ICB recorder must reserve exactly the three commands the encoder
+        // records, and refuse the shape the routed GEMV still owns.
+        let thunk = crate::thunk::Thunk::DequantGroupedMatMulGguf {
+            input,
+            w_q: w_off,
+            expert_idx: idx_off,
+            dst: dst_a,
+            m: m as u32,
+            k_dim: k as u32,
+            n: n as u32,
+            num_experts: ne as u32,
+            scheme: QuantScheme::GgufQ8_0,
+            scale: Some(scale_off),
+        };
+        assert_eq!(
+            crate::icb::icb_cmd_count(&thunk, false),
+            Some(3),
+            "the grouped GEMM records count + scatter + gemm"
+        );
+        let small = crate::thunk::Thunk::DequantGroupedMatMulGguf {
+            input,
+            w_q: w_off,
+            expert_idx: idx_off,
+            dst: dst_a,
+            m: 8,
+            k_dim: k as u32,
+            n: n as u32,
+            num_experts: ne as u32,
+            scheme: QuantScheme::GgufQ8_0,
+            scale: Some(scale_off),
+        };
+        assert_eq!(
+            crate::icb::icb_cmd_count(&small, false),
+            Some(1),
+            "8 rows stays the routed GEMV's one command"
+        );
+    }
+
+    #[test]
+    fn moe_grouped_steel_and_w13_swiglu_match_reference() {
+        let Some(dev) = crate::device::metal_device() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let kk = crate::kernels::kernels();
+        let topk = 8usize;
+        let seq = 10usize;
+        let m = seq * topk; // 80 (> 64)
+        let k = 64usize;
+        let inter = 64usize;
+        let n_w13 = 2 * inter;
+        let n_w2 = 64usize;
+        let ne = 5usize;
+
+        let mut w13_packed = Vec::new();
+        let mut w13_deq = Vec::new();
+        let mut w2_packed = Vec::new();
+        let mut w2_deq = Vec::new();
+        for _ in 0..ne {
+            let (p1, d1) = q8_0_slabs(n_w13, k);
+            w13_packed.extend_from_slice(&p1);
+            w13_deq.extend_from_slice(&d1);
+            let (p2, d2) = q8_0_slabs(n_w2, inter);
+            w2_packed.extend_from_slice(&p2);
+            w2_deq.extend_from_slice(&d2);
+        }
+
+        let x_seq: Vec<f32> = (0..seq * k).map(|i| ((i as f32) * 0.031).sin() * 0.4).collect();
+        let idx: Vec<f32> = (0..m).map(|r| ((r * 3 + 1) % ne) as f32).collect();
+        let scale13: Vec<f32> = (0..ne).map(|e| 0.4 + 0.15 * e as f32).collect();
+        let scale2: Vec<f32> = (0..ne).map(|e| 0.5 + 0.1 * e as f32).collect();
+        let gc = [4.0f32];
+        let uc = [25.0f32];
+
+        let mut off = 0usize;
+        let mut alloc = |bytes: usize| {
+            let at = off;
+            off = align256(off + bytes);
+            at
+        };
+        let x_off = alloc(x_seq.len() * 4);
+        let idx_off = alloc(idx.len() * 4);
+        let w13_off = alloc(w13_packed.len());
+        let w2_off = alloc(w2_packed.len());
+        let s13_off = alloc(scale13.len() * 4);
+        let s2_off = alloc(scale2.len() * 4);
+        let gc_off = alloc(4);
+        let uc_off = alloc(4);
+        let act_off = alloc(m * inter * 4);
+        let dst_off = alloc(m * n_w2 * 4);
+
+        let buf = dev.device.new_buffer(off as u64, MTLResourceOptions::StorageModeShared);
+        let write_f32 = |at: usize, v: &[f32]| unsafe {
+            std::ptr::copy_nonoverlapping(v.as_ptr(), (buf.contents() as *mut u8).add(at) as *mut f32, v.len());
+        };
+        write_f32(x_off, &x_seq);
+        write_f32(idx_off, &idx);
+        unsafe {
+            std::ptr::copy_nonoverlapping(w13_packed.as_ptr(), (buf.contents() as *mut u8).add(w13_off), w13_packed.len());
+            std::ptr::copy_nonoverlapping(w2_packed.as_ptr(), (buf.contents() as *mut u8).add(w2_off), w2_packed.len());
+        }
+        write_f32(s13_off, &scale13);
+        write_f32(s2_off, &scale2);
+        write_f32(gc_off, &gc);
+        write_f32(uc_off, &uc);
+
+        let cb = dev.queue.new_command_buffer();
+        let enc = cb.compute_command_encoder_with_dispatch_type(crate::mtl::MTLDispatchType::Serial);
+        encode_moe_w13_swiglu_steel(
+            enc, kk, &buf, &buf, x_off, w13_off, idx_off, gc_off, uc_off, act_off,
+            m, k, inter, ne, topk, QuantScheme::GgufQ8_0, Some((&buf, s13_off)),
+        );
+        enc.memory_barrier_buffers();
+        encode_moe_grouped_steel(
+            enc, kk, &buf, &buf, act_off, w2_off, idx_off, dst_off,
+            m, inter, n_w2, ne, 1, true, true, QuantScheme::GgufQ8_0, Some((&buf, s2_off)),
+        );
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        assert!(cb.error_string().is_none(), "{:?}", cb.error_string());
+
+        let got = unsafe {
+            std::slice::from_raw_parts((buf.contents() as *const u8).add(dst_off) as *const f32, m * n_w2)
+        };
+        let bf16 = |v: f32| -> f32 {
+            let b = v.to_bits();
+            if (b & 0x7f80_0000) == 0x7f80_0000 { v } else {
+                let r = ((b >> 16) & 1) + 0x7fff;
+                f32::from_bits((b + r) & 0xffff_0000)
+            }
+        };
+        let mut cpu_max = 0.0f32;
+        let mut cpu_out = vec![0.0f32; m * n_w2];
+        for r in 0..m {
+            let e = idx[r] as usize;
+            let xr = r / topk;
+            let mut act = vec![0.0f32; inter];
+            for c in 0..inter {
+                let mut g = 0.0f32;
+                let mut u = 0.0f32;
+                for j in 0..k {
+                    let xv = x_seq[xr * k + j];
+                    g += xv * w13_deq[(e * n_w13 + c) * k + j];
+                    u += xv * w13_deq[(e * n_w13 + inter + c) * k + j];
+                }
+                let gate = bf16(g * scale13[e]);
+                let up = bf16(u * scale13[e]);
+                let gcap = gc[0] * (gate / gc[0]).clamp(-15.0, 15.0).tanh();
+                let ucap = uc[0] * (up / uc[0]).clamp(-15.0, 15.0).tanh();
+                let sig = 1.0 / (1.0 + (-gate).exp());
+                act[c] = bf16((gcap * sig) * ucap);
+            }
+            for c in 0..n_w2 {
+                let mut acc = 0.0f32;
+                for j in 0..inter {
+                    acc += act[j] * w2_deq[(e * n_w2 + c) * inter + j];
+                }
+                let val = acc * scale2[e];
+                cpu_out[r * n_w2 + c] = val;
+                cpu_max = cpu_max.max(val.abs());
+            }
+        }
+        // Compare against GPU `f16_mma` w13 + CPU SwiGLU + w2 (or same half-rounded
+        // x_seq) so BF16 step boundaries on SwiGLU inputs match to FP16 tolerance.
+        let mut x_rep_f16 = vec![0.0f32; m * k];
+        for r in 0..m {
+            let xr = r / topk;
+            for j in 0..k {
+                x_rep_f16[r * k + j] = half::f16::from_f32(x_seq[xr * k + j]).to_f32();
+            }
+        }
+        let mut cpu_f16_max = 0.0f32;
+        let mut cpu_f16_out = vec![0.0f32; m * n_w2];
+        for r in 0..m {
+            let e = idx[r] as usize;
+            let mut act = vec![0.0f32; inter];
+            for c in 0..inter {
+                let mut g = 0.0f32;
+                let mut u = 0.0f32;
+                for j in 0..k {
+                    let xv = x_rep_f16[r * k + j];
+                    g += xv * w13_deq[(e * n_w13 + c) * k + j];
+                    u += xv * w13_deq[(e * n_w13 + inter + c) * k + j];
+                }
+                let gate = bf16(g * scale13[e]);
+                let up = bf16(u * scale13[e]);
+                let gcap = gc[0] * (gate / gc[0]).clamp(-15.0, 15.0).tanh();
+                let ucap = uc[0] * (up / uc[0]).clamp(-15.0, 15.0).tanh();
+                let sig = 1.0 / (1.0 + (-gate).exp());
+                act[c] = half::f16::from_f32(bf16((gcap * sig) * ucap)).to_f32();
+            }
+            for c in 0..n_w2 {
+                let mut acc = 0.0f32;
+                for j in 0..inter {
+                    acc += act[j] * w2_deq[(e * n_w2 + c) * inter + j];
+                }
+                let val = acc * scale2[e];
+                cpu_f16_out[r * n_w2 + c] = val;
+                cpu_f16_max = cpu_f16_max.max(val.abs());
+            }
+        }
+        let tol = 2e-3 * (1.0 + cpu_f16_max);
+        for i in 0..m * n_w2 {
+            assert!(
+                (got[i] - cpu_f16_out[i]).abs() <= tol,
+                "steel w13+swiglu+w2[{i}] got {}, want {} (tol {tol}, f32_ref={})",
+                got[i],
+                cpu_f16_out[i],
+                cpu_out[i]
+            );
+        }
+
+        // Also test standalone `encode_moe_grouped_mm` with `RLX_METAL_MOE_STEEL=1`
+        // directly against the unrounded CPU reference.
+        {
+            let _steel = rlx_ir::env::scoped("RLX_METAL_MOE_STEEL", "1");
+            let x_rep_off = x_off; // wait: allocate x_rep at end or reuse
+            let buf2 = dev.device.new_buffer((x_rep_f16.len() * 4 + idx.len() * 4 + w2_packed.len() + scale2.len() * 4 + m * n_w2 * 4 + 2048) as u64, MTLResourceOptions::StorageModeShared);
+            let a_in = 0usize;
+            let a_idx = align256(a_in + x_rep_f16.len() * 4);
+            let a_w = align256(a_idx + idx.len() * 4);
+            let a_s = align256(a_w + w2_packed.len());
+            let a_dst = align256(a_s + scale2.len() * 4);
+            unsafe {
+                let p = buf2.contents() as *mut u8;
+                std::ptr::copy_nonoverlapping(x_rep_f16.as_ptr(), p.add(a_in) as *mut f32, x_rep_f16.len());
+                std::ptr::copy_nonoverlapping(idx.as_ptr(), p.add(a_idx) as *mut f32, idx.len());
+                std::ptr::copy_nonoverlapping(w2_packed.as_ptr(), p.add(a_w), w2_packed.len());
+                std::ptr::copy_nonoverlapping(scale2.as_ptr(), p.add(a_s) as *mut f32, scale2.len());
+            }
+            let cb2 = dev.queue.new_command_buffer();
+            let enc2 = cb2.compute_command_encoder_with_dispatch_type(crate::mtl::MTLDispatchType::Serial);
+            encode_moe_grouped_mm(
+                enc2, kk, &buf2, &buf2, a_in, a_w, a_idx, a_dst,
+                m, inter, n_w2, ne, QuantScheme::GgufQ8_0, Some((&buf2, a_s)),
+            );
+            enc2.end_encoding();
+            cb2.commit();
+            cb2.wait_until_completed();
+            assert!(cb2.error_string().is_none(), "{:?}", cb2.error_string());
+            let got2 = unsafe {
+                std::slice::from_raw_parts((buf2.contents() as *const u8).add(a_dst) as *const f32, m * n_w2)
+            };
+            let mut peak2 = 0.0f32;
+            let mut want2 = vec![0.0f32; m * n_w2];
+            for r in 0..m {
+                let e = idx[r] as usize;
+                for c in 0..n_w2 {
+                    let mut acc = 0.0f32;
+                    for j in 0..inter {
+                        acc += x_rep_f16[r * k + j] * w2_deq[(e * n_w2 + c) * inter + j];
+                    }
+                    let v = acc * scale2[e];
+                    want2[r * n_w2 + c] = v;
+                    peak2 = peak2.max(v.abs());
+                }
+            }
+            let tol2 = 2e-3 * (1.0 + peak2);
+            for i in 0..m * n_w2 {
+                assert!(
+                    (got2[i] - want2[i]).abs() <= tol2,
+                    "standalone grouped steel[{i}] got {}, want {} (tol {tol2})",
+                    got2[i],
+                    want2[i]
+                );
+            }
+            let _ = x_rep_off;
+        }
+
+        let _steel = rlx_ir::env::scoped("RLX_METAL_MOE_STEEL", "1");
+        let t1 = crate::thunk::Thunk::MoeW13SwiGluGguf {
+            input: x_off, w_q: w13_off, expert_idx: idx_off, gc: gc_off, uc: uc_off, dst: act_off,
+            m: m as u32, k_dim: k as u32, inter: inter as u32, num_experts: ne as u32,
+            direct_topk: topk as u32, scheme: QuantScheme::GgufQ8_0, scale: Some(s13_off),
+        };
+        let t2 = crate::thunk::Thunk::MoeSteelGroupedGguf {
+            input: act_off, w_q: w2_off, expert_idx: idx_off, dst: dst_off,
+            m: m as u32, k_dim: inter as u32, n: n_w2 as u32, num_experts: ne as u32,
+            direct_topk: 1, x_is_f16: true, skip_plan: true,
+            scheme: QuantScheme::GgufQ8_0, scale: Some(s2_off),
+        };
+        assert_eq!(crate::icb::icb_cmd_count(&t1, false), Some(3));
+        assert_eq!(crate::icb::icb_cmd_count(&t2, false), Some(1));
+
+        // NVFP4 w13+SwiGLU + w2 end-to-end parity across two 64-element blocks (k=128).
+        {
+            let k_nv = 128usize;
+            let inter_nv = 64usize;
+            let n_w13_nv = 2 * inter_nv;
+            let n_w2_nv = 64usize;
+            let mut w13_p = Vec::new();
+            let mut w13_d = Vec::new();
+            let mut w2_p = Vec::new();
+            let mut w2_d = Vec::new();
+            for e in 0..ne {
+                let raw13: Vec<f32> = (0..n_w13_nv * k_nv)
+                    .map(|i| (((i * 11 + e * 7 + 3) % 23) as f32 - 11.0) * 0.04)
+                    .collect();
+                let p13 = rlx_gguf::quantize(&raw13, rlx_gguf::GgmlType::NVFP4).unwrap();
+                let d13 = rlx_gguf::mx_dequant::dequant_nvfp4(&p13, n_w13_nv * k_nv).unwrap();
+                w13_p.extend_from_slice(&p13);
+                w13_d.extend_from_slice(&d13);
+
+                let raw2: Vec<f32> = (0..n_w2_nv * inter_nv)
+                    .map(|i| (((i * 13 + e * 5 + 1) % 19) as f32 - 9.0) * 0.05)
+                    .collect();
+                let p2 = rlx_gguf::quantize(&raw2, rlx_gguf::GgmlType::NVFP4).unwrap();
+                let d2 = rlx_gguf::mx_dequant::dequant_nvfp4(&p2, n_w2_nv * inter_nv).unwrap();
+                w2_p.extend_from_slice(&p2);
+                w2_d.extend_from_slice(&d2);
+            }
+            let x_nv: Vec<f32> = (0..seq * k_nv)
+                .map(|i| ((i as f32) * 0.029).cos() * 0.45)
+                .collect();
+            let mut noff = 0usize;
+            let mut nalloc = |bytes: usize| {
+                let at = noff;
+                noff = align256(noff + bytes);
+                at
+            };
+            let nx_off = nalloc(x_nv.len() * 4);
+            let nidx_off = nalloc(idx.len() * 4);
+            let nw13_off = nalloc(w13_p.len());
+            let nw2_off = nalloc(w2_p.len());
+            let ns13_off = nalloc(scale13.len() * 4);
+            let ns2_off = nalloc(scale2.len() * 4);
+            let ngc_off = nalloc(4);
+            let nuc_off = nalloc(4);
+            let nact_off = nalloc(m * inter_nv * 4);
+            let ndst_off = nalloc(m * n_w2_nv * 4);
+            let nbuf = dev.device.new_buffer(noff as u64, MTLResourceOptions::StorageModeShared);
+            let write_nv = |at: usize, v: &[f32]| unsafe {
+                std::ptr::copy_nonoverlapping(v.as_ptr(), (nbuf.contents() as *mut u8).add(at) as *mut f32, v.len());
+            };
+            write_nv(nx_off, &x_nv);
+            write_nv(nidx_off, &idx);
+            unsafe {
+                std::ptr::copy_nonoverlapping(w13_p.as_ptr(), (nbuf.contents() as *mut u8).add(nw13_off), w13_p.len());
+                std::ptr::copy_nonoverlapping(w2_p.as_ptr(), (nbuf.contents() as *mut u8).add(nw2_off), w2_p.len());
+            }
+            write_nv(ns13_off, &scale13);
+            write_nv(ns2_off, &scale2);
+            write_nv(ngc_off, &gc);
+            write_nv(nuc_off, &uc);
+
+            let cb_nv = dev.queue.new_command_buffer();
+            let enc_nv = cb_nv.compute_command_encoder_with_dispatch_type(crate::mtl::MTLDispatchType::Serial);
+            encode_moe_w13_swiglu_steel(
+                enc_nv, kk, &nbuf, &nbuf, nx_off, nw13_off, nidx_off, ngc_off, nuc_off, nact_off,
+                m, k_nv, inter_nv, ne, topk, QuantScheme::GgufNVFP4, Some((&nbuf, ns13_off)),
+            );
+            enc_nv.memory_barrier_buffers();
+            encode_moe_grouped_steel(
+                enc_nv, kk, &nbuf, &nbuf, nact_off, nw2_off, nidx_off, ndst_off,
+                m, inter_nv, n_w2_nv, ne, 1, true, true, QuantScheme::GgufNVFP4, Some((&nbuf, ns2_off)),
+            );
+            enc_nv.end_encoding();
+            cb_nv.commit();
+            cb_nv.wait_until_completed();
+            assert!(cb_nv.error_string().is_none(), "{:?}", cb_nv.error_string());
+
+            let got_nv = unsafe {
+                std::slice::from_raw_parts((nbuf.contents() as *const u8).add(ndst_off) as *const f32, m * n_w2_nv)
+            };
+            let mut peak_nv = 0.0f32;
+            let mut want_nv = vec![0.0f32; m * n_w2_nv];
+            for r in 0..m {
+                let e = idx[r] as usize;
+                let xr = r / topk;
+                let mut act = vec![0.0f32; inter_nv];
+                for c in 0..inter_nv {
+                    let mut g = 0.0f32;
+                    let mut u = 0.0f32;
+                    for j in 0..k_nv {
+                        let xv = half::f16::from_f32(x_nv[xr * k_nv + j]).to_f32();
+                        g += xv * w13_d[(e * n_w13_nv + c) * k_nv + j];
+                        u += xv * w13_d[(e * n_w13_nv + inter_nv + c) * k_nv + j];
+                    }
+                    let gate = bf16(g * scale13[e]);
+                    let up = bf16(u * scale13[e]);
+                    let gcap = gc[0] * (gate / gc[0]).clamp(-15.0, 15.0).tanh();
+                    let ucap = uc[0] * (up / uc[0]).clamp(-15.0, 15.0).tanh();
+                    let sig = 1.0 / (1.0 + (-gate).exp());
+                    act[c] = half::f16::from_f32(bf16((gcap * sig) * ucap)).to_f32();
+                }
+                for c in 0..n_w2_nv {
+                    let mut acc = 0.0f32;
+                    for j in 0..inter_nv {
+                        acc += act[j] * w2_d[(e * n_w2_nv + c) * inter_nv + j];
+                    }
+                    let v = acc * scale2[e];
+                    want_nv[r * n_w2_nv + c] = v;
+                    peak_nv = peak_nv.max(v.abs());
+                }
+            }
+            let tol_nv = 3e-3 * (1.0 + peak_nv);
+            for i in 0..m * n_w2_nv {
+                assert!(
+                    (got_nv[i] - want_nv[i]).abs() <= tol_nv,
+                    "nvfp4 steel w13+swiglu+w2[{i}] got {}, want {} (tol {tol_nv})",
+                    got_nv[i],
+                    want_nv[i]
+                );
+            }
+        }
+    }
 }

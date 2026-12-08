@@ -612,8 +612,18 @@ pub trait ExecutableGraph: Send {
         false
     }
 
+    /// GPU-resident input written only through device handles: zero the slot
+    /// and mark it resident, with no host mirror.
+    fn bind_gpu_handle_zeroed(&mut self, _name: &str) -> bool {
+        false
+    }
+
     fn has_gpu_handle(&self, _name: &str) -> bool {
         false
+    }
+
+    fn export_gpu_handle(&self, _name: &str) -> Option<crate::SharedGpuHandle> {
+        None
     }
 
     fn set_gpu_handle_feed(&mut self, _handle_name: &str, _output_index: usize) -> bool {
@@ -654,6 +664,33 @@ pub trait ExecutableGraph: Send {
     /// unsupported (caller keeps the host KV path).
     fn feed_kv_row(&mut self, _src_row: usize, _dst_row: usize, _row_elems: usize) -> bool {
         false
+    }
+
+    /// Queue `rows` contiguous rows (`src_row..+rows` -> `dst_row..+rows`)
+    /// so a whole round's state commit can run as one device-side batch
+    /// ([`Self::flush_copies`]). The default executes [`Self::feed_kv_row`]
+    /// per row so a backend without batching keeps immediate-feed behaviour.
+    fn queue_kv_range(
+        &mut self,
+        src_row: usize,
+        dst_row: usize,
+        rows: usize,
+        row_elems: usize,
+    ) -> bool {
+        if rows == 0 || row_elems == 0 {
+            return false;
+        }
+        for i in 0..rows {
+            if !self.feed_kv_row(src_row + i, dst_row + i, row_elems) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Execute every queued copy. Default: nothing was queued.
+    fn flush_copies(&mut self) -> bool {
+        true
     }
 
     /// Batch-major resident KV: `new` is `[B,1,row_elems]`, past is

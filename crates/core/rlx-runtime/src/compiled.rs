@@ -920,6 +920,27 @@ impl CompiledGraph {
         ok
     }
 
+    /// Keep input `name` resident on the device with **no host copy**, starting
+    /// from zeros. A K/V history handle the graph writes only through
+    /// `feed_kv_row` needs no host mirror: a resident handle with an empty
+    /// mirror keeps the arena's zeros as its initial state (which is what a
+    /// `vec![0f32; …]` there means) without the duplicate allocation or the
+    /// 1.5 GiB upload. False where the backend has no zeroed resident handles.
+    pub fn bind_gpu_handle_zeroed(&mut self, name: &str) -> bool {
+        let ok = self.inner.bind_gpu_handle_zeroed(name);
+        if ok && let Some(io) = self.io.as_mut() {
+            io.mark_input_bound(name);
+        }
+        ok
+    }
+
+    /// Export a resident GPU input handle's underlying device memory so a
+    /// sibling executable compiled inside [`crate::with_shared_gpu_handles`]
+    /// can read and write it directly without duplicating the allocation.
+    pub fn export_gpu_handle(&self, name: &str) -> Option<crate::SharedGpuHandle> {
+        self.inner.export_gpu_handle(name)
+    }
+
     /// ZERO-COPY in-place optimizer step over GPU-resident weights: the
     /// optimizer reads gradients and writes params directly on the unified-memory
     /// arena (no GPU→host→GPU roundtrip). `trainable[i] = (input_name, shape)`;
@@ -989,6 +1010,23 @@ impl CompiledGraph {
     /// in-place on device. Returns false when unsupported.
     pub fn feed_kv_row(&mut self, src_row: usize, dst_row: usize, row_elems: usize) -> bool {
         self.inner.feed_kv_row(src_row, dst_row, row_elems)
+    }
+
+    /// Queue a row-range fold (`src_row..+rows` -> `dst_row..+rows`) for one
+    /// batched device-side flush ([`Self::flush_copies`]). False when unsupported.
+    pub fn queue_kv_range(
+        &mut self,
+        src_row: usize,
+        dst_row: usize,
+        rows: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.inner.queue_kv_range(src_row, dst_row, rows, row_elems)
+    }
+
+    /// Execute every queued copy as one device-side batch.
+    pub fn flush_copies(&mut self) -> bool {
+        self.inner.flush_copies()
     }
 
     /// Batch-major resident KV feed (`past[b, dst_row]` ← `new[b, 0]`).

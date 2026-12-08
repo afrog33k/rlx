@@ -131,6 +131,37 @@ impl MetalExecutable {
         true
     }
 
+    /// Keep input `name` resident on the device **with no host copy**, starting
+    /// from zeros. The 1.500 GiB K/V handles of a verify pass are written only
+    /// through device handles (`feed_kv_row`); materialising a host `Vec<f32>`
+    /// for them costs a full duplicate of the arena planes and a 1.5 GiB memcpy
+    /// at bind time that writes over the zeros `alloc_shared` already placed.
+    /// False when the graph has no such input (the caller keeps a host mirror).
+    pub fn bind_gpu_handle_zeroed(&mut self, name: &str) -> bool {
+        let Some(&id) = self.input_ids.get(name) else {
+            return false;
+        };
+        if !self.arena.has_buffer(id) {
+            return false;
+        }
+        let cap = *self.arena.element_counts.get(&id).unwrap_or(&0);
+        let bytes = cap * self.arena.bytes_per_elem(id).max(1);
+        if cap == 0 {
+            return false;
+        }
+        let off = self.arena.byte_offset(id);
+        // SAFETY: `[off, off + bytes)` is this input's slot in the shared arena
+        // buffer; `bytes` is its slot capacity in bytes.
+        unsafe {
+            std::ptr::write_bytes((self.arena.buffer.contents() as *mut u8).add(off), 0, bytes);
+        }
+        self.gpu_handle_resident.insert(name.to_string());
+        // Empty host mirror: the arena is the source of truth, and `run` skips
+        // the upload for a resident handle.
+        self.gpu_handles.insert(name.to_string(), Vec::new());
+        true
+    }
+
     /// ZERO-COPY optimizer step for GPU-resident training. For each trainable
     /// weight — a resident arena `Input` bound via [`Self::bind_gpu_handle`] — whose
     /// gradient sits at output slot `1 + i` (backward outputs are

@@ -15,7 +15,6 @@ use std::sync::Arc;
 
 use super::*;
 
-/// Largest `k` the on-GPU `umap.knn` kernel handles (its private top-k size).
 const UMAP_KNN_GPU_MAX_K: u32 = 64;
 
 /// "Relu-first" opcode (canonical table in `rlx_ir::opcodes`; `0=relu …
@@ -83,6 +82,27 @@ impl ThunkSchedule {
         fab_scratch: &std::collections::HashMap<rlx_ir::NodeId, (usize, usize)>,
         weight_offs: &std::collections::HashMap<rlx_ir::NodeId, usize>,
     ) -> Self {
+        Self::compile_with_rng_fab_weights_and_shared(
+            graph,
+            arena,
+            rng,
+            fab_scratch,
+            weight_offs,
+            &std::collections::HashMap::new(),
+        )
+    }
+
+    /// Like [`Self::compile_with_rng_fab_weights`] with optional shared-input
+    /// offsets in an external GPU input `MTLBuffer` (tagged with
+    /// `SHARED_INPUT_TAG`).
+    pub fn compile_with_rng_fab_weights_and_shared(
+        graph: &Graph,
+        arena: &Arena,
+        rng: rlx_ir::RngOptions,
+        fab_scratch: &std::collections::HashMap<rlx_ir::NodeId, (usize, usize)>,
+        weight_offs: &std::collections::HashMap<rlx_ir::NodeId, usize>,
+        shared_input_offs: &std::collections::HashMap<rlx_ir::NodeId, usize>,
+    ) -> Self {
         let rng_shared = std::sync::Arc::new(std::sync::RwLock::new(rng));
         let mut thunks = Vec::with_capacity(graph.len());
 
@@ -91,6 +111,8 @@ impl ThunkSchedule {
                 arena.byte_offset(id)
             } else if let Some(&w) = weight_offs.get(&id) {
                 tag_weight_off(w)
+            } else if let Some(&s) = shared_input_offs.get(&id) {
+                tag_shared_input_off(s)
             } else {
                 usize::MAX
             }
@@ -3068,6 +3090,7 @@ impl ThunkSchedule {
                         n: n as u32,
                         num_experts: num_experts as u32,
                         scheme: *scheme,
+                        scale: (node.inputs.len() > 3).then(|| off(node.inputs[3])),
                     }
                 }
 
@@ -5104,8 +5127,6 @@ impl ThunkSchedule {
                     }
                 }
 
-                // k-NN top-k (rlx-umap's `umap.knn`, attrs = k as u32 LE) on
-                // the GPU; larger k keeps the registered host kernel.
                 Op::Custom { name, attrs, .. }
                     if name == "umap.knn"
                         && attrs.len() >= 4
@@ -5367,6 +5388,7 @@ impl ThunkSchedule {
         };
         fuse_decode_mlp_combined_gate_up(&mut thunks, &values);
         fuse_decode_swiglu_combined(&mut thunks, &values);
+        crate::thunk::fuse_moe_steel(&mut thunks, &values);
         fuse_narrow_clusters(&mut thunks);
 
         // Fused decode-layer MLP (m == 1 packed SwiGLU/GeGLU). Off-switch:
