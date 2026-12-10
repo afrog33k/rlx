@@ -49,6 +49,8 @@ pub mod mps_blas;
 
 mod fused_ew;
 #[cfg(rlx_metal_host)]
+mod pure_ir_match;
+#[cfg(rlx_metal_host)]
 pub mod mps_graph;
 
 #[cfg(rlx_metal_host)]

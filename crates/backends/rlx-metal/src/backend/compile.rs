@@ -264,7 +264,7 @@ impl MetalExecutable {
         }
         let fused = {
             use rlx_opt::pass::Pass;
-            rlx_opt::rlx_compile::dce::DeadCodeElimination.run(crate::fused_ew::fuse(fused))
+            rlx_opt::rlx_compile::dce::DeadCodeElimination.run(crate::fused_ew::fuse(crate::pure_ir_match::fuse(fused)))
         };
         // Per-node (qkv, attn) BYTE offsets for the surviving native FAB nodes,
         // relative to the FAB scratch base (resolved against the arena below).
@@ -320,7 +320,22 @@ impl MetalExecutable {
         let dequant_host_fallback = crate::runtime_config().dequant_gpu_disable
             || fused.nodes().iter().any(|n| match &n.op {
                 Op::DequantMatMul { scheme, .. } => {
-                    !crate::backend::has_metal_dequant_kernel(*scheme)
+                    let k_dim = n
+                        .inputs
+                        .first()
+                        .and_then(|&id| {
+                            let s = &fused.node(id).shape;
+                            s.dims().last().map(|d| d.unwrap_static())
+                        })
+                        .unwrap_or(0);
+                    let direct_gpu = matches!(
+                        *scheme,
+                        rlx_ir::quant::QuantScheme::GgufBF16 if k_dim % 8 == 0
+                    ) || matches!(
+                        *scheme,
+                        rlx_ir::quant::QuantScheme::GgufNVFP4 if k_dim % 64 == 0
+                    );
+                    !crate::backend::has_metal_dequant_kernel(*scheme) && !direct_gpu
                 }
                 // A bank the routed GEMV reads never reaches the host path.
                 Op::DequantGroupedMatMul { scheme, .. } => {
@@ -363,8 +378,11 @@ impl MetalExecutable {
                                 matches!(
                                     &c.op,
                                     Op::Custom { name: cname, .. }
-                                        if false
-                                ) || matches!(&c.op, Op::Narrow { .. } | Op::Reshape { .. })
+                                        if cname == "rlx.metal.rel_bias_gqa"
+                                ) || matches!(
+                                    &c.op,
+                                    Op::MatMul | Op::Narrow { .. } | Op::Reshape { .. }
+                                )
                             })
                     });
                 if !ok_consumers {
@@ -712,6 +730,7 @@ impl MetalExecutable {
                         // `is_quant` note above for what happens otherwise.
                         let tag_aware =
                             matches!(c.op, Op::MatMul | Op::DotGeneral { .. } | Op::Gather { .. })
+                                || matches!(&c.op, Op::Custom { name, .. } if crate::pure_ir_match::is_tag_aware_op(name))
                                 || folded_t(c)
                                 || fp8_weight
                                 || gguf_weight
@@ -1470,6 +1489,8 @@ impl MetalExecutable {
             kv_row_feeds: HashMap::new(),
             pending_copies: Vec::new(),
             copy_desc: None,
+            copy_local_scratch: Vec::new(),
+            copy_shared_scratch: Vec::new(),
             pending_copy_cb: None,
             feeds_propagated_on_gpu: false,
         };

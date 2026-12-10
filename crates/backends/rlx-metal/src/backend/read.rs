@@ -61,6 +61,12 @@ impl MetalExecutable {
     }
 
     pub fn read_gpu_handle(&self, name: &str) -> Option<Vec<f32>> {
+        if let Some(ref cb) = self.pending_copy_cb {
+            cb.wait_until_completed();
+        }
+        for cb in &self.pending_cmd_bufs {
+            cb.wait_until_completed();
+        }
         if let Some(&out_idx) = self.gpu_handle_feeds.get(name) {
             if out_idx < self.graph.outputs.len() {
                 return Some(self.read_graph_output_f32(out_idx));
@@ -68,7 +74,9 @@ impl MetalExecutable {
         }
         if self.gpu_handle_resident.contains(name) {
             if let Some(&id) = self.input_ids.get(name) {
-                return Some(self.arena.read_as_f32(id));
+                if self.arena.has_buffer(id) {
+                    return Some(self.arena.read_as_f32(id));
+                }
             }
         }
         self.gpu_handles.get(name).cloned()

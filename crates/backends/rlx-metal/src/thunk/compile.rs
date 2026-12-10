@@ -5389,6 +5389,7 @@ impl ThunkSchedule {
         fuse_decode_mlp_combined_gate_up(&mut thunks, &values);
         fuse_decode_swiglu_combined(&mut thunks, &values);
         crate::thunk::fuse_moe_steel(&mut thunks, &values);
+        crate::pure_ir_match::fuse_moe_decode(&mut thunks, &values);
         fuse_narrow_clusters(&mut thunks);
 
         // Fused decode-layer MLP (m == 1 packed SwiGLU/GeGLU). Off-switch:

@@ -1265,6 +1265,13 @@ kernel void copy_ranges_u32(
 ) {
     if (tgid >= count) return;
     const CopyRange r = ranges[tgid];
+    if (((r.dst_byte | r.src_byte) & 15ul) == 0ul && (r.nwords & 3u) == 0u) {
+        const uint n4 = r.nwords >> 2u;
+        device uint4* dst4 = (device uint4*)(arena + r.dst_byte);
+        device const uint4* src4 = (device const uint4*)(arena + r.src_byte);
+        for (uint i = tid; i < n4; i += 256u) dst4[i] = src4[i];
+        return;
+    }
     device uint* dst = (device uint*)(arena + r.dst_byte);
     device const uint* src = (device const uint*)(arena + r.src_byte);
     for (uint i = tid; i < r.nwords; i += 256u) dst[i] = src[i];
@@ -1280,6 +1287,13 @@ kernel void copy_ranges_bufs_u32(
 ) {
     if (tgid >= count) return;
     const CopyRange r = ranges[tgid];
+    if (((r.dst_byte | r.src_byte) & 15ul) == 0ul && (r.nwords & 3u) == 0u) {
+        const uint n4 = r.nwords >> 2u;
+        device uint4* dst4 = (device uint4*)(dst_arena + r.dst_byte);
+        device const uint4* src4 = (device const uint4*)(src_arena + r.src_byte);
+        for (uint i = tid; i < n4; i += 256u) dst4[i] = src4[i];
+        return;
+    }
     device uint* dst = (device uint*)(dst_arena + r.dst_byte);
     device const uint* src = (device const uint*)(src_arena + r.src_byte);
     for (uint i = tid; i < r.nwords; i += 256u) dst[i] = src[i];
@@ -1904,6 +1918,210 @@ kernel void sgemm_simd_padded_off(
 // Rung B F32 2x2 warp-tiled steel SGEMM `_off` (BM=32, BN=32, BK=16, 4.75 KiB SMEM).
 // Handles arbitrary M, K, N with bounds masking and alignment-safe vector loads so every
 // non-transposed F32 Sgemm (router, sink, dyn_conv, rel_proj) stays inside the ICB segment.
+// Rung B F16 MMA 2x2 warp-tiled steel SGEMM `_off` (BM=32, BN=32, BK=32).
+// Active only when RLX_METAL_F16_MMA=1 && RLX_METAL_STEEL_GEMM=1 for large non-transposed F32 Sgemms (e.g., routers).
+// Rung B F16 MMA 2x2 warp-tiled 16x16x32 steel SGEMM `_off` for high occupancy on narrow N (e.g., 512x2304x128).
+kernel void sgemm_steel_f16_16x16_off(
+    device float* arena       [[buffer(0)]],
+    constant ulong& a_off     [[buffer(1)]],
+    constant ulong& b_off     [[buffer(2)]],
+    constant ulong& c_off     [[buffer(3)]],
+    constant uint& M          [[buffer(4)]],
+    constant uint& K          [[buffer(5)]],
+    constant uint& N          [[buffer(6)]],
+    device const float* B_buf [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    ushort sgid [[simdgroup_index_in_threadgroup]],
+    ushort slid [[thread_index_in_simdgroup]]
+) {
+    const uint row0 = tgid.y * 16u;
+    const uint col0 = tgid.x * 16u;
+    if (row0 >= M || col0 >= N) return;
+
+    threadgroup half As[16u * 40u];
+    threadgroup half Bs[32u * 24u];
+
+    device const float* A = (device const float*)((device char*)arena + a_off);
+    device const float* B = (device const float*)((device const char*)B_buf + b_off);
+    device float*       C = (device float*)      ((device char*)arena + c_off);
+
+    const uint tix = (uint)sgid * 32u + (uint)slid;
+    const uint ar  = tix >> 3u;
+    const uint ac  = (tix & 7u) * 4u;
+    const uint br  = tix >> 2u;
+    const uint bc  = (tix & 3u) * 4u;
+
+    const uint wr = (uint)sgid >> 1u;
+    const uint wc = (uint)sgid & 1u;
+
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const bool a_aligned = ((a_off & 15ul) == 0ul) && ((K & 3u) == 0u);
+    const bool b_aligned = ((b_off & 15ul) == 0ul) && ((N & 3u) == 0u);
+
+    for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            const uint r = row0 + ar;
+            const uint c_a = k0 + ac;
+            if (r < M && c_a + 3u < K) {
+                device const float* p = A + (ulong)r * K + c_a;
+                const float4 v = a_aligned ? *(device const float4*)p : float4(p[0], p[1], p[2], p[3]);
+                *(threadgroup half4*)(As + ar * 40u + ac) = half4(v);
+            } else {
+                for (uint j = 0u; j < 4u; ++j)
+                    As[ar * 40u + ac + j] = (r < M && c_a + j < K) ? half(A[(ulong)r * K + c_a + j]) : half(0.0h);
+            }
+        }
+        {
+            const uint r_b = k0 + br;
+            const uint c_b = col0 + bc;
+            if (r_b < K && c_b + 3u < N) {
+                device const float* p = B + (ulong)r_b * N + c_b;
+                const float4 v = b_aligned ? *(device const float4*)p : float4(p[0], p[1], p[2], p[3]);
+                *(threadgroup half4*)(Bs + br * 24u + bc) = half4(v);
+            } else {
+                for (uint j = 0u; j < 4u; ++j)
+                    Bs[br * 24u + bc + j] = (r_b < K && c_b + j < N) ? half(B[(ulong)r_b * N + c_b + j]) : half(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            simdgroup_barrier(mem_flags::mem_none);
+            simdgroup_half8x8 a0, b0;
+            simdgroup_load(a0, As + (wr * 8u) * 40u + ks, 40u);
+            simdgroup_load(b0, Bs + ks * 24u + (wc * 8u), 24u);
+            simdgroup_barrier(mem_flags::mem_none);
+            simdgroup_multiply_accumulate(acc, a0, b0, acc);
+        }
+    }
+
+    const short qid = short(slid >> 2u);
+    const short fm = (qid & 4) + ((short(slid) >> 1) & 3);
+    const short fn = ((qid & 2) << 1) + ((short(slid) & 1) << 1);
+    const bool c_f2_ok = ((N & 1u) == 0u) && ((c_off & 7ul) == 0ul);
+    const uint r = row0 + wr * 8u + uint(fm);
+    if (r < M) {
+        device float* drow = C + (ulong)r * N;
+        const uint c = col0 + wc * 8u + uint(fn);
+        const float2 v = float2(acc.thread_elements()[0], acc.thread_elements()[1]);
+        if (c_f2_ok && c + 1u < N) {
+            *(device float2*)(drow + c) = v;
+        } else {
+            if (c < N) drow[c] = v.x;
+            if (c + 1u < N) drow[c + 1u] = v.y;
+        }
+    }
+}
+
+kernel void sgemm_steel_f16_off(
+    device float* arena       [[buffer(0)]],
+    constant ulong& a_off     [[buffer(1)]],
+    constant ulong& b_off     [[buffer(2)]],
+    constant ulong& c_off     [[buffer(3)]],
+    constant uint& M          [[buffer(4)]],
+    constant uint& K          [[buffer(5)]],
+    constant uint& N          [[buffer(6)]],
+    device const float* B_buf [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    ushort sgid [[simdgroup_index_in_threadgroup]],
+    ushort slid [[thread_index_in_simdgroup]]
+) {
+    const uint row0 = tgid.y * 32u;
+    const uint col0 = tgid.x * 32u;
+    if (row0 >= M || col0 >= N) return;
+
+    threadgroup half As[32u * 40u];   // 2.50 KiB (+8 half padding)
+    threadgroup half Bs[32u * 40u];   // 2.50 KiB (+8 half padding)
+
+    device const float* A = (device const float*)((device char*)arena + a_off);
+    device const float* B = (device const float*)((device const char*)B_buf + b_off);
+    device float*       C = (device float*)      ((device char*)arena + c_off);
+
+    const uint tix = (uint)sgid * 32u + (uint)slid;   // 0..127
+    const uint ar0 = tix >> 3u;                       // 0..15
+    const uint ac  = (tix & 7u) * 4u;                 // 0,4..28
+
+    const uint wr = (uint)sgid >> 1u;                 // 0..1
+    const uint wc = (uint)sgid & 1u;                  // 0..1
+
+    simdgroup_float8x8 acc[2][2];
+    for (uint mi = 0u; mi < 2u; ++mi)
+        for (uint ni = 0u; ni < 2u; ++ni)
+            acc[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const bool a_aligned = ((a_off & 15ul) == 0ul) && ((K & 3u) == 0u);
+    const bool b_aligned = ((b_off & 15ul) == 0ul) && ((N & 3u) == 0u);
+
+    for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint h = 0u; h < 2u; ++h) {
+            const uint lr = ar0 + h * 16u;
+            const uint r = row0 + lr;
+            const uint c_a = k0 + ac;
+            if (r < M && c_a + 3u < K) {
+                device const float* p = A + (ulong)r * K + c_a;
+                const float4 v = a_aligned ? *(device const float4*)p : float4(p[0], p[1], p[2], p[3]);
+                *(threadgroup half4*)(As + lr * 40u + ac) = half4(v);
+            } else {
+                for (uint j = 0u; j < 4u; ++j)
+                    As[lr * 40u + ac + j] = (r < M && c_a + j < K) ? half(A[(ulong)r * K + c_a + j]) : half(0.0h);
+            }
+        }
+        for (uint h = 0u; h < 2u; ++h) {
+            const uint lr = ar0 + h * 16u;
+            const uint r_b = k0 + lr;
+            const uint c_b = col0 + ac;
+            if (r_b < K && c_b + 3u < N) {
+                device const float* p = B + (ulong)r_b * N + c_b;
+                const float4 v = b_aligned ? *(device const float4*)p : float4(p[0], p[1], p[2], p[3]);
+                *(threadgroup half4*)(Bs + lr * 40u + ac) = half4(v);
+            } else {
+                for (uint j = 0u; j < 4u; ++j)
+                    Bs[lr * 40u + ac + j] = (r_b < K && c_b + j < N) ? half(B[(ulong)r_b * N + c_b + j]) : half(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            simdgroup_barrier(mem_flags::mem_none);
+            simdgroup_half8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, As + (wr * 16u + 0u) * 40u + ks, 40u);
+            simdgroup_load(a1, As + (wr * 16u + 8u) * 40u + ks, 40u);
+            simdgroup_load(b0, Bs + ks * 40u + (wc * 16u + 0u), 40u);
+            simdgroup_load(b1, Bs + ks * 40u + (wc * 16u + 8u), 40u);
+            simdgroup_barrier(mem_flags::mem_none);
+            simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]);
+            simdgroup_multiply_accumulate(acc[1][0], a1, b0, acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], a1, b1, acc[1][1]);
+        }
+    }
+
+    const short qid = short(slid >> 2u);
+    const short fm = (qid & 4) + ((short(slid) >> 1) & 3);
+    const short fn = ((qid & 2) << 1) + ((short(slid) & 1) << 1);
+    const bool c_f2_ok = ((N & 1u) == 0u) && ((c_off & 7ul) == 0ul);
+    for (uint mi = 0u; mi < 2u; ++mi) {
+        const uint r = row0 + wr * 16u + mi * 8u + uint(fm);
+        if (r < M) {
+            device float* drow = C + (ulong)r * N;
+            for (uint ni = 0u; ni < 2u; ++ni) {
+                const uint c = col0 + wc * 16u + ni * 8u + uint(fn);
+                const float2 v = float2(acc[mi][ni].thread_elements()[0],
+                                        acc[mi][ni].thread_elements()[1]);
+                if (c_f2_ok && c + 1u < N) {
+                    *(device float2*)(drow + c) = v;
+                } else {
+                    if (c < N) drow[c] = v.x;
+                    if (c + 1u < N) drow[c + 1u] = v.y;
+                }
+            }
+        }
+    }
+}
+
 kernel void sgemm_steel_f32_off(
     device float* arena       [[buffer(0)]],
     constant ulong& a_off     [[buffer(1)]],
@@ -16523,6 +16741,8 @@ pub struct Kernels {
     pub sgemm_simd_off: LazyPipeline,
     pub sgemm_simd_padded_off: LazyPipeline,
     pub sgemm_steel_f32_off: LazyPipeline,
+    pub sgemm_steel_f16_off: LazyPipeline,
+    pub sgemm_steel_f16_16x16_off: LazyPipeline,
     pub copy_ranges_u32: LazyPipeline,
     pub copy_ranges_bufs_u32: LazyPipeline,
     pub gemv_f16w_kpart: LazyPipeline,
@@ -16838,9 +17058,12 @@ pub struct Kernels {
     pub iq4_xs_mv_f32_sg: LazyPipeline,
     /// BF16 `[n, k]` decode GEMV, weight at buffer 6 (arena or weight buffer).
     pub bf16_mv_f32_sg: LazyPipeline,
+    /// BF16 `[n, k]` GEMM (`m > 1`), weight at buffer 7 (arena or weight buffer).
+    pub bf16_mm_f32_sg: LazyPipeline,
     /// `Op::GatherElements` (4-byte elements) on the GPU.
     pub gather_elements_b32: LazyPipeline,
     pub q5k_mv_routed_f32: LazyPipeline,
+    pub q5k_mv_routed_f32_sg: LazyPipeline,
     /// The same for the K-quant / IQ / Q2_0 / MXFP4 banks (`DQ_MV_ROUTED`).
     pub q3k_mv_routed_f32: LazyPipeline,
     pub iq4_nl_mv_routed_f32: LazyPipeline,
@@ -17618,6 +17841,8 @@ impl Kernels {
             sgemm_simd_off: pipeline("sgemm_simd_off"),
             sgemm_simd_padded_off: pipeline("sgemm_simd_padded_off"),
             sgemm_steel_f32_off: pipeline("sgemm_steel_f32_off"),
+            sgemm_steel_f16_off: pipeline("sgemm_steel_f16_off"),
+            sgemm_steel_f16_16x16_off: pipeline("sgemm_steel_f16_16x16_off"),
             copy_ranges_u32: pipeline("copy_ranges_u32"),
             copy_ranges_bufs_u32: pipeline("copy_ranges_bufs_u32"),
             gemv_f16w_kpart: pipeline("gemv_f16w_kpart"),
@@ -17910,8 +18135,10 @@ impl Kernels {
             nvfp4_mm_f32_tm8: pipeline("nvfp4_mm_f32_tm8"),
             iq4_xs_mv_f32_sg: pipeline("iq4_xs_mv_f32_sg"),
             bf16_mv_f32_sg: pipeline("bf16_mv_f32_sg"),
+            bf16_mm_f32_sg: pipeline("bf16_mm_f32_sg"),
             gather_elements_b32: pipeline("gather_elements_b32"),
             q5k_mv_routed_f32: pipeline("q5k_mv_routed_f32"),
+            q5k_mv_routed_f32_sg: pipeline("q5k_mv_routed_f32_sg"),
             q3k_mv_routed_f32: pipeline("q3k_mv_routed_f32"),
             iq4_nl_mv_routed_f32: pipeline("iq4_nl_mv_routed_f32"),
             mxfp4_mv_routed_f32: pipeline("mxfp4_mv_routed_f32"),

@@ -432,7 +432,15 @@ pub(crate) fn metal_sgemm_steel_off_bufs(
     let k_u = k as u32;
     let n_u = n as u32;
     let _ = c;
-    enc.set_compute_pipeline_state(&kk.sgemm_steel_f32_off);
+    let use_f16 = crate::backend::encode::ops::f16_mma() && crate::backend::encode::ops::steel_gemm();
+    let use_16 = use_f16 && (m.div_ceil(32) * n.div_ceil(32) < 128);
+    enc.set_compute_pipeline_state(if use_16 {
+        &kk.sgemm_steel_f16_16x16_off
+    } else if use_f16 {
+        &kk.sgemm_steel_f16_off
+    } else {
+        &kk.sgemm_steel_f32_off
+    });
     enc.set_buffer(0, Some(a), 0);
     enc.set_bytes(1, 8, &a_u as *const _ as *const _);
     enc.set_bytes(2, 8, &b_u as *const _ as *const _);
@@ -441,10 +449,11 @@ pub(crate) fn metal_sgemm_steel_off_bufs(
     enc.set_bytes(5, 4, &k_u as *const _ as *const _);
     enc.set_bytes(6, 4, &n_u as *const _ as *const _);
     enc.set_buffer(7, Some(b), 0);
+    let tile = if use_16 { 16 } else { 32 };
     enc.dispatch_thread_groups(
         MTLSize {
-            width: n.div_ceil(32) as u64,
-            height: m.div_ceil(32) as u64,
+            width: n.div_ceil(tile) as u64,
+            height: m.div_ceil(tile) as u64,
             depth: 1,
         },
         MTLSize {

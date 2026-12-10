@@ -3436,16 +3436,23 @@ fn mlp_io(t: &Thunk) -> Option<(Vec<usize>, Vec<usize>)> {
             b,
             out,
             ..
-        }
-        | FusedResidualRmsNorm {
+        } => (vec![*x, *res, *bias, *g, *b], vec![*out]),
+        FusedResidualRmsNorm {
             x,
             res,
             bias,
             g,
             b,
             out,
+            sum_out,
             ..
-        } => (vec![*x, *res, *bias, *g, *b], vec![*out]),
+        } => {
+            let mut writes = vec![*out];
+            if *sum_out != 0 {
+                writes.push(*sum_out);
+            }
+            (vec![*x, *res, *bias, *g, *b], writes)
+        }
         AdaLayerNorm {
             x,
             scale,
@@ -3466,7 +3473,7 @@ fn mlp_io(t: &Thunk) -> Option<(Vec<usize>, Vec<usize>)> {
             src, weight, dst, ..
         } => (vec![*src, *weight], vec![*dst]),
         FusedSwiGLU { src, dst, .. } => (vec![*src], vec![*dst]),
-        Softmax { data, .. } => (vec![*data], vec![*data]),
+        Softmax { src, data, .. } => (vec![*src], vec![*data]),
         SoftmaxAdd { src, dst, adds, .. } => (
             std::iter::once(*src)
                 .chain(adds.iter().flatten().map(|a| a.0))
@@ -3920,6 +3927,88 @@ fn hazard_io(
         let b = *total as usize * if *half { 2 } else { 4 };
         return Some((vec![ByteRange::new(*src, b)], vec![ByteRange::new(*dst, b)]));
     }
+    if let Thunk::BatchedSgemm {
+        a,
+        b,
+        c,
+        batch,
+        m,
+        k,
+        n,
+        dt,
+        a_bcast,
+        b_bcast,
+        mat_index,
+    } = t
+    {
+        let eb = hf(*dt);
+        let (a_cnt, b_cnt) = match mat_index {
+            Some(idx) => (
+                idx.0.iter().copied().max().map_or(0, |v| v as usize + 1),
+                idx.1.iter().copied().max().map_or(0, |v| v as usize + 1),
+            ),
+            None => (
+                if *a_bcast { 1 } else { *batch as usize },
+                if *b_bcast { 1 } else { *batch as usize },
+            ),
+        };
+        let ab = a_cnt * *m as usize * *k as usize * eb;
+        let bb = b_cnt * *k as usize * *n as usize * eb;
+        let cb = *batch as usize * *m as usize * *n as usize * eb;
+        return Some((
+            vec![ByteRange::new(*a, ab), ByteRange::new(*b, bb)],
+            vec![ByteRange::new(*c, cb)],
+        ));
+    }
+    if let Thunk::Softmax {
+        src,
+        data,
+        rows,
+        cols,
+        dt,
+    } = t
+    {
+        let b = *rows as usize * *cols as usize * hf(*dt);
+        return Some((vec![ByteRange::new(*src, b)], vec![ByteRange::new(*data, b)]));
+    }
+    if let Thunk::RmsNorm {
+        src, g, b, dst, rows, h, dt, ..
+    } = t
+    {
+        let rb = *rows as usize * *h as usize * hf(*dt);
+        let hb = *h as usize * hf(*dt);
+        return Some((
+            vec![ByteRange::new(*src, rb), ByteRange::new(*g, hb), ByteRange::new(*b, hb)],
+            vec![ByteRange::new(*dst, rb)],
+        ));
+    }
+    if let Thunk::FusedResidualRmsNorm {
+        x, res, g, b, out, rows, h, dt, sum_out, ..
+    } = t
+    {
+        let rb = *rows as usize * *h as usize * hf(*dt);
+        let hb = *h as usize * hf(*dt);
+        let mut writes = vec![ByteRange::new(*out, rb)];
+        if *sum_out != 0 {
+            writes.push(ByteRange::new(*sum_out, rb));
+        }
+        return Some((
+            vec![
+                ByteRange::new(*x, rb),
+                ByteRange::new(*res, rb),
+                ByteRange::new(*g, hb),
+                ByteRange::new(*b, hb),
+            ],
+            writes,
+        ));
+    }
+    if let Thunk::BiasAdd { src, bias, dst, m, n, dt } = t {
+        let eb = hf(*dt);
+        return Some((
+            vec![ByteRange::new(*src, *m as usize * *n as usize * eb), ByteRange::new(*bias, *n as usize * eb)],
+            vec![ByteRange::new(*dst, *m as usize * *n as usize * eb)],
+        ));
+    }
     if let Thunk::TopK {
         src, dst, outer, axis_dim, k,
     } = t
@@ -4135,7 +4224,7 @@ impl SlotValues {
     /// only the reads `allowed` make, and no other thunk before `until` reads
     /// it: [`mlp_value_dead_in_range`] for one value rather than for every
     /// value its slot ever holds, which slot reuse makes the rule.
-    fn dead(
+    pub(crate) fn dead(
         &self,
         thunks: &[Thunk],
         producer: usize,
@@ -4163,7 +4252,7 @@ impl SlotValues {
     /// True iff no thunk of `range`, `skip` aside, writes into
     /// `[off, off + bytes)`. A write's extent is the largest value at its
     /// offset; one of unknown extent, or an opaque thunk, counts as a write.
-    fn unwritten(
+    pub(crate) fn unwritten(
         &self,
         thunks: &[Thunk],
         range: std::ops::Range<usize>,
@@ -4707,6 +4796,13 @@ fn fuse_decode_mlp_combined_gate_up(thunks: &mut [Thunk], values: &SlotValues) {
 ///    (`x_is_f16=true`, `skip_plan=true`, reusing `w13`'s route buffer).
 /// 2. Rewrites any remaining `DequantGroupedMatMulGguf` (`m > 64`, `Q8_0`/`NVFP4`)
 ///    to `MoeSteelGroupedGguf` (`direct_topk` when preceded by `Concat(Tile)`).
+#[inline]
+fn u32_le_slice(bytes: &[u8], word: usize) -> Option<u32> {
+    let off = word.checked_mul(4)?;
+    let slice = bytes.get(off..off + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
 pub(crate) fn fuse_moe_steel(thunks: &mut [Thunk], values: &SlotValues) {
     if !crate::backend::encode::ops::moe_steel() {
         return;
@@ -4779,7 +4875,147 @@ pub(crate) fn fuse_moe_steel(thunks: &mut [Thunk], values: &SlotValues) {
             }
         }
 
-        {
+        // Check for `rlx.metal.moe_swiglu` + `w2` (`DequantGroupedMatMulGguf`) right after `w13`.
+        let mut fused_pair = false;
+        if w13_n.is_multiple_of(2) {
+            let inter = w13_n / 2;
+            if let Some(sw_idx) = (i + 1..len).find(|&j| !matches!(thunks[j], Thunk::Nop)) {
+                let sw_match = if let Thunk::CustomGpuOp {
+                    kernel,
+                    inputs,
+                    output,
+                    attrs,
+                } = &thunks[sw_idx]
+                {
+                    let has_sc = u32_le_slice(attrs, 4) == Some(1);
+                    let sc_ok = if has_sc {
+                        inputs.len() == 5 && inputs[4].0 == w13_eidx && w13_scale.is_none()
+                    } else {
+                        inputs.len() == 3
+                    };
+                    if kernel.name() == "rlx.metal.moe_swiglu"
+                        && sc_ok
+                        && inputs[0].0 == w13_dst
+                        && u32_le_slice(attrs, 0) == Some(m)
+                        && u32_le_slice(attrs, 1) == Some(inter)
+                    {
+                        let s13 = if has_sc { Some(inputs[3].0) } else { None };
+                        Some((inputs[1].0, inputs[2].0, s13, output.0))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((gc, uc, s13, act_off)) = sw_match {
+                    if let Some(w2_idx) =
+                        (sw_idx + 1..len).find(|&j| !matches!(thunks[j], Thunk::Nop))
+                    {
+                        if let Thunk::DequantGroupedMatMulGguf {
+                            input: w2_in,
+                            w_q: w2_w,
+                            expert_idx: w2_eidx,
+                            dst: w2_dst,
+                            m: w2_m,
+                            k_dim: w2_k,
+                            n: w2_n,
+                            num_experts: w2_ne,
+                            scheme: w2_scheme,
+                            scale: w2_scale,
+                        } = thunks[w2_idx]
+                        {
+                            if w2_in == act_off
+                                && w2_eidx == w13_eidx
+                                && w2_m == m
+                                && w2_k == inter
+                                && w2_ne == num_experts
+                                && crate::backend::encode::ops::moe_steel_grouped_ok(
+                                    w2_scheme,
+                                    w2_m as usize,
+                                    w2_k as usize,
+                                    w2_n as usize,
+                                    w2_ne as usize,
+                                )
+                                && values.dead(thunks, i, w13_dst, &[sw_idx], sw_idx)
+                                && values.dead(thunks, sw_idx, act_off, &[w2_idx], w2_idx)
+                            {
+                                let mut absorb_red: Option<(usize, usize)> = None;
+                                if w2_scale.is_none()
+                                    && let Some(ri) = (w2_idx + 1..len)
+                                        .find(|&j| !matches!(thunks[j], Thunk::Nop))
+                                    && let Thunk::CustomGpuOp {
+                                        kernel,
+                                        inputs,
+                                        attrs,
+                                        ..
+                                    } = &thunks[ri]
+                                    && kernel.name() == "rlx.metal.moe_w2_reduce"
+                                    && inputs.len() == 4
+                                    && inputs[0].0 == w2_dst
+                                    && inputs[3].0 == w2_eidx
+                                    && u32_le_slice(attrs, 3) == Some(1)
+                                {
+                                    absorb_red = Some((ri, inputs[2].0));
+                                }
+
+                                if let Some(ci) = concat_idx {
+                                    thunks[ci] = Thunk::Nop;
+                                }
+                                thunks[i] = Thunk::MoeW13SwiGluGguf {
+                                    input: direct_in,
+                                    w_q: w13_w,
+                                    expert_idx: w13_eidx,
+                                    gc,
+                                    uc,
+                                    dst: act_off,
+                                    m,
+                                    k_dim,
+                                    inter,
+                                    num_experts,
+                                    direct_topk,
+                                    scheme: w13_scheme,
+                                    scale: s13.or(w13_scale),
+                                };
+                                thunks[sw_idx] = Thunk::Nop;
+                                let final_w2_scale = if let Some((ri, s2)) = absorb_red {
+                                    if let Thunk::CustomGpuOp {
+                                        inputs,
+                                        attrs,
+                                        ..
+                                    } = &mut thunks[ri]
+                                    {
+                                        inputs.truncate(2);
+                                        if attrs.len() >= 16 {
+                                            attrs[12..16].copy_from_slice(&0u32.to_le_bytes());
+                                        }
+                                    }
+                                    Some(s2)
+                                } else {
+                                    w2_scale
+                                };
+                                thunks[w2_idx] = Thunk::MoeSteelGroupedGguf {
+                                    input: act_off,
+                                    w_q: w2_w,
+                                    expert_idx: w2_eidx,
+                                    dst: w2_dst,
+                                    m: w2_m,
+                                    k_dim: w2_k,
+                                    n: w2_n,
+                                    num_experts: w2_ne,
+                                    direct_topk: 1,
+                                    x_is_f16: true,
+                                    skip_plan: true,
+                                    scheme: w2_scheme,
+                                    scale: final_w2_scale,
+                                };
+                                fused_pair = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !fused_pair {
             if let Some(ci) = concat_idx {
                 thunks[ci] = Thunk::Nop;
             }

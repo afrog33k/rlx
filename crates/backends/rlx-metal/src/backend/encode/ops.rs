@@ -1988,6 +1988,13 @@ pub(crate) fn try_queue_narrow_batch(
     if !metal_narrow_batch_enabled() || outer == 0 {
         return false;
     }
+    if crate::thunk::is_shared_input_off(src)
+        || crate::thunk::is_weight_off(src)
+        || crate::thunk::is_shared_input_off(dst)
+        || crate::thunk::is_weight_off(dst)
+    {
+        return false;
+    }
     if !matches!(dt, crate::thunk::HalfFlag::F32) {
         return false;
     }
@@ -2024,6 +2031,17 @@ pub(crate) fn encode_split_lastax(
     buffer: &crate::mtl::Buffer,
     batch: &PendingNarrowBatch,
 ) {
+    encode_split_lastax_bufs(enc, k, buffer, buffer, batch.src, batch);
+}
+
+pub(crate) fn encode_split_lastax_bufs(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    src_buf: &crate::mtl::Buffer,
+    dst_buf: &crate::mtl::Buffer,
+    src_off: usize,
+    batch: &PendingNarrowBatch,
+) {
     use crate::thunk::HalfFlag;
     debug_assert!(batch.segments.len() >= 2);
     let all_segs: Vec<NarrowSegGpu> = batch
@@ -2057,8 +2075,8 @@ pub(crate) fn encode_split_lastax(
             let max_len4 = max_len / 4;
             enc.set_compute_pipeline_state(&k.split_lastax4);
             // Bind to arena base + pass src byte offset (task #50).
-            enc.set_buffer(0, Some(buffer), 0);
-            enc.set_buffer(1, Some(buffer), 0);
+            enc.set_buffer(0, Some(src_buf), 0);
+            enc.set_buffer(1, Some(dst_buf), 0);
             enc.set_bytes(2, 4, &batch.outer as *const u32 as *const _);
             enc.set_bytes(3, 4, &src_axis4 as *const u32 as *const _);
             enc.set_bytes(4, 4, &num_seg as *const u32 as *const _);
@@ -2067,7 +2085,7 @@ pub(crate) fn encode_split_lastax(
                 std::mem::size_of_val(segs) as u64,
                 segs.as_ptr() as *const _,
             );
-            let src_u64 = batch.src as u64;
+            let src_u64 = src_off as u64;
             enc.set_bytes(6, 8, &src_u64 as *const u64 as *const _);
             let grid = crate::mtl::MTLSize {
                 width: max_len4 as u64,
@@ -2085,8 +2103,8 @@ pub(crate) fn encode_split_lastax(
         } else {
             enc.set_compute_pipeline_state(&k.split_lastax);
             // Bind to arena base + pass src byte offset (task #50).
-            enc.set_buffer(0, Some(buffer), 0);
-            enc.set_buffer(1, Some(buffer), 0);
+            enc.set_buffer(0, Some(src_buf), 0);
+            enc.set_buffer(1, Some(dst_buf), 0);
             enc.set_bytes(2, 4, &batch.outer as *const u32 as *const _);
             enc.set_bytes(3, 4, &batch.src_axis as *const u32 as *const _);
             enc.set_bytes(4, 4, &num_seg as *const u32 as *const _);
@@ -2095,7 +2113,7 @@ pub(crate) fn encode_split_lastax(
                 std::mem::size_of_val(segs) as u64,
                 segs.as_ptr() as *const _,
             );
-            let src_u64 = batch.src as u64;
+            let src_u64 = src_off as u64;
             enc.set_bytes(6, 8, &src_u64 as *const u64 as *const _);
             let grid = crate::mtl::MTLSize {
                 width: max_len as u64,
@@ -2126,6 +2144,22 @@ pub(crate) fn encode_narrow(
     len: u32,
     dt: crate::thunk::HalfFlag,
 ) {
+    encode_narrow_bufs(enc, k, buffer, buffer, src, dst, outer, src_axis, start, len, dt);
+}
+
+pub(crate) fn encode_narrow_bufs(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    src_buf: &crate::mtl::Buffer,
+    dst_buf: &crate::mtl::Buffer,
+    src: usize,
+    dst: usize,
+    outer: u32,
+    src_axis: u32,
+    start: u32,
+    len: u32,
+    dt: crate::thunk::HalfFlag,
+) {
     use crate::thunk::HalfFlag;
     match dt {
         HalfFlag::F32
@@ -2139,8 +2173,8 @@ pub(crate) fn encode_narrow(
             let len4 = len / 4;
             enc.set_compute_pipeline_state(&k.narrow_lastax4);
             // Task #50: bind to arena base + pass byte offsets as ulong.
-            enc.set_buffer(0, Some(buffer), 0);
-            enc.set_buffer(1, Some(buffer), 0);
+            enc.set_buffer(0, Some(src_buf), 0);
+            enc.set_buffer(1, Some(dst_buf), 0);
             enc.set_bytes(2, 4, &outer as *const u32 as *const _);
             enc.set_bytes(3, 4, &src_axis4 as *const u32 as *const _);
             enc.set_bytes(4, 4, &start4 as *const u32 as *const _);
@@ -2163,8 +2197,8 @@ pub(crate) fn encode_narrow(
         }
         HalfFlag::F32 => {
             enc.set_compute_pipeline_state(&k.narrow_lastax);
-            enc.set_buffer(0, Some(buffer), 0);
-            enc.set_buffer(1, Some(buffer), 0);
+            enc.set_buffer(0, Some(src_buf), 0);
+            enc.set_buffer(1, Some(dst_buf), 0);
             enc.set_bytes(2, 4, &outer as *const u32 as *const _);
             enc.set_bytes(3, 4, &src_axis as *const u32 as *const _);
             enc.set_bytes(4, 4, &start as *const u32 as *const _);
@@ -2187,8 +2221,8 @@ pub(crate) fn encode_narrow(
         }
         HalfFlag::F16 => {
             enc.set_compute_pipeline_state(&k.narrow_lastax_h);
-            enc.set_buffer(0, Some(buffer), 0);
-            enc.set_buffer(1, Some(buffer), 0);
+            enc.set_buffer(0, Some(src_buf), 0);
+            enc.set_buffer(1, Some(dst_buf), 0);
             enc.set_bytes(2, 4, &outer as *const u32 as *const _);
             enc.set_bytes(3, 4, &src_axis as *const u32 as *const _);
             enc.set_bytes(4, 4, &start as *const u32 as *const _);
@@ -5967,8 +6001,8 @@ pub fn moe_steel_grouped_ok(
     {
         return false;
     }
-    // Ciru-inspired split: M <= 8 decode GEMV vs M >= 16 tiled steel MoE.
-    if m < 16
+    // Ciru-inspired split: M <= 64 decode/grouped GEMV vs M > 64 tiled steel MoE.
+    if m <= 64
         || m > MOE_ROUTE_ROWS_CAP
         || n == 0
         || num_experts == 0
@@ -7498,7 +7532,7 @@ pub(crate) fn encode_grouped_mv_routed(
                 &k.nvfp4_mv_routed_f32
             }
         }
-        Q::GgufQ5K => &k.q5k_mv_routed_f32,
+        Q::GgufQ5K => &k.q5k_mv_routed_f32_sg,
         Q::GgufQ3K => &k.q3k_mv_routed_f32,
         Q::GgufIQ4NL => &k.iq4_nl_mv_routed_f32,
         Q::GgufMXFP4 => &k.mxfp4_mv_routed_f32,
@@ -7655,7 +7689,7 @@ pub(crate) fn encode_grouped_mv_routed(
             depth: 1,
         };
         enc.dispatch_thread_groups(tgs, tg);
-    } else if matches!(scheme, Q::GgufQ8_0) {
+    } else if matches!(scheme, Q::GgufQ8_0 | Q::GgufQ5K) {
         // Simdgroup-cooperative NR0=2, NSG=4 (128 thr/TG = 8 cols/TG), the same
         // shape `q8_0_mv_f32_sg` uses: one threadgroup per 8 columns of one
         // routed row, so a decode GEMV fills the GPU instead of launching one
@@ -8380,6 +8414,49 @@ pub(crate) fn encode_bf16_mv_f32_sg(
     );
 }
 
+/// [`bf16_mm_f32_sg`](crate::kernels::Kernels::bf16_mm_f32_sg): `m > 1` BF16
+/// GEMM (8 rows of M per threadgroup, 4 simdgroups = 4 output columns), reading
+/// weights from `w_buffer` with 64-bit offsets.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_bf16_mm_f32_sg(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    const NSG: u64 = 4;
+    const TM: u64 = 8;
+    debug_assert!(k_dim.is_multiple_of(8) && w_q.is_multiple_of(16));
+    enc.set_compute_pipeline_state(&k.bf16_mm_f32_sg);
+    enc.set_buffer(0, Some(buffer), 0);
+    for (i, v) in [x as u64, w_q as u64, dst as u64].iter().enumerate() {
+        enc.set_bytes(1 + i as u64, 8, v as *const u64 as *const _);
+    }
+    let (m_u, k_u, n_u) = (m_dim as u32, k_dim as u32, n_dim as u32);
+    enc.set_bytes(4, 4, &m_u as *const u32 as *const _);
+    enc.set_bytes(5, 4, &k_u as *const u32 as *const _);
+    enc.set_bytes(6, 4, &n_u as *const u32 as *const _);
+    enc.set_buffer(7, Some(w_buffer), 0);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (n_dim as u64).div_ceil(NSG),
+            height: (m_dim as u64).div_ceil(TM),
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 32 * NSG,
+            height: 1,
+            depth: 1,
+        },
+    );
+}
+
 /// The `m == 1` GEMV of a GGUF `DequantMatMul` scheme that reads the packed
 /// weight in place: the multiple `k` must be and the setting that turns it
 /// off. Only schemes whose GEMV is taken from every buffer the weight can sit
@@ -8452,6 +8529,9 @@ pub(crate) fn gguf_fused_gemm_taken(scheme: rlx_ir::QuantScheme, m: usize, k: us
                     // 2..=8 rows at any 32-element multiple, k%256 included.
                     || ((2..=8).contains(&m) && k.is_multiple_of(32) && sg_ok)
                     || (m > 8 && k.is_multiple_of(32) && sg_ok))
+        }
+        Q::GgufBF16 => {
+            k.is_multiple_of(8) && !rlx_ir::env::flag("RLX_METAL_BF16_MV_DISABLE")
         }
         _ => false,
     }

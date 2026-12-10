@@ -1475,6 +1475,62 @@ impl MetalExecutable {
                 }
             }
         }
+        if thunk_range.is_none()
+            && active.is_none()
+            && !segments.is_empty()
+            && rlx_opt::memory::static_weight_pack_skip_enabled()
+            && rlx_ir::env::flag_or("RLX_QWEN3_BAKE_WEIGHTS", true)
+        {
+            for range in segments {
+                for t in &thunks[range.start..range.end] {
+                    if crate::icb::icb_concat_is_baked(t)
+                        && let crate::thunk::Thunk::Concat {
+                            dst,
+                            outer,
+                            dst_axis,
+                            inner,
+                            dt,
+                            inputs,
+                            input_dts,
+                            ..
+                        } = t
+                    {
+                        if self.baked_weight_concats.borrow().contains(dst) {
+                            continue;
+                        }
+                        self.baked_weight_concats.borrow_mut().insert(*dst);
+                        if *outer == 0 {
+                            continue;
+                        }
+                        if *inner == 1 {
+                            encode_concat_lastax(
+                                e!(),
+                                k,
+                                &self.arena.buffer,
+                                *dst,
+                                *outer,
+                                *dst_axis,
+                                *dt,
+                                inputs,
+                            );
+                        } else {
+                            encode_concat_midaxis(
+                                e!(),
+                                k,
+                                &self.arena.buffer,
+                                *dst,
+                                *outer,
+                                *dst_axis,
+                                *inner,
+                                *dt,
+                                inputs,
+                                input_dts,
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let mut seg_iter = segments.iter().peekable();
         let loop_end = thunk_range.as_ref().map(|r| r.end).unwrap_or(thunks.len());
         let mut i = thunk_range.as_ref().map(|r| r.start).unwrap_or(0);
@@ -1528,6 +1584,11 @@ impl MetalExecutable {
                 // transposed form) builds it here, on this encoder, once per
                 // bind: the ICB was recorded at compile time, before any weight
                 // existed. `flush` fences after the transposes itself.
+                range.segment.flush_down_transposes(
+                    e!(),
+                    &self.arena.buffer,
+                    self.weight_buffer.as_ref(),
+                );
                 range.segment.execute_on(
                     e!(),
                     &self.arena.buffer,
@@ -2931,15 +2992,21 @@ impl MetalExecutable {
                     // not 16-byte aligned for odd sizes, and the sgemm kernels'
                     // vector loads then read the wrong elements. Tables go in
                     // as constant bytes, 1024 matrices per dispatch.
+                    let (a_buf, a_off) = self.resolve_off(*a);
+                    let (b_buf, b_off) = self.resolve_off(*b);
+                    let (c_buf, c_off) = self.resolve_off(*c);
+                    let all_arena = std::ptr::eq(a_buf, &self.arena.buffer)
+                        && std::ptr::eq(b_buf, &self.arena.buffer)
+                        && std::ptr::eq(c_buf, &self.arena.buffer);
                     if let Some(idx) = mat_index {
                         let (ai, bi_) = (&idx.0, &idx.1);
                         if !matches!(dt, HalfFlag::F16) {
                             const CHUNK: usize = 1024;
                             let enc = e!();
                             enc.set_compute_pipeline_state(&k.bmm_simd_4x4_indexed);
-                            enc.set_buffer(0, Some(&self.arena.buffer), *a as u64);
-                            enc.set_buffer(1, Some(&self.arena.buffer), *b as u64);
-                            enc.set_buffer(2, Some(&self.arena.buffer), *c as u64);
+                            enc.set_buffer(0, Some(a_buf), a_off as u64);
+                            enc.set_buffer(1, Some(b_buf), b_off as u64);
+                            enc.set_buffer(2, Some(c_buf), c_off as u64);
                             let dims = [mu as u32, ku as u32, nu as u32];
                             for (slot, v) in dims.iter().enumerate() {
                                 enc.set_bytes(3 + slot as u64, 4, v as *const u32 as *const _);
@@ -2973,9 +3040,9 @@ impl MetalExecutable {
                                 crate::mps_blas::encode_mps_hgemm(
                                     &cmd_buf,
                                     &self.arena.buffer,
-                                    *a + ai[o] as usize * mu * ku * elem,
-                                    *b + bi_[o] as usize * ku * nu * elem,
-                                    *c + o * mu * nu * elem,
+                                    a_off + ai[o] as usize * mu * ku * elem,
+                                    b_off + bi_[o] as usize * ku * nu * elem,
+                                    c_off + o * mu * nu * elem,
                                     mu,
                                     ku,
                                     nu,
@@ -3016,9 +3083,9 @@ impl MetalExecutable {
                     {
                         let enc = e!();
                         enc.set_compute_pipeline_state(&k.bmm_mv_wide_n_f32);
-                        enc.set_buffer(0, Some(&self.arena.buffer), *a as u64);
-                        enc.set_buffer(1, Some(&self.arena.buffer), *b as u64);
-                        enc.set_buffer(2, Some(&self.arena.buffer), *c as u64);
+                        enc.set_buffer(0, Some(a_buf), a_off as u64);
+                        enc.set_buffer(1, Some(b_buf), b_off as u64);
+                        enc.set_buffer(2, Some(c_buf), c_off as u64);
                         let (k_u, n_u) = (ku as u32, nu as u32);
                         enc.set_bytes(3, 4, &k_u as *const u32 as *const _);
                         enc.set_bytes(4, 4, &n_u as *const u32 as *const _);
@@ -3050,9 +3117,9 @@ impl MetalExecutable {
                     {
                         let enc = e!();
                         enc.set_compute_pipeline_state(&k.bmm_mv_splitk_f32);
-                        enc.set_buffer(0, Some(&self.arena.buffer), *a as u64);
-                        enc.set_buffer(1, Some(&self.arena.buffer), *b as u64);
-                        enc.set_buffer(2, Some(&self.arena.buffer), *c as u64);
+                        enc.set_buffer(0, Some(a_buf), a_off as u64);
+                        enc.set_buffer(1, Some(b_buf), b_off as u64);
+                        enc.set_buffer(2, Some(c_buf), c_off as u64);
                         let (k_u, n_u) = (ku as u32, nu as u32);
                         enc.set_bytes(3, 4, &k_u as *const u32 as *const _);
                         enc.set_bytes(4, 4, &n_u as *const u32 as *const _);
@@ -3075,23 +3142,23 @@ impl MetalExecutable {
                                 depth: 1,
                             },
                         );
-                    } else if force_precise && !matches!(dt, HalfFlag::F16) {
+                    } else if force_precise && !matches!(dt, HalfFlag::F16) && all_arena {
                         for bi in 0..b_ {
-                            let a_off = *a + bi * a_stride;
-                            let b_off = *b + bi * b_stride;
-                            let c_off = *c + bi * c_stride;
+                            let a_bi = a_off + bi * a_stride;
+                            let b_bi = b_off + bi * b_stride;
+                            let c_bi = c_off + bi * c_stride;
                             crate::blas::metal_sgemm(
                                 e!(),
                                 &self.arena.buffer,
-                                a_off,
-                                b_off,
-                                c_off,
+                                a_bi,
+                                b_bi,
+                                c_bi,
                                 mu,
                                 ku,
                                 nu,
                             );
                         }
-                    } else if !rlx_ir::env::flag("RLX_METAL_BMM_MPS") {
+                    } else if !rlx_ir::env::flag("RLX_METAL_BMM_MPS") || !all_arena {
                         // One dispatch for the whole batch (grid z). The
                         // per-matrix MPS loop below costs an encoder switch
                         // per matrix — B*H of them for multi-head attention.
@@ -3101,9 +3168,9 @@ impl MetalExecutable {
                         } else {
                             &k.bmm_simd_4x4
                         });
-                        enc.set_buffer(0, Some(&self.arena.buffer), *a as u64);
-                        enc.set_buffer(1, Some(&self.arena.buffer), *b as u64);
-                        enc.set_buffer(2, Some(&self.arena.buffer), *c as u64);
+                        enc.set_buffer(0, Some(a_buf), a_off as u64);
+                        enc.set_buffer(1, Some(b_buf), b_off as u64);
+                        enc.set_buffer(2, Some(c_buf), c_off as u64);
                         let dims = [mu as u32, ku as u32, nu as u32];
                         for (slot, v) in dims.iter().enumerate() {
                             enc.set_bytes(3 + slot as u64, 4, v as *const u32 as *const _);
@@ -3671,6 +3738,7 @@ impl MetalExecutable {
                     if narrow_batch.is_some() {
                         flush_pending_narrow_batch(e!(), k, &self.arena.buffer, &mut narrow_batch);
                     }
+                    let (src_buf, src_off) = self.resolve_off(*src);
                     let batch = PendingNarrowBatch {
                         src: *src,
                         outer,
@@ -3678,7 +3746,7 @@ impl MetalExecutable {
                         dt: *dt,
                         segments: segments.clone(),
                     };
-                    encode_split_lastax(e!(), k, &self.arena.buffer, &batch);
+                    encode_split_lastax_bufs(e!(), k, src_buf, &self.arena.buffer, src_off, &batch);
                 }
                 Thunk::Narrow {
                     src,
@@ -3693,7 +3761,13 @@ impl MetalExecutable {
                     if outer == 0 {
                         continue;
                     }
-                    if metal_host_slices_enabled() && matches!(*dt, crate::thunk::HalfFlag::F32) {
+                    let (src_buf, src_base) = self.resolve_off(*src);
+                    let (dst_buf, dst_off) = self.resolve_off(*dst);
+                    let same_buf = std::ptr::eq(src_buf, dst_buf);
+                    if same_buf
+                        && metal_host_slices_enabled()
+                        && matches!(*dt, crate::thunk::HalfFlag::F32)
+                    {
                         if narrow_batch.is_some() {
                             flush_pending_narrow_batch(
                                 e!(),
@@ -3723,8 +3797,24 @@ impl MetalExecutable {
                             crate::thunk::HalfFlag::F16 => 2usize,
                             crate::thunk::HalfFlag::F32 => 4usize,
                         };
-                        let src_off = *src + (*start as usize) * elem;
-                        encode_copy(e!(), k, &self.arena.buffer, src_off, *dst, *len, *dt);
+                        let src_off = src_base + (*start as usize) * elem;
+                        if same_buf {
+                            encode_copy(e!(), k, src_buf, src_off, dst_off, *len, *dt);
+                        } else {
+                            encode_narrow_bufs(
+                                e!(),
+                                k,
+                                src_buf,
+                                dst_buf,
+                                src_off,
+                                dst_off,
+                                1,
+                                *len,
+                                0,
+                                *len,
+                                *dt,
+                            );
+                        }
                     } else if *start == 0 && *src_axis == *len {
                         if narrow_batch.is_some() {
                             flush_pending_narrow_batch(
@@ -3734,15 +3824,31 @@ impl MetalExecutable {
                                 &mut narrow_batch,
                             );
                         }
-                        encode_copy(
-                            e!(),
-                            k,
-                            &self.arena.buffer,
-                            *src,
-                            *dst,
-                            outer.saturating_mul(*len),
-                            *dt,
-                        );
+                        if same_buf {
+                            encode_copy(
+                                e!(),
+                                k,
+                                src_buf,
+                                src_base,
+                                dst_off,
+                                outer.saturating_mul(*len),
+                                *dt,
+                            );
+                        } else {
+                            encode_narrow_bufs(
+                                e!(),
+                                k,
+                                src_buf,
+                                dst_buf,
+                                src_base,
+                                dst_off,
+                                outer,
+                                *len,
+                                0,
+                                *len,
+                                *dt,
+                            );
+                        }
                     } else if !try_queue_narrow_batch(
                         &mut narrow_batch,
                         *src,
@@ -3764,12 +3870,13 @@ impl MetalExecutable {
                             *len,
                             *dt,
                         ) {
-                            encode_narrow(
+                            encode_narrow_bufs(
                                 e!(),
                                 k,
-                                &self.arena.buffer,
-                                *src,
-                                *dst,
+                                src_buf,
+                                dst_buf,
+                                src_base,
+                                dst_off,
                                 outer,
                                 *src_axis,
                                 *start,
@@ -3784,15 +3891,35 @@ impl MetalExecutable {
                     if len == 0 {
                         continue;
                     }
+                    let (src_buf, src_off) = self.resolve_off(*src);
+                    let (dst_buf, dst_off) = self.resolve_off(*dst);
+                    let same_buf = std::ptr::eq(src_buf, dst_buf);
                     let bytes = len as usize * std::mem::size_of::<f32>();
-                    if metal_host_fallback_enabled() && matches!(*dt, crate::thunk::HalfFlag::F32) {
+                    if same_buf
+                        && metal_host_fallback_enabled()
+                        && matches!(*dt, crate::thunk::HalfFlag::F32)
+                    {
                         deferred_host.push(DeferredHostOp::Memcpy {
                             src: *src,
                             dst: *dst,
                             bytes,
                         });
+                    } else if same_buf {
+                        encode_copy(e!(), k, src_buf, src_off, dst_off, len, *dt);
                     } else {
-                        encode_copy(e!(), k, &self.arena.buffer, *src, *dst, len, *dt);
+                        encode_narrow_bufs(
+                            e!(),
+                            k,
+                            src_buf,
+                            dst_buf,
+                            src_off,
+                            dst_off,
+                            1,
+                            len,
+                            0,
+                            len,
+                            *dt,
+                        );
                     }
                 }
                 Thunk::KvAppend {
@@ -8561,7 +8688,12 @@ impl MetalExecutable {
                         || decode_gemv
                         || gguf_fused_gemm_taken(*scheme, m_u, k_u));
                     let (w_chain_buf, w_chain) = self.resolve_off(*w_q);
-                    if bf16_gpu && (decode_gemv || self.dequant_scratch_off != 0) {
+                    let bf16_fused_mm = bf16_gpu
+                        && m_u > 1
+                        && k_u.is_multiple_of(8)
+                        && w_chain.is_multiple_of(16)
+                        && !rlx_ir::env::flag("RLX_METAL_BF16_MV_DISABLE");
+                    if bf16_gpu && (decode_gemv || bf16_fused_mm || self.dequant_scratch_off != 0) {
                         let (w_buf, w_raw) = self.resolve_off(*w_q);
                         if decode_gemv {
                             encode_bf16_mv_f32_sg(
@@ -8572,6 +8704,19 @@ impl MetalExecutable {
                                 *x,
                                 w_raw,
                                 *dst,
+                                k_u,
+                                n_u,
+                            );
+                        } else if bf16_fused_mm {
+                            encode_bf16_mm_f32_sg(
+                                e!(),
+                                k,
+                                &self.arena.buffer,
+                                w_buf,
+                                *x,
+                                w_raw,
+                                *dst,
+                                m_u,
                                 k_u,
                                 n_u,
                             );

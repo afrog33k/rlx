@@ -160,6 +160,43 @@ impl ExecutableGraph for MetalExecutableWrapper {
         self.inner.feed_kv_row(src_row, dst_row, row_elems);
         true
     }
+    fn queue_kv_rows_strided(
+        &mut self,
+        visits: usize,
+        pos: usize,
+        ctx_stride: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.inner.queue_kv_rows_strided(visits, pos, ctx_stride, row_elems)
+    }
+    fn feed_kv_rows_strided(
+        &mut self,
+        visits: usize,
+        pos: usize,
+        ctx_stride: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.inner.feed_kv_rows_strided(visits, pos, ctx_stride, row_elems);
+        true
+    }
+    fn feed_kv_range(
+        &mut self,
+        src_row: usize,
+        dst_row: usize,
+        rows: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.inner.feed_kv_range(src_row, dst_row, rows, row_elems);
+        true
+    }
+    fn queue_kv_slots(
+        &mut self,
+        k_name: &str,
+        v_name: &str,
+        jobs: &[(usize, usize, usize)],
+    ) -> bool {
+        self.inner.queue_kv_slots(k_name, v_name, jobs)
+    }
     fn queue_kv_range(
         &mut self,
         src_row: usize,
@@ -169,8 +206,43 @@ impl ExecutableGraph for MetalExecutableWrapper {
     ) -> bool {
         self.inner.queue_kv_range(src_row, dst_row, rows, row_elems)
     }
+    fn queue_handle_slice(
+        &mut self,
+        handle_name: &str,
+        out_idx: usize,
+        dst_elem: usize,
+        src_elem: usize,
+        elems: usize,
+    ) -> bool {
+        self.inner
+            .queue_handle_slice(handle_name, out_idx, dst_elem, src_elem, elems)
+    }
     fn flush_copies(&mut self) -> bool {
         self.inner.flush_copies()
+    }
+    fn feed_handle_slice(
+        &mut self,
+        handle_name: &str,
+        out_idx: usize,
+        dst_elem: usize,
+        src_elem: usize,
+        elems: usize,
+    ) -> bool {
+        self.inner
+            .feed_handle_slice(handle_name, out_idx, dst_elem, src_elem, elems)
+    }
+    fn output_device_ptr(&self, out_idx: usize) -> Option<u64> {
+        self.inner.output_device_ptr(out_idx)
+    }
+    fn write_handle_slice_from_dev(
+        &mut self,
+        handle_name: &str,
+        dst_elem: usize,
+        src: u64,
+        elems: usize,
+    ) -> bool {
+        self.inner
+            .write_handle_slice_from_dev(handle_name, dst_elem, src, elems)
     }
     fn feed_kv_batch_major(
         &mut self,
