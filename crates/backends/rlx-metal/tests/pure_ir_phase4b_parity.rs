@@ -339,3 +339,240 @@ fn grouped_moe_nvfp4_and_q8_seq5_match_cpu() {
     run_grouped_moe_parity(QuantScheme::GgufNVFP4);
     run_grouped_moe_parity(QuantScheme::GgufQ8_0);
 }
+
+
+#[test]
+fn q8_0_col32_single_and_multi_icb_match_cpu() {
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        return;
+    }
+    // Single thin Q8_0 (k=384, n=256) + shared-x multi Q8_0 (k=256, n=128 & n=192)
+    // exercises q8_0_repack_col32, q8_0_col32_mv_f32_nsg4, and q8_0_col32_multi_mv_f32_nsg4 inside ICB.
+    {
+        let k = 384usize;
+        let n = 256usize;
+        let w_packed = make_q8_experts(1, n, k, 7);
+        let row_bytes = (k / 32) * 34;
+        assert_eq!(w_packed.len(), n * row_bytes);
+
+        let mut g = Graph::new("q8_col32_single");
+        let x = g.input("x", Shape::new(&[1, k], DType::F32));
+        let w = g.add_node(
+            Op::Constant { data: w_packed },
+            vec![],
+            Shape::new(&[n, row_bytes], DType::U8),
+        );
+        let y = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ8_0,
+            },
+            vec![x, w],
+            Shape::new(&[1, n], DType::F32),
+        );
+        g.set_outputs(vec![y]);
+        let xv: Vec<f32> = (0..k).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+        let (cv, gv) = run_both(&g, &[("x", &xv)]);
+        let max_abs = cv.iter().zip(&gv).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_mag = cv.iter().map(|a| a.abs()).fold(1.0f32, f32::max);
+        assert!(max_abs / max_mag < 1e-4, "q8 col32 single rel_err={}", max_abs / max_mag);
+    }
+
+    {
+        let k = 256usize;
+        let n1 = 128usize;
+        let n2 = 192usize;
+        let row_bytes = (k / 32) * 34;
+        let w1_packed = make_q8_experts(1, n1, k, 13);
+        let w2_packed = make_q8_experts(1, n2, k, 29);
+
+        let mut g = Graph::new("q8_col32_multi");
+        let x = g.input("x", Shape::new(&[1, k], DType::F32));
+        let w1 = g.add_node(
+            Op::Constant { data: w1_packed },
+            vec![],
+            Shape::new(&[n1, row_bytes], DType::U8),
+        );
+        let w2 = g.add_node(
+            Op::Constant { data: w2_packed },
+            vec![],
+            Shape::new(&[n2, row_bytes], DType::U8),
+        );
+        let y1 = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ8_0,
+            },
+            vec![x, w1],
+            Shape::new(&[1, n1], DType::F32),
+        );
+        let y2 = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ8_0,
+            },
+            vec![x, w2],
+            Shape::new(&[1, n2], DType::F32),
+        );
+        let out = g.concat_(vec![y1, y2], 1);
+        g.set_outputs(vec![out]);
+        let xv: Vec<f32> = (0..k).map(|i| ((i % 23) as f32 - 11.0) * 0.04).collect();
+        let (cv, gv) = run_both(&g, &[("x", &xv)]);
+        let max_abs = cv.iter().zip(&gv).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_mag = cv.iter().map(|a| a.abs()).fold(1.0f32, f32::max);
+        assert!(max_abs / max_mag < 1e-4, "q8 col32 multi rel_err={}", max_abs / max_mag);
+    }
+}
+
+#[test]
+fn rel_bias_gqa_splitk_and_fast256_match_ref() {
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        return;
+    }
+    let heads = 4usize;
+    let kv = 2usize;
+    let hd = 128usize;
+    let dr = 8usize;
+    let ext = 64usize;
+    let cap = 512usize;
+    let inv = 1.0f32 / (hd as f32).sqrt();
+
+    let mut attrs = Vec::with_capacity(44);
+    for w in [
+        1u32,
+        heads as u32,
+        kv as u32,
+        hd as u32,
+        dr as u32,
+        ext as u32,
+        cap as u32,
+        hd as u32,
+        0u32,
+        inv.to_bits(),
+        0u32,
+    ] {
+        attrs.extend_from_slice(&w.to_le_bytes());
+    }
+
+    for live_cap in [64usize, 384usize] {
+        let mut g = Graph::new("rel_bias_gqa_splitk");
+        let q = g.input("q", Shape::new(&[1, heads * hd], DType::F32));
+        let kn = g.input("kn", Shape::new(&[1, kv * hd], DType::F32));
+        let vn = g.input("vn", Shape::new(&[1, kv * hd], DType::F32));
+        let r = g.input("r", Shape::new(&[1, heads, dr], DType::F32));
+        let proj = g.input("proj", Shape::new(&[dr, ext], DType::F32));
+        let sink = g.input("sink", Shape::new(&[1, heads], DType::F32));
+        let gate = g.input("gate", Shape::new(&[1, heads * hd], DType::F32));
+        let ck = g.input("ck", Shape::new(&[kv * cap, hd], DType::F32));
+        let cv = g.input("cv", Shape::new(&[kv * cap, hd], DType::F32));
+        let mask = g.input("mask", Shape::new(&[1, cap + 1], DType::F32));
+        let rel = g.input("rel", Shape::new(&[1, cap + 1], DType::F32));
+        let keep = g.input("keep", Shape::new(&[1, cap + 1], DType::F32));
+        let out = g.add_node(
+            Op::Custom {
+                name: "rlx.metal.rel_bias_gqa".to_string(),
+                num_inputs: 12,
+                attrs: attrs.clone(),
+            },
+            vec![q, kn, vn, r, proj, sink, gate, ck, cv, mask, rel, keep],
+            Shape::new(&[1, heads * hd], DType::F32),
+        );
+        g.set_outputs(vec![out]);
+
+        let qv: Vec<f32> = (0..heads * hd).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+        let knv: Vec<f32> = (0..kv * hd).map(|i| ((i % 11) as f32 - 5.0) * 0.06).collect();
+        let vnv: Vec<f32> = (0..kv * hd).map(|i| ((i % 17) as f32 - 8.0) * 0.04).collect();
+        let rv: Vec<f32> = (0..heads * dr).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect();
+        let projv: Vec<f32> = (0..dr * ext).map(|i| ((i % 19) as f32 - 9.0) * 0.03).collect();
+        let sinkv: Vec<f32> = (0..heads).map(|i| -0.5 + i as f32 * 0.25).collect();
+        let gatev: Vec<f32> = (0..heads * hd).map(|i| ((i % 9) as f32 - 4.0) * 0.15).collect();
+        let ckv: Vec<f32> = (0..kv * cap * hd).map(|i| ((i % 23) as f32 - 11.0) * 0.04).collect();
+        let cvv: Vec<f32> = (0..kv * cap * hd).map(|i| ((i % 29) as f32 - 14.0) * 0.03).collect();
+        let maskv: Vec<f32> = (0..=cap)
+            .map(|k| if k < live_cap || k == cap { 0.0 } else { -1.0e30 })
+            .collect();
+        let relv: Vec<f32> = (0..=cap).map(|k| (k % ext) as f32).collect();
+        let keepv: Vec<f32> = (0..=cap).map(|k| if k % 3 == 0 { 0.0 } else { 1.0 }).collect();
+
+        let mut gpu = Session::new(Device::Metal).compile(g);
+        let gv = gpu
+            .run(&[
+                ("q", &qv),
+                ("kn", &knv),
+                ("vn", &vnv),
+                ("r", &rv),
+                ("proj", &projv),
+                ("sink", &sinkv),
+                ("gate", &gatev),
+                ("ck", &ckv),
+                ("cv", &cvv),
+                ("mask", &maskv),
+                ("rel", &relv),
+                ("keep", &keepv),
+            ])
+            .remove(0);
+
+        let group = heads / kv;
+        let mut cpu_ref = vec![0.0f32; heads * hd];
+        for h in 0..heads {
+            let kvh = h / group;
+            let mut scores = vec![f32::NEG_INFINITY; cap + 1];
+            let mut max_s = sinkv[h];
+            for k in 0..=cap {
+                if maskv[k] <= -1.0e29 {
+                    continue;
+                }
+                let kslice = if k < cap {
+                    let off = (kvh * cap + k) * hd;
+                    &ckv[off..off + hd]
+                } else {
+                    let off = kvh * hd;
+                    &knv[off..off + hd]
+                };
+                let dot: f32 = (0..hd).map(|d| qv[h * hd + d] * kslice[d]).sum();
+                let mut rb = 0.0f32;
+                if keepv[k] != 0.0 {
+                    let di = (relv[k] as usize).min(ext - 1);
+                    let bv: f32 = (0..dr).map(|j| rv[h * dr + j] * projv[j * ext + di]).sum();
+                    rb = bv * keepv[k];
+                }
+                let s = dot * inv + rb + maskv[k];
+                scores[k] = s;
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+            let mut lsum = (sinkv[h] - max_s).exp();
+            let mut acc = vec![0.0f32; hd];
+            for k in 0..=cap {
+                if scores[k] <= -1.0e29 {
+                    continue;
+                }
+                let w = (scores[k] - max_s).exp();
+                lsum += w;
+                let vslice = if k < cap {
+                    let off = (kvh * cap + k) * hd;
+                    &cvv[off..off + hd]
+                } else {
+                    let off = kvh * hd;
+                    &vnv[off..off + hd]
+                };
+                for d in 0..hd {
+                    acc[d] += w * vslice[d];
+                }
+            }
+            for d in 0..hd {
+                let sig = 1.0f32 / (1.0f32 + (-gatev[h * hd + d]).exp());
+                cpu_ref[h * hd + d] = (acc[d] / lsum) * sig;
+            }
+        }
+
+        let max_abs = cpu_ref.iter().zip(&gv).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_abs < 1e-4, "rel_bias_gqa live_cap={live_cap} max_abs={max_abs}");
+    }
+}

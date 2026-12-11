@@ -10336,3 +10336,424 @@ kernel void q8_0_multi_sk_reduce(
         c -= it.n_dim;
     }
 }
+
+// ── Splash-style Lane-Owned Q8_0 Column-Repack ([N/32][G][32][plane]) & GEMV ──
+// Each (nt, g) tile holds 32 columns x 32 K-elements = 1088 bytes (64B aligned):
+//   [0..64):    half scales[32] (1 per lane)
+//   [64..576):  uint4 q0[32]    (16 int8 weights k=0..15 per lane)
+//   [576..1088):uint4 q1[32]    (16 int8 weights k=16..31 per lane)
+
+kernel void q8_0_repack_col32(
+    device const uchar* src [[buffer(0)]],
+    device uchar*       dst [[buffer(1)]],
+    constant ulong& src_off [[buffer(2)]],
+    constant ulong& dst_off [[buffer(3)]],
+    constant uint& G        [[buffer(4)]],
+    uint2 tgpig             [[threadgroup_position_in_grid]],
+    ushort lane             [[thread_index_in_simdgroup]]
+) {
+    const uint nt = tgpig.x;
+    const uint g  = tgpig.y;
+    const uint row = nt * 32u + uint(lane);
+    const ulong row_bytes = ulong(G) * 34ul;
+    device const uchar* blk = src + src_off + ulong(row) * row_bytes + ulong(g) * 34ul;
+    device uchar* tile = dst + dst_off + (ulong(nt) * G + g) * 1088ul;
+
+    ((device ushort*)tile)[lane] = *(device const ushort*)blk;
+    device const ushort* q2 = (device const ushort*)(blk + 2u);
+    const uint4 v0 = uint4(
+        uint(q2[0]) | (uint(q2[1]) << 16u),
+        uint(q2[2]) | (uint(q2[3]) << 16u),
+        uint(q2[4]) | (uint(q2[5]) << 16u),
+        uint(q2[6]) | (uint(q2[7]) << 16u)
+    );
+    const uint4 v1 = uint4(
+        uint(q2[8])  | (uint(q2[9])  << 16u),
+        uint(q2[10]) | (uint(q2[11]) << 16u),
+        uint(q2[12]) | (uint(q2[13]) << 16u),
+        uint(q2[14]) | (uint(q2[15]) << 16u)
+    );
+    ((device uint4*)(tile + 64u))[lane] = v0;
+    ((device uint4*)(tile + 576u))[lane] = v1;
+}
+
+inline half4 q8_unpack_h4_0x6400(uint w) {
+    const ushort2 lo = ushort2(w & 0xffu, (w >> 8u) & 0xffu) ^ ushort2(0x80u);
+    const ushort2 hi = ushort2((w >> 16u) & 0xffu, (w >> 24u) & 0xffu) ^ ushort2(0x80u);
+    const half2 h0 = as_type<half2>(lo | ushort2(0x6400u)) - half2(1152.0h);
+    const half2 h1 = as_type<half2>(hi | ushort2(0x6400u)) - half2(1152.0h);
+    return half4(h0.x, h0.y, h1.x, h1.y);
+}
+
+inline float q8_col32_block_dot_f32(
+    device const uchar* tile,
+    uint lane,
+    device const float4* x4
+) {
+    const half d = ((device const half*)tile)[lane];
+    const uint4 w0 = ((device const uint4*)(tile + 64u))[lane];
+    const uint4 w1 = ((device const uint4*)(tile + 576u))[lane];
+    float sq = dot(float4(as_type<char4>(w0.x)), x4[0]);
+    sq = fma(dot(float4(as_type<char4>(w0.y)), x4[1]), 1.0f, sq);
+    sq = fma(dot(float4(as_type<char4>(w0.z)), x4[2]), 1.0f, sq);
+    sq = fma(dot(float4(as_type<char4>(w0.w)), x4[3]), 1.0f, sq);
+    sq = fma(dot(float4(as_type<char4>(w1.x)), x4[4]), 1.0f, sq);
+    sq = fma(dot(float4(as_type<char4>(w1.y)), x4[5]), 1.0f, sq);
+    sq = fma(dot(float4(as_type<char4>(w1.z)), x4[6]), 1.0f, sq);
+    sq = fma(dot(float4(as_type<char4>(w1.w)), x4[7]), 1.0f, sq);
+    return sq * float(d);
+}
+
+inline float q8_col32_block_dot_h16(
+    device const uchar* tile,
+    uint lane,
+    device const float4* x4
+) {
+    const half d = ((device const half*)tile)[lane];
+    const uint4 w0 = ((device const uint4*)(tile + 64u))[lane];
+    const uint4 w1 = ((device const uint4*)(tile + 576u))[lane];
+    half sq = dot(q8_unpack_h4_0x6400(w0.x), half4(x4[0]));
+    sq += dot(q8_unpack_h4_0x6400(w0.y), half4(x4[1]));
+    sq += dot(q8_unpack_h4_0x6400(w0.z), half4(x4[2]));
+    sq += dot(q8_unpack_h4_0x6400(w0.w), half4(x4[3]));
+    sq += dot(q8_unpack_h4_0x6400(w1.x), half4(x4[4]));
+    sq += dot(q8_unpack_h4_0x6400(w1.y), half4(x4[5]));
+    sq += dot(q8_unpack_h4_0x6400(w1.z), half4(x4[6]));
+    sq += dot(q8_unpack_h4_0x6400(w1.w), half4(x4[7]));
+    return float(sq * d);
+}
+
+kernel void q8_0_col32_mv_f32(
+    device float* arena           [[buffer(0)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& col_off       [[buffer(2)]],
+    constant ulong& dst_off       [[buffer(3)]],
+    constant uint& k_dim          [[buffer(4)]],
+    constant uint& n_dim          [[buffer(5)]],
+    device const uchar* col_buf   [[buffer(6)]],
+    uint3 tgpig                   [[threadgroup_position_in_grid]],
+    ushort lane                   [[thread_index_in_simdgroup]]
+) {
+    const uint nt = tgpig.x;
+    const uint col = nt * 32u + uint(lane);
+    if (col >= n_dim) return;
+    const uint G = k_dim / 32u;
+    device const float4* x4 = (device const float4*)((device const char*)arena + x_off);
+    device const uchar* base = col_buf + col_off + ulong(nt) * ulong(G) * 1088ul;
+    float acc = 0.0f;
+    for (uint g = 0u; g < G; ++g) {
+        acc += q8_col32_block_dot_f32(base + ulong(g) * 1088ul, uint(lane), x4 + ulong(g) * 8ul);
+    }
+    ((device float*)((device char*)arena + dst_off))[col] = acc;
+}
+
+kernel void q8_0_col32_mv_f32_nsg4(
+    device float* arena           [[buffer(0)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& col_off       [[buffer(2)]],
+    constant ulong& dst_off       [[buffer(3)]],
+    constant uint& k_dim          [[buffer(4)]],
+    constant uint& n_dim          [[buffer(5)]],
+    device const uchar* col_buf   [[buffer(6)]],
+    uint3 tgpig                   [[threadgroup_position_in_grid]],
+    ushort lane                   [[thread_index_in_simdgroup]],
+    ushort sgid                   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sm[4][32];
+    const uint nt = tgpig.x;
+    const uint col = nt * 32u + uint(lane);
+    const uint G = k_dim / 32u;
+    device const float4* x4 = (device const float4*)((device const char*)arena + x_off);
+    device const uchar* base = col_buf + col_off + ulong(nt) * ulong(G) * 1088ul;
+    float acc = 0.0f;
+    if (col < n_dim) {
+        for (uint g = uint(sgid); g < G; g += 4u) {
+            acc += q8_col32_block_dot_f32(base + ulong(g) * 1088ul, uint(lane), x4 + ulong(g) * 8ul);
+        }
+    }
+    sm[sgid][lane] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0u && col < n_dim) {
+        ((device float*)((device char*)arena + dst_off))[col] =
+            (sm[0][lane] + sm[1][lane]) + (sm[2][lane] + sm[3][lane]);
+    }
+}
+
+kernel void q8_0_col32_mv_f32_sk(
+    device float* arena           [[buffer(0)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& col_off       [[buffer(2)]],
+    device float* scr             [[buffer(3)]],
+    constant uint& k_dim          [[buffer(4)]],
+    constant uint& n_dim          [[buffer(5)]],
+    device const uchar* col_buf   [[buffer(6)]],
+    constant uint& sk             [[buffer(7)]],
+    uint3 tgpig                   [[threadgroup_position_in_grid]],
+    ushort lane                   [[thread_index_in_simdgroup]]
+) {
+    const uint nt = tgpig.x;
+    const uint s  = tgpig.y;
+    const uint col = nt * 32u + uint(lane);
+    if (col >= n_dim || s >= sk) return;
+    const uint G = k_dim / 32u;
+    const uint chunk = (G + sk - 1u) / sk;
+    const uint g0 = s * chunk;
+    const uint g1 = min(G, g0 + chunk);
+    device const float4* x4 = (device const float4*)((device const char*)arena + x_off);
+    device const uchar* base = col_buf + col_off + ulong(nt) * ulong(G) * 1088ul;
+    float acc = 0.0f;
+    for (uint g = g0; g < g1; ++g) {
+        acc += q8_col32_block_dot_f32(base + ulong(g) * 1088ul, uint(lane), x4 + ulong(g) * 8ul);
+    }
+    scr[(ulong)s * n_dim + col] = acc;
+}
+
+kernel void q8_0_col32_mv_h16_sk(
+    device float* arena           [[buffer(0)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& col_off       [[buffer(2)]],
+    device float* scr             [[buffer(3)]],
+    constant uint& k_dim          [[buffer(4)]],
+    constant uint& n_dim          [[buffer(5)]],
+    device const uchar* col_buf   [[buffer(6)]],
+    constant uint& sk             [[buffer(7)]],
+    uint3 tgpig                   [[threadgroup_position_in_grid]],
+    ushort lane                   [[thread_index_in_simdgroup]]
+) {
+    const uint nt = tgpig.x;
+    const uint s  = tgpig.y;
+    const uint col = nt * 32u + uint(lane);
+    if (col >= n_dim || s >= sk) return;
+    const uint G = k_dim / 32u;
+    const uint chunk = (G + sk - 1u) / sk;
+    const uint g0 = s * chunk;
+    const uint g1 = min(G, g0 + chunk);
+    device const float4* x4 = (device const float4*)((device const char*)arena + x_off);
+    device const uchar* base = col_buf + col_off + ulong(nt) * ulong(G) * 1088ul;
+    float acc = 0.0f;
+    for (uint g = g0; g < g1; ++g) {
+        acc += q8_col32_block_dot_h16(base + ulong(g) * 1088ul, uint(lane), x4 + ulong(g) * 8ul);
+    }
+    scr[(ulong)s * n_dim + col] = acc;
+}
+
+kernel void q8_0_col32_multi_mv_f32(
+    device float* arena              [[buffer(0)]],
+    constant ulong& x_off            [[buffer(1)]],
+    constant uint& k_dim             [[buffer(2)]],
+    device const uchar* col_buf      [[buffer(3)]],
+    constant uint& count             [[buffer(4)]],
+    constant Q8MultiItem* items      [[buffer(5)]],
+    uint3 tgpig                      [[threadgroup_position_in_grid]],
+    ushort lane                      [[thread_index_in_simdgroup]]
+) {
+    uint m = 0u;
+    uint tg_begin = 0u;
+    for (; m < count; ++m) {
+        if (tgpig.x < items[m].tg_end) break;
+        tg_begin = items[m].tg_end;
+    }
+    if (m >= count) return;
+    const Q8MultiItem it = items[m];
+    const uint nt = tgpig.x - tg_begin;
+    const uint col = nt * 32u + uint(lane);
+    if (col >= it.n_dim) return;
+    const uint G = k_dim / 32u;
+    device const float4* x4 = (device const float4*)((device const char*)arena + it.x_off);
+    device const uchar* base = col_buf + it.w_off + ulong(nt) * ulong(G) * 1088ul;
+    float acc = 0.0f;
+    for (uint g = 0u; g < G; ++g) {
+        acc += q8_col32_block_dot_f32(base + ulong(g) * 1088ul, uint(lane), x4 + ulong(g) * 8ul);
+    }
+    ((device float*)((device char*)arena + it.dst_off))[col] = acc;
+}
+
+kernel void q8_0_col32_multi_mv_f32_nsg4(
+    device float* arena              [[buffer(0)]],
+    constant ulong& x_off            [[buffer(1)]],
+    constant uint& k_dim             [[buffer(2)]],
+    device const uchar* col_buf      [[buffer(3)]],
+    constant uint& count             [[buffer(4)]],
+    constant Q8MultiItem* items      [[buffer(5)]],
+    uint3 tgpig                      [[threadgroup_position_in_grid]],
+    ushort lane                      [[thread_index_in_simdgroup]],
+    ushort sgid                      [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sm[4][32];
+    uint m = 0u;
+    uint tg_begin = 0u;
+    for (; m < count; ++m) {
+        if (tgpig.x < items[m].tg_end) break;
+        tg_begin = items[m].tg_end;
+    }
+    if (m >= count) return;
+    const Q8MultiItem it = items[m];
+    const uint nt = tgpig.x - tg_begin;
+    const uint col = nt * 32u + uint(lane);
+    const uint G = k_dim / 32u;
+    device const float4* x4 = (device const float4*)((device const char*)arena + it.x_off);
+    device const uchar* base = col_buf + it.w_off + ulong(nt) * ulong(G) * 1088ul;
+    float acc = 0.0f;
+    if (col < it.n_dim) {
+        for (uint g = uint(sgid); g < G; g += 4u) {
+            acc += q8_col32_block_dot_f32(base + ulong(g) * 1088ul, uint(lane), x4 + ulong(g) * 8ul);
+        }
+    }
+    sm[sgid][lane] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0u && col < it.n_dim) {
+        ((device float*)((device char*)arena + it.dst_off))[col] =
+            (sm[0][lane] + sm[1][lane]) + (sm[2][lane] + sm[3][lane]);
+    }
+}
+
+kernel void q8_0_col32_multi_mv_f32_sk(
+    device float* arena              [[buffer(0)]],
+    constant ulong& x_off            [[buffer(1)]],
+    constant uint& k_dim             [[buffer(2)]],
+    device const uchar* col_buf      [[buffer(3)]],
+    constant uint& count             [[buffer(4)]],
+    constant Q8MultiSkItem* items    [[buffer(5)]],
+    device float* scr                [[buffer(6)]],
+    uint3 tgpig                      [[threadgroup_position_in_grid]],
+    ushort lane                      [[thread_index_in_simdgroup]]
+) {
+    uint m = 0u;
+    uint tg_begin = 0u;
+    for (; m < count; ++m) {
+        if (tgpig.x < items[m].tg_end) break;
+        tg_begin = items[m].tg_end;
+    }
+    if (m >= count) return;
+    const Q8MultiSkItem it = items[m];
+    const uint n_dim = it.n_dim;
+    const uint sk = it.sk;
+    const uint n_grps = n_dim / 32u;
+    const uint local_tg = tgpig.x - tg_begin;
+    const uint s = local_tg / n_grps;
+    const uint nt = local_tg - s * n_grps;
+    const uint col = nt * 32u + uint(lane);
+    if (col >= n_dim || s >= sk) return;
+    const uint G = k_dim / 32u;
+    const uint chunk = (G + sk - 1u) / sk;
+    const uint g0 = s * chunk;
+    const uint g1 = min(G, g0 + chunk);
+    device const float4* x4 = (device const float4*)((device const char*)arena + it.x_off);
+    device const uchar* base = col_buf + it.w_off + ulong(nt) * ulong(G) * 1088ul;
+    float acc = 0.0f;
+    for (uint g = g0; g < g1; ++g) {
+        acc += q8_col32_block_dot_f32(base + ulong(g) * 1088ul, uint(lane), x4 + ulong(g) * 8ul);
+    }
+    scr[it.scr_off + (ulong)s * n_dim + col] = acc;
+}
+
+kernel void q8_0_col32_multi_mv_h16_sk(
+    device float* arena              [[buffer(0)]],
+    constant ulong& x_off            [[buffer(1)]],
+    constant uint& k_dim             [[buffer(2)]],
+    device const uchar* col_buf      [[buffer(3)]],
+    constant uint& count             [[buffer(4)]],
+    constant Q8MultiSkItem* items    [[buffer(5)]],
+    device float* scr                [[buffer(6)]],
+    uint3 tgpig                      [[threadgroup_position_in_grid]],
+    ushort lane                      [[thread_index_in_simdgroup]]
+) {
+    uint m = 0u;
+    uint tg_begin = 0u;
+    for (; m < count; ++m) {
+        if (tgpig.x < items[m].tg_end) break;
+        tg_begin = items[m].tg_end;
+    }
+    if (m >= count) return;
+    const Q8MultiSkItem it = items[m];
+    const uint n_dim = it.n_dim;
+    const uint sk = it.sk;
+    const uint n_grps = n_dim / 32u;
+    const uint local_tg = tgpig.x - tg_begin;
+    const uint s = local_tg / n_grps;
+    const uint nt = local_tg - s * n_grps;
+    const uint col = nt * 32u + uint(lane);
+    if (col >= n_dim || s >= sk) return;
+    const uint G = k_dim / 32u;
+    const uint chunk = (G + sk - 1u) / sk;
+    const uint g0 = s * chunk;
+    const uint g1 = min(G, g0 + chunk);
+    device const float4* x4 = (device const float4*)((device const char*)arena + it.x_off);
+    device const uchar* base = col_buf + it.w_off + ulong(nt) * ulong(G) * 1088ul;
+    float acc = 0.0f;
+    for (uint g = g0; g < g1; ++g) {
+        acc += q8_col32_block_dot_h16(base + ulong(g) * 1088ul, uint(lane), x4 + ulong(g) * 8ul);
+    }
+    scr[it.scr_off + (ulong)s * n_dim + col] = acc;
+}
+
+kernel void q8_0_col32_mv_h16_nsg4(
+    device float* arena           [[buffer(0)]],
+    constant ulong& x_off         [[buffer(1)]],
+    constant ulong& col_off       [[buffer(2)]],
+    constant ulong& dst_off       [[buffer(3)]],
+    constant uint& k_dim          [[buffer(4)]],
+    constant uint& n_dim          [[buffer(5)]],
+    device const uchar* col_buf   [[buffer(6)]],
+    uint3 tgpig                   [[threadgroup_position_in_grid]],
+    ushort lane                   [[thread_index_in_simdgroup]],
+    ushort sgid                   [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sm[4][32];
+    const uint nt = tgpig.x;
+    const uint col = nt * 32u + uint(lane);
+    const uint G = k_dim / 32u;
+    device const float4* x4 = (device const float4*)((device const char*)arena + x_off);
+    device const uchar* base = col_buf + col_off + ulong(nt) * ulong(G) * 1088ul;
+    float acc = 0.0f;
+    if (col < n_dim) {
+        for (uint g = uint(sgid); g < G; g += 4u) {
+            acc += q8_col32_block_dot_h16(base + ulong(g) * 1088ul, uint(lane), x4 + ulong(g) * 8ul);
+        }
+    }
+    sm[sgid][lane] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0u && col < n_dim) {
+        ((device float*)((device char*)arena + dst_off))[col] =
+            (sm[0][lane] + sm[1][lane]) + (sm[2][lane] + sm[3][lane]);
+    }
+}
+
+kernel void q8_0_col32_multi_mv_h16_nsg4(
+    device float* arena              [[buffer(0)]],
+    constant ulong& x_off            [[buffer(1)]],
+    constant uint& k_dim             [[buffer(2)]],
+    device const uchar* col_buf      [[buffer(3)]],
+    constant uint& count             [[buffer(4)]],
+    constant Q8MultiItem* items      [[buffer(5)]],
+    uint3 tgpig                      [[threadgroup_position_in_grid]],
+    ushort lane                      [[thread_index_in_simdgroup]],
+    ushort sgid                      [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sm[4][32];
+    uint m = 0u;
+    uint tg_begin = 0u;
+    for (; m < count; ++m) {
+        if (tgpig.x < items[m].tg_end) break;
+        tg_begin = items[m].tg_end;
+    }
+    if (m >= count) return;
+    const Q8MultiItem it = items[m];
+    const uint nt = tgpig.x - tg_begin;
+    const uint col = nt * 32u + uint(lane);
+    const uint G = k_dim / 32u;
+    device const float4* x4 = (device const float4*)((device const char*)arena + it.x_off);
+    device const uchar* base = col_buf + it.w_off + ulong(nt) * ulong(G) * 1088ul;
+    float acc = 0.0f;
+    if (col < it.n_dim) {
+        for (uint g = uint(sgid); g < G; g += 4u) {
+            acc += q8_col32_block_dot_h16(base + ulong(g) * 1088ul, uint(lane), x4 + ulong(g) * 8ul);
+        }
+    }
+    sm[sgid][lane] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0u && col < it.n_dim) {
+        ((device float*)((device char*)arena + it.dst_off))[col] =
+            (sm[0][lane] + sm[1][lane]) + (sm[2][lane] + sm[3][lane]);
+    }
+}

@@ -3759,14 +3759,24 @@ fn hazard_io(
         scale,
     } = t
     {
+        let mut reads = vec![
+            ByteRange::new(*input, *m as usize * *k_dim as usize * 4),
+            ByteRange::new(*expert_idx, *m as usize * 4),
+        ];
+        if !is_weight_off(*w_q) {
+            reads.push(ByteRange::new(*w_q, 0));
+        }
+        if let Some(s) = scale {
+            reads.push(ByteRange::new(*s, *num_experts as usize * 4));
+        }
+        let mut writes = vec![ByteRange::new(*dst, *m as usize * *n as usize * 4)];
         if matches!(scheme, rlx_ir::quant::QuantScheme::GgufNVFP4)
             && crate::backend::encode::ops::nvfp4_routed_worklist(*m as usize)
         {
-            return None;
-        }
-        // The token-grouped GEMM writes the process-wide route buffer, which no
-        // arena extent can describe: opaque, so two of them are never overlapped.
-        if crate::backend::encode::ops::moe_grouped_gemm_ok(
+            let wl_off = ((1u64 << 61) | 21) as usize;
+            reads.push(ByteRange::new(wl_off, 4));
+            writes.push(ByteRange::new(wl_off, 4));
+        } else if crate::backend::encode::ops::moe_grouped_gemm_ok(
             *scheme,
             *m as usize,
             *k_dim as usize,
@@ -3779,19 +3789,11 @@ fn hazard_io(
             *n as usize,
             *num_experts as usize,
         ) {
-            return None;
+            let route_off = ((1u64 << 61) | 20) as usize;
+            reads.push(ByteRange::new(route_off, 4));
+            writes.push(ByteRange::new(route_off, 4));
         }
-        let mut reads = vec![
-            ByteRange::new(*input, *m as usize * *k_dim as usize * 4),
-            ByteRange::new(*expert_idx, *m as usize * 4),
-        ];
-        if !is_weight_off(*w_q) {
-            reads.push(ByteRange::new(*w_q, 0));
-        }
-        if let Some(s) = scale {
-            reads.push(ByteRange::new(*s, *num_experts as usize * 4));
-        }
-        return Some((reads, vec![ByteRange::new(*dst, *m as usize * *n as usize * 4)]));
+        return Some((reads, writes));
     }
     if matches!(
         t,
@@ -4002,6 +4004,20 @@ fn hazard_io(
             writes,
         ));
     }
+    if let Thunk::GatedResidual {
+        x, y, gate, out, rows, h, dt, ..
+    } = t
+    {
+        let b = *rows as usize * *h as usize * hf(*dt);
+        return Some((
+            vec![
+                ByteRange::new(*x, b),
+                ByteRange::new(*y, b),
+                ByteRange::new(*gate, 0),
+            ],
+            vec![ByteRange::new(*out, b)],
+        ));
+    }
     if let Thunk::BiasAdd { src, bias, dst, m, n, dt } = t {
         let eb = hf(*dt);
         return Some((
@@ -4112,6 +4128,8 @@ pub(crate) fn concurrent_barrier_set(
     let mut wave_reads: Vec<rlx_ir::arena_range::ByteRange> = Vec::new();
     let mut wave_writes: Vec<rlx_ir::arena_range::ByteRange> = Vec::new();
     let mut prev_opaque = false;
+    let trace_reasons = rlx_ir::env::flag("RLX_ICB_TRACE");
+    let (mut n_raw, mut n_war, mut n_waw, mut n_opq) = (0usize, 0usize, 0usize, 0usize);
     // ── Debug bisection for the `RLX_METAL_CONCURRENT` correctness bug ──
     // `RLX_METAL_CONCURRENT_FENCE_ALL=1` fences every thunk, degenerating
     // Concurrent to serial ordering. If output is STILL wrong with it set,
@@ -4153,6 +4171,12 @@ pub(crate) fn concurrent_barrier_set(
                 let war = ranges_hazard(&writes, &wave_reads);
                 let waw = ranges_hazard(&writes, &wave_writes);
                 if prev_opaque || raw || war || waw {
+                    if trace_reasons {
+                        if prev_opaque { n_opq += 1; }
+                        else if raw { n_raw += 1; }
+                        else if war { n_war += 1; }
+                        else if waw { n_waw += 1; }
+                    }
                     barriers.insert(i);
                     wave_reads.clear();
                     wave_writes.clear();
@@ -4162,6 +4186,12 @@ pub(crate) fn concurrent_barrier_set(
                 wave_writes.extend(writes);
             }
         }
+    }
+    if trace_reasons {
+        eprintln!(
+            "[icb-hazard] range={}..{} barriers={} (raw={} war={} waw={} opaque={})",
+            start, end, barriers.len(), n_raw, n_war, n_waw, n_opq
+        );
     }
     barriers
 }

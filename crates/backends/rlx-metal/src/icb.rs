@@ -171,6 +171,7 @@ pub struct IcbSegment {
     /// Weight transposes this segment builds on the device before its first
     /// execution after a bind (see [`DownTranspose`]).
     pub down_transposes: Vec<DownTranspose>,
+    pub q8_repacks: Vec<Q8ColRepack>,
     /// True until [`Self::flush_down_transposes`] has run for the weights now
     /// resident. `set_param` sets it again through
     /// `MetalExecutable::invalidate_baked_weight_packs`.
@@ -184,6 +185,15 @@ pub struct IcbSegment {
 /// therefore records the gate against a Private buffer and rebuilds that buffer
 /// from the live arena here, once per bind — the `ink2_gate_down_transpose`
 /// dispatch `RLX_METAL_CONCURRENT`-serialised per-op path caches on the host.
+pub struct Q8ColRepack {
+    pub src_off: usize,
+    pub src_is_weight: bool,
+    pub dst: std::sync::Arc<Buffer>,
+    pub dst_off: u64,
+    pub k_dim: u32,
+    pub n_dim: u32,
+}
+
 pub struct DownTranspose {
     /// Arena byte offset of the source (`down`, `[2·H, rank]` f32).
     pub src_off: usize,
@@ -267,7 +277,7 @@ impl IcbSegment {
     /// [`Self::execute_on`]'s own declarations, so the GPU would not otherwise
     /// be told the encoder touches them.
     pub fn flush_down_transposes(&self, enc: &ComputeCommandEncoderRef, arena: &Buffer, weight_buffer: Option<&Buffer>) {
-        if !self.down_t_dirty.get() || self.down_transposes.is_empty() {
+        if !self.down_t_dirty.get() || (self.down_transposes.is_empty() && self.q8_repacks.is_empty()) {
             return;
         }
         unsafe {
@@ -288,14 +298,26 @@ impl IcbSegment {
                     seen_ptrs.push(dp);
                 }
             }
+            for r in &self.q8_repacks {
+                let d: &crate::mtl::BufferRef = &r.dst;
+                let dp = d as *const crate::mtl::BufferRef;
+                if !seen_ptrs.contains(&dp) {
+                    seen_ptrs.push(dp);
+                }
+            }
             if !seen_ptrs.is_empty() {
                 let _: () = msg_send![enc,
                     useResources: seen_ptrs.as_ptr()
                     count: seen_ptrs.len()
                     usage: (RESOURCE_USAGE_READ | RESOURCE_USAGE_WRITE)];
             }
-            crate::pure_ir_match::encode_down_transposes(enc, arena, weight_buffer, &self.down_transposes);
-            // The segment's first command reads what the transposes wrote.
+            if !self.down_transposes.is_empty() {
+                crate::pure_ir_match::encode_down_transposes(enc, arena, weight_buffer, &self.down_transposes);
+            }
+            if !self.q8_repacks.is_empty() {
+                encode_q8_col_repacks(enc, arena, weight_buffer, &self.q8_repacks);
+            }
+            // The segment's first command reads what the transposes/repacks wrote.
             let obj = enc as *const ComputeCommandEncoderRef as *mut Object;
             let _: () = msg_send![obj, memoryBarrierWithScope: 1u64];
         }
@@ -1375,6 +1397,14 @@ fn build_segment(
     if let Some((ref slab, _)) = down_t_slab {
         owned.borrow_mut().push(std::sync::Arc::clone(slab));
     }
+    let q8_col_built = build_icb_q8_col_slab(icb_thunks, has_weight, dev);
+    let (q8_col_slab, q8_repacks) = match q8_col_built {
+        Some((slab, slots, repacks)) => {
+            owned.borrow_mut().push(std::sync::Arc::clone(&slab));
+            (Some((slab, slots)), repacks)
+        }
+        None => (None, Vec::new()),
+    };
     // Commands recorded so far. A shared-`x` Q8_0 run records ONE command for
     // several thunks, so this is not the thunk index.
     let mut cmd_idx = 0usize;
@@ -1405,6 +1435,7 @@ fn build_segment(
                 weight_buffer,
                 &constants,
                 cb_off,
+                q8_col_slab.as_ref(),
             );
             let mut fence = match barriers {
                 Some(set) => set.contains(&abs_idx),
@@ -1439,6 +1470,7 @@ fn build_segment(
             &owned,
             &transposes,
             down_t_slab.as_ref(),
+            q8_col_slab.as_ref(),
             t,
             arena,
             weight_buffer,
@@ -1450,6 +1482,7 @@ fn build_segment(
         let uses_scr = match t {
             Thunk::DequantMatMulGguf { m, k, n, scheme, x_f16, dst_f16, .. } => {
                 !*x_f16 && !*dst_f16 && q8_sk_count(*m, *k, *n, *scheme) > 1
+                    && !(*m == 1 && q8_col_slab.is_some() && k.is_multiple_of(32) && n.is_multiple_of(32) && q8_col_sk(*k, *n) == 1)
             }
             _ => false,
         };
@@ -1512,6 +1545,7 @@ fn build_segment(
         owned,
         shared_input_buffers,
         down_transposes,
+        q8_repacks,
         // The ICB was encoded before any weight existed (`compile` runs before
         // `bind_*`), so the transposes must run on the first execution.
         down_t_dirty: std::cell::Cell::new(true),
@@ -1637,7 +1671,135 @@ struct Q8MultiSkItem {
     _pad: u32,
 }
 
+pub(crate) fn q8_col_enabled() -> bool {
+    !crate::runtime_config().dequant_gpu_disable
+        && !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_DISABLE")
+        && !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_SG_DISABLE")
+        && std::env::var("RLX_Q8_COL").as_deref() != Ok("0")
+}
+
+pub(crate) fn q8_col_intra() -> bool {
+    std::env::var("RLX_Q8_COL_INTRA").as_deref() != Ok("0")
+}
+
+pub(crate) fn q8_col_fp16() -> bool {
+    std::env::var("RLX_Q8_COL_FP16").as_deref() == Ok("1")
+}
+
+pub(crate) fn q8_col_sk(k: u32, n: u32) -> u32 {
+    if let Some(v) = std::env::var("RLX_Q8_COL_SK").ok().and_then(|s| s.parse::<u32>().ok()) {
+        let g = (k / 32).max(1);
+        return v.clamp(1, g);
+    }
+    if q8_col_intra() {
+        return 1;
+    }
+    let ntiles = (n / 32).max(1);
+    let g = (k / 32).max(1);
+    if ntiles >= 4320 {
+        return 1;
+    }
+    let target = 4320u32.div_ceil(ntiles);
+    let max_g = (g / 2).max(1);
+    let max_scr = (524_288u32 / n.max(1)).max(1);
+    target.min(max_g).min(max_scr).clamp(1, 32)
+}
+
+fn build_icb_q8_col_slab(
+    icb_thunks: &[(&Thunk, usize)],
+    has_weight: bool,
+    dev: &Device,
+) -> Option<(std::sync::Arc<Buffer>, std::collections::HashMap<(usize, u32, u32), u64>, Vec<Q8ColRepack>)> {
+    if !q8_col_enabled() {
+        return None;
+    }
+    let mut slots: std::collections::HashMap<(usize, u32, u32), u64> = std::collections::HashMap::new();
+    let mut repacks: Vec<Q8ColRepack> = Vec::new();
+    let mut total = 0u64;
+    for (t, _) in icb_thunks {
+        let Thunk::DequantMatMulGguf {
+            w_q, m, k, n, scheme: rlx_ir::quant::QuantScheme::GgufQ8_0, x_f16: false, dst_f16: false, ..
+        } = t
+        else {
+            continue;
+        };
+        if *m != 1 || !k.is_multiple_of(32) || !n.is_multiple_of(32) {
+            continue;
+        }
+        let tagged = crate::thunk::is_weight_off(*w_q);
+        if tagged && !has_weight {
+            continue;
+        }
+        if (*w_q & crate::thunk::SHARED_INPUT_TAG) != 0 {
+            continue;
+        }
+        let key = (*w_q, *k, *n);
+        if slots.contains_key(&key) {
+            continue;
+        }
+        let g = (*k as u64) / 32;
+        let nt = (*n as u64) / 32;
+        let bytes = nt * g * 1088;
+        if bytes == 0 {
+            continue;
+        }
+        let aligned = (total + 255) & !255;
+        slots.insert(key, aligned);
+        total = aligned + bytes;
+    }
+    if total == 0 {
+        return None;
+    }
+    let buf = std::sync::Arc::new(dev.new_buffer(total, MTLResourceOptions::StorageModePrivate));
+    for (&(w_q, k_dim, n_dim), &dst_off) in &slots {
+        repacks.push(Q8ColRepack {
+            src_off: crate::thunk::raw_off(w_q),
+            src_is_weight: crate::thunk::is_weight_off(w_q),
+            dst: std::sync::Arc::clone(&buf),
+            dst_off,
+            k_dim,
+            n_dim,
+        });
+    }
+    Some((buf, slots, repacks))
+}
+
+fn encode_q8_col_repacks(
+    enc: &ComputeCommandEncoderRef,
+    arena: &Buffer,
+    weight_buffer: Option<&Buffer>,
+    jobs: &[Q8ColRepack],
+) {
+    let kk = crate::kernels::kernels();
+    let p = &*kk.q8_0_repack_col32;
+    for j in jobs {
+        let src = if j.src_is_weight { weight_buffer.unwrap_or(arena) } else { arena };
+        let g = j.k_dim / 32;
+        let nt = j.n_dim / 32;
+        let src_off = j.src_off as u64;
+        let dst_off = j.dst_off;
+        enc.set_compute_pipeline_state(p);
+        enc.set_buffer(0, Some(src), 0);
+        enc.set_buffer(1, Some(&j.dst), 0);
+        enc.set_bytes(2, 8, &src_off as *const u64 as *const _);
+        enc.set_bytes(3, 8, &dst_off as *const u64 as *const _);
+        enc.set_bytes(4, 4, &g as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize { width: nt as u64, height: g as u64, depth: 1 },
+            MTLSize { width: 32, height: 1, depth: 1 },
+        );
+    }
+}
+
 pub(crate) fn q8_sk_count(m: u32, k: u32, n: u32, scheme: rlx_ir::quant::QuantScheme) -> u32 {
+    if m == 1
+        && matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ8_0)
+        && q8_col_enabled()
+        && k.is_multiple_of(32)
+        && n.is_multiple_of(32)
+    {
+        return q8_col_sk(k, n);
+    }
     if !matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ8_0)
         || crate::runtime_config().dequant_gpu_disable
         || !rlx_ir::env::flag("RLX_Q8_SK")
@@ -1649,7 +1811,6 @@ pub(crate) fn q8_sk_count(m: u32, k: u32, n: u32, scheme: rlx_ir::quant::QuantSc
         return 1;
     }
     if m == 1 {
-        // split-K on m=1 adds +96 barriers & +96 reduce dispatches (+1.9ms); keep sk=1.
         1
     } else if (2..=8).contains(&m)
         && crate::backend::encode::ops::m8_mma()
@@ -1672,8 +1833,134 @@ fn encode_q8_multi_into_icb(
     weight_buffer: Option<&Buffer>,
     constants_buf: &Buffer,
     cb_off: usize,
+    q8_col_slab: Option<&(std::sync::Arc<Buffer>, std::collections::HashMap<(usize, u32, u32), u64>)>,
 ) -> (usize, bool) {
     let kk = crate::kernels::kernels();
+    if run.m == 1 && q8_col_enabled()
+        && let Some((col_buf, slots)) = q8_col_slab
+        && run.k_dim.is_multiple_of(32)
+        && run.items.iter().all(|&(_, w_off, _, n_dim)| {
+            let tagged_key = if run.weight_tagged { w_off | crate::thunk::WEIGHT_BUF_TAG } else { w_off };
+            n_dim.is_multiple_of(32) && slots.contains_key(&(tagged_key, run.k_dim, n_dim))
+        })
+    {
+        let total_n: u32 = run.items.iter().map(|x| x.3).sum();
+        let sk = q8_col_sk(run.k_dim, total_n);
+        let intra = q8_col_intra();
+        let fp16_bt = q8_col_fp16();
+        if sk > 1 && (total_n as u64 * sk as u64) <= 524_288
+            && let Ok(scr) = kk.q8_split_scratch()
+        {
+            let mut sk_items: Vec<Q8MultiSkItem> = Vec::with_capacity(run.items.len());
+            let mut tg_acc = 0u32;
+            let mut scr_acc = 0u64;
+            for &(x_off, w_off, dst_off, n_dim) in &run.items {
+                let tagged_key = if run.weight_tagged { w_off | crate::thunk::WEIGHT_BUF_TAG } else { w_off };
+                let col_off = slots[&(tagged_key, run.k_dim, n_dim)];
+                let n_grps = n_dim / 32;
+                tg_acc += n_grps * sk;
+                sk_items.push(Q8MultiSkItem {
+                    w_off: col_off,
+                    dst_off: dst_off as u64,
+                    scr_off: scr_acc,
+                    x_off: x_off as u64,
+                    n_dim,
+                    sk,
+                    tg_end: tg_acc,
+                    _pad: 0,
+                });
+                scr_acc += (sk as u64) * (n_dim as u64);
+            }
+            let cb1 = cb_off + CONSTANTS_BYTES_PER_CMD;
+            unsafe {
+                let p = constants_buf.contents() as *mut u8;
+                std::ptr::write(p.add(cb_off) as *mut u64, run.x as u64);
+                std::ptr::write(p.add(cb_off + 8) as *mut u32, run.k_dim);
+                std::ptr::write(p.add(cb_off + 12) as *mut u32, sk_items.len() as u32);
+                std::ptr::copy_nonoverlapping(
+                    sk_items.as_ptr() as *const u8,
+                    p.add(cb_off + 16),
+                    sk_items.len() * std::mem::size_of::<Q8MultiSkItem>(),
+                );
+                std::ptr::write(p.add(cb1) as *mut u32, sk_items.len() as u32);
+                std::ptr::write(p.add(cb1 + 4) as *mut u32, 1u32);
+            }
+            cmd.set_compute_pipeline_state(if fp16_bt {
+                kk.q8_0_col32_multi_mv_h16_sk.icb()
+            } else {
+                kk.q8_0_col32_multi_mv_f32_sk.icb()
+            });
+            cmd.set_kernel_buffer(0, Some(&**arena), 0);
+            cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+            cmd.set_kernel_buffer(2, Some(&**constants_buf), (cb_off + 8) as u64);
+            cmd.set_kernel_buffer(3, Some(&**col_buf), 0);
+            cmd.set_kernel_buffer(4, Some(&**constants_buf), (cb_off + 12) as u64);
+            cmd.set_kernel_buffer(5, Some(&**constants_buf), (cb_off + 16) as u64);
+            cmd.set_kernel_buffer(6, Some(scr), 0);
+            cmd.concurrent_dispatch_threadgroups(
+                MTLSize { width: tg_acc as u64, height: 1, depth: 1 },
+                MTLSize { width: 32, height: 1, depth: 1 },
+            );
+            let c1 = icb.indirect_compute_command_at_index((cmd_idx + 1) as u64);
+            c1.set_barrier();
+            c1.set_compute_pipeline_state(kk.q8_0_multi_sk_reduce.icb());
+            c1.set_kernel_buffer(0, Some(&**arena), 0);
+            c1.set_kernel_buffer(1, Some(scr), 0);
+            c1.set_kernel_buffer(2, Some(&**constants_buf), cb1 as u64);
+            c1.set_kernel_buffer(3, Some(&**constants_buf), (cb_off + 16) as u64);
+            c1.set_kernel_buffer(4, Some(&**constants_buf), (cb1 + 4) as u64);
+            let tx = 256u64.min(total_n as u64).max(1);
+            c1.concurrent_dispatch_threads(
+                MTLSize { width: total_n as u64, height: 1, depth: 1 },
+                MTLSize { width: tx, height: 1, depth: 1 },
+            );
+            resources.borrow_mut().push(scr);
+            return (2, true);
+        }
+        let mut table: Vec<crate::backend::encode::ops::Q8MultiItem> = Vec::with_capacity(run.items.len());
+        let mut tgs = 0u32;
+        for &(x_off, w_off, dst_off, n_dim) in &run.items {
+            let tagged_key = if run.weight_tagged { w_off | crate::thunk::WEIGHT_BUF_TAG } else { w_off };
+            let col_off = slots[&(tagged_key, run.k_dim, n_dim)];
+            tgs += n_dim / 32;
+            table.push(crate::backend::encode::ops::Q8MultiItem {
+                w_off: col_off,
+                dst_off: dst_off as u64,
+                x_off: x_off as u64,
+                n_dim,
+                tg_end: tgs,
+            });
+        }
+        unsafe {
+            let p = constants_buf.contents() as *mut u8;
+            std::ptr::write(p.add(cb_off) as *mut u64, run.x as u64);
+            std::ptr::write(p.add(cb_off + 8) as *mut u32, run.k_dim);
+            std::ptr::write(p.add(cb_off + 12) as *mut u32, run.items.len() as u32);
+            std::ptr::copy_nonoverlapping(
+                table.as_ptr() as *const u8,
+                p.add(cb_off + 16),
+                table.len() * std::mem::size_of::<crate::backend::encode::ops::Q8MultiItem>(),
+            );
+        }
+        cmd.set_compute_pipeline_state(if intra && fp16_bt {
+            kk.q8_0_col32_multi_mv_h16_nsg4.icb()
+        } else if intra {
+            kk.q8_0_col32_multi_mv_f32_nsg4.icb()
+        } else {
+            kk.q8_0_col32_multi_mv_f32.icb()
+        });
+        cmd.set_kernel_buffer(0, Some(&**arena), 0);
+        cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+        cmd.set_kernel_buffer(2, Some(&**constants_buf), (cb_off + 8) as u64);
+        cmd.set_kernel_buffer(3, Some(&**col_buf), 0);
+        cmd.set_kernel_buffer(4, Some(&**constants_buf), (cb_off + 12) as u64);
+        cmd.set_kernel_buffer(5, Some(&**constants_buf), (cb_off + 16) as u64);
+        cmd.concurrent_dispatch_threadgroups(
+            MTLSize { width: tgs as u64, height: 1, depth: 1 },
+            MTLSize { width: if intra { 128 } else { 32 }, height: 1, depth: 1 },
+        );
+        return (1, false);
+    }
     let w_buf: &Buffer = if run.weight_tagged {
         weight_buffer.expect("weight-tagged Q8_0 run without a weight buffer")
     } else {
@@ -1848,6 +2135,7 @@ fn encode_thunk_into_icb(
     owned: &std::cell::RefCell<Vec<std::sync::Arc<Buffer>>>,
     transposes: &std::cell::RefCell<Vec<DownTranspose>>,
     down_t_slab: Option<&(std::sync::Arc<Buffer>, std::collections::HashMap<(usize, u32, u32), u64>)>,
+    q8_col_slab: Option<&(std::sync::Arc<Buffer>, std::collections::HashMap<(usize, u32, u32), u64>)>,
     thunk: &Thunk,
     arena: &Buffer,
     weight_buffer: Option<&Buffer>,
@@ -2635,6 +2923,80 @@ fn encode_thunk_into_icb(
             }
             write_u32_at(24, *kdim);
             write_u32_at(28, *n);
+            if matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ8_0)
+                && q8_col_enabled()
+                && let Some((col_buf, slots)) = q8_col_slab
+                && let Some(&col_off) = slots.get(&(*w_q, *kdim, *n))
+            {
+                let sk = q8_col_sk(*kdim, *n);
+                let intra = q8_col_intra();
+                let fp16_bt = q8_col_fp16();
+                write_u64_at(8, col_off);
+                if sk > 1 && (*n as u64 * sk as u64) <= 524_288
+                    && let Ok(scr) = kk.q8_split_scratch()
+                {
+                    let cb1 = cb_off + CONSTANTS_BYTES_PER_CMD;
+                    write_u32_at(32, sk);
+                    unsafe {
+                        let p = constants_buf.contents() as *mut u8;
+                        std::ptr::write(p.add(cb1) as *mut u64, *dst as u64);
+                        std::ptr::write(p.add(cb1 + 8) as *mut u32, 1u32);
+                        std::ptr::write(p.add(cb1 + 12) as *mut u32, *n);
+                        std::ptr::write(p.add(cb1 + 16) as *mut u32, sk);
+                    }
+                    cmd.set_compute_pipeline_state(if fp16_bt {
+                        kk.q8_0_col32_mv_h16_sk.icb()
+                    } else {
+                        kk.q8_0_col32_mv_f32_sk.icb()
+                    });
+                    cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                    cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_at(0));
+                    cmd.set_kernel_buffer(2, Some(&**constants_buf), cb_at(8));
+                    cmd.set_kernel_buffer(3, Some(scr), 0);
+                    cmd.set_kernel_buffer(4, Some(&**constants_buf), cb_at(24));
+                    cmd.set_kernel_buffer(5, Some(&**constants_buf), cb_at(28));
+                    cmd.set_kernel_buffer(6, Some(&**col_buf), 0);
+                    cmd.set_kernel_buffer(7, Some(&**constants_buf), cb_at(32));
+                    cmd.concurrent_dispatch_threadgroups(
+                        MTLSize { width: (*n as u64) / 32, height: sk as u64, depth: 1 },
+                        MTLSize { width: 32, height: 1, depth: 1 },
+                    );
+                    let c1 = icb.indirect_compute_command_at_index((cmd_idx + 1) as u64);
+                    c1.set_barrier();
+                    c1.set_compute_pipeline_state(kk.q8_0_sk_reduce.icb());
+                    c1.set_kernel_buffer(0, Some(&**arena), 0);
+                    c1.set_kernel_buffer(1, Some(scr), 0);
+                    c1.set_kernel_buffer(2, Some(&**constants_buf), cb1 as u64);
+                    c1.set_kernel_buffer(3, Some(&**constants_buf), (cb1 + 8) as u64);
+                    c1.set_kernel_buffer(4, Some(&**constants_buf), (cb1 + 12) as u64);
+                    c1.set_kernel_buffer(5, Some(&**constants_buf), (cb1 + 16) as u64);
+                    c1.concurrent_dispatch_threads(
+                        MTLSize { width: *n as u64, height: 1, depth: 1 },
+                        MTLSize { width: 256u64.min(*n as u64).max(1), height: 1, depth: 1 },
+                    );
+                    resources.borrow_mut().push(scr);
+                    return;
+                }
+                cmd.set_compute_pipeline_state(if intra && fp16_bt {
+                    kk.q8_0_col32_mv_h16_nsg4.icb()
+                } else if intra {
+                    kk.q8_0_col32_mv_f32_nsg4.icb()
+                } else {
+                    kk.q8_0_col32_mv_f32.icb()
+                });
+                cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_at(0));
+                cmd.set_kernel_buffer(2, Some(&**constants_buf), cb_at(8));
+                cmd.set_kernel_buffer(3, Some(&**constants_buf), cb_at(16));
+                cmd.set_kernel_buffer(4, Some(&**constants_buf), cb_at(24));
+                cmd.set_kernel_buffer(5, Some(&**constants_buf), cb_at(28));
+                cmd.set_kernel_buffer(6, Some(&**col_buf), 0);
+                cmd.concurrent_dispatch_threadgroups(
+                    MTLSize { width: (*n as u64) / 32, height: 1, depth: 1 },
+                    MTLSize { width: if intra { 128 } else { 32 }, height: 1, depth: 1 },
+                );
+                return;
+            }
             let sk = q8_sk_count(*m, *kdim, *n, *scheme);
             if sk > 1 && (*n as u64 * sk as u64) <= 524_288 {
                 if let Ok(scr) = kk.q8_split_scratch() {
