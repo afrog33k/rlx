@@ -342,7 +342,7 @@ safetensors = "0.7"
 # rlx-mlx (rlx-mlx-sys builds MLX via cmake). Cargo unions these features with
 # the cpu-only base above → on macOS rlx-sparse gets cpu + metal + mlx.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-rlx-sparse = { path = "../../numerics/rlx-sparse", default-features = false, features = ["metal", "mlx"] }
+rlx-sparse = { path = "../../numerics/rlx-sparse", default-features = false, features = ["metal"] }
 # For the raw-GPU custom-kernel test (metal_gpu_custom_op.rs): construct MTLSize
 # / call the compute encoder directly, exactly as a downstream MetalGpuKernel would.
 # The custom-kernel seam now hands out `rlx_metal::mtl` types, so the test

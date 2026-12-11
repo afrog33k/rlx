@@ -9361,11 +9361,11 @@ impl MetalExecutable {
                         );
                     } else if use_fused_q4k_mm_xs {
                         let enc = e!();
-                        bind_gguf_weight(enc, w_chain_buf);
-                        encode_qk_mm_f32_xs(
+                        encode_qk_mm_f32_xs_wb(
                             enc,
                             &k.q4k_mm_f32_xs,
                             &self.arena.buffer,
+                            w_chain_buf,
                             *x,
                             w_chain,
                             *dst,
@@ -9547,11 +9547,11 @@ impl MetalExecutable {
                         );
                     } else if use_fused_q8_0_mm_xs {
                         let enc = e!();
-                        bind_gguf_weight(enc, w_chain_buf);
-                        encode_qk_mm_f32_xs(
+                        encode_qk_mm_f32_xs_wb(
                             enc,
                             &k.q8_0_mm_f32_xs,
                             &self.arena.buffer,
+                            w_chain_buf,
                             *x,
                             w_chain,
                             *dst,
@@ -9561,11 +9561,11 @@ impl MetalExecutable {
                         );
                     } else if use_fused_q5k_mm_xs {
                         let enc = e!();
-                        bind_gguf_weight(enc, w_chain_buf);
-                        encode_qk_mm_f32_xs(
+                        encode_qk_mm_f32_xs_wb(
                             enc,
                             &k.q5k_mm_f32_xs,
                             &self.arena.buffer,
+                            w_chain_buf,
                             *x,
                             w_chain,
                             *dst,
@@ -9575,11 +9575,11 @@ impl MetalExecutable {
                         );
                     } else if use_fused_q4k_mm {
                         let enc = e!();
-                        bind_gguf_weight(enc, w_chain_buf);
-                        encode_qk_mm_f32(
+                        encode_qk_mm_f32_wb(
                             enc,
                             &k.q4k_mm_f32,
                             &self.arena.buffer,
+                            w_chain_buf,
                             *x,
                             w_chain,
                             *dst,
@@ -9589,11 +9589,11 @@ impl MetalExecutable {
                         );
                     } else if use_fused_q6k_mm_xs {
                         let enc = e!();
-                        bind_gguf_weight(enc, w_chain_buf);
-                        encode_qk_mm_f32_xs(
+                        encode_qk_mm_f32_xs_wb(
                             enc,
                             &k.q6k_mm_f32_xs,
                             &self.arena.buffer,
+                            w_chain_buf,
                             *x,
                             w_chain,
                             *dst,
@@ -9603,11 +9603,11 @@ impl MetalExecutable {
                         );
                     } else if use_fused_q6k_mm {
                         let enc = e!();
-                        bind_gguf_weight(enc, w_chain_buf);
-                        encode_qk_mm_f32(
+                        encode_qk_mm_f32_wb(
                             enc,
                             &k.q6k_mm_f32,
                             &self.arena.buffer,
+                            w_chain_buf,
                             *x,
                             w_chain,
                             *dst,

@@ -472,7 +472,31 @@ impl MetalExecutable {
         /// may have their packed weights externalized; anything else silently
         /// reads the wrong memory. Extend as encoders grow a `w_buffer` arg.
         fn metal_encoder_binds_weight_buffer(scheme: rlx_ir::quant::QuantScheme) -> bool {
-            matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ1_0)
+            use rlx_ir::quant::QuantScheme as Q;
+            matches!(
+                scheme,
+                Q::GgufQ1_0
+                    | Q::GgufQ8_0
+                    | Q::GgufNVFP4
+                    | Q::GgufMXFP4
+                    | Q::GgufBF16
+                    | Q::GgufQ2K
+                    | Q::GgufQ3K
+                    | Q::GgufQ4K
+                    | Q::GgufQ5K
+                    | Q::GgufQ6K
+                    | Q::GgufQ4_0
+                    | Q::GgufQ4_1
+                    | Q::GgufIQ4NL
+                    | Q::GgufIQ4XS
+                    | Q::GgufIQ3XXS
+                    | Q::GgufIQ3S
+                    | Q::GgufIQ2XXS
+                    | Q::GgufIQ2XS
+                    | Q::GgufIQ2S
+                    | Q::GgufIQ1S
+                    | Q::GgufIQ1M
+            )
         }
         let mut weight_layout: Vec<(rlx_ir::NodeId, usize, usize, rlx_ir::DType)> = Vec::new();
         let force_pin = rlx_ir::env::flag("RLX_METAL_FORCE_PIN_OUTPUT_ANCESTORS");
@@ -1981,7 +2005,9 @@ fn is_shareable_gguf_weight(graph: &rlx_ir::Graph, param: &rlx_ir::Node) -> bool
                     Q::GgufQ8_0
                     | Q::GgufNVFP4
                     | Q::GgufMXFP4
+                    | Q::GgufQ4K
                     | Q::GgufQ5K
+                    | Q::GgufQ6K
                     | Q::GgufQ3K
                     | Q::GgufIQ4NL
                     | Q::GgufQ2_0G64
@@ -2170,5 +2196,56 @@ mod unpin_tests {
         let buf = dev.alloc_shared_no_zero(4096);
         assert!(buf.length() >= 4096, "length {} < 4096", buf.length());
         assert!(!buf.contents().is_null());
+    }
+}
+
+#[cfg(test)]
+mod shareable_gguf_tests {
+    use super::*;
+    use rlx_ir::quant::QuantScheme;
+    use rlx_ir::{DType, Graph, Shape};
+
+    fn dq_graph(scheme: QuantScheme, in_dt: DType, out_dt: DType) -> (Graph, NodeId) {
+        let mut g = Graph::new("share_gguf");
+        let x = g.input("x", Shape::new(&[8, 256], in_dt));
+        let w = g.param("w", Shape::new(&[256 * 64], DType::U8));
+        let y = g.add_node(
+            Op::DequantMatMul { scheme },
+            vec![x, w],
+            Shape::new(&[8, 64], out_dt),
+        );
+        g.set_outputs(vec![y]);
+        (g, w)
+    }
+
+    #[test]
+    fn shareable_gguf_accepts_q4k_q6k_q8_0_without_scope() {
+        for scheme in [
+            QuantScheme::GgufQ4K,
+            QuantScheme::GgufQ6K,
+            QuantScheme::GgufQ8_0,
+        ] {
+            let (g, w_id) = dq_graph(scheme, DType::F32, DType::F32);
+            assert!(
+                is_shareable_gguf_weight(&g, g.node(w_id)),
+                "expected is_shareable_gguf_weight=true for {scheme:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shareable_gguf_rejects_non_f32_io_and_non_dq_readers() {
+        let (g_f16, w_f16) = dq_graph(QuantScheme::GgufQ4K, DType::F16, DType::F32);
+        assert!(!is_shareable_gguf_weight(&g_f16, g_f16.node(w_f16)));
+
+        let mut g_other = Graph::new("non_dq");
+        let w = g_other.param("w", Shape::new(&[8, 256], DType::U8));
+        let out = g_other.add_node(
+            Op::Cast { to: DType::F32 },
+            vec![w],
+            Shape::new(&[8, 256], DType::F32),
+        );
+        g_other.set_outputs(vec![out]);
+        assert!(!is_shareable_gguf_weight(&g_other, g_other.node(w)));
     }
 }

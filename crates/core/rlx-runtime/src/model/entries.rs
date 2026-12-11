@@ -4014,15 +4014,15 @@ impl crate::LmRunner for GraphLm {
             return None;
         }
         let caches = self.caches().ok()?;
-        Some(crate::lm::SessionSnapshot {
-            kv: crate::kv_cache::LayerKvCache {
+        Some(crate::lm::SessionSnapshot::new(
+            crate::kv_cache::LayerKvCache {
                 past_len: self.tokens.len(),
                 layers_k: caches,
                 layers_v: Vec::new(),
                 layers_kv_base: Vec::new(),
             },
-            tokens: self.tokens.clone(),
-        })
+            self.tokens.clone(),
+        ))
     }
 
     /// A snapshot [`Self::export_session`] took (of this package: one cache

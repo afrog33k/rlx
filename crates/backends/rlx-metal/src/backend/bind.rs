@@ -111,6 +111,27 @@ impl MetalExecutable {
         let Some(&id) = self.input_ids.get(name) else {
             return false;
         };
+        if let Some(&shared_off) = self.shared_input_offsets.get(&id)
+            && let Some(ref sb) = self.shared_input_buffer
+        {
+            let cap = self.graph.node(id).shape.num_elements().unwrap_or(0);
+            if cap != data.len() {
+                return false;
+            }
+            if cap > 0 {
+                // SAFETY: `shared_off` was allocated for `cap` f32s in `sb`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        (sb.contents() as *mut u8).add(shared_off) as *mut f32,
+                        cap,
+                    );
+                }
+            }
+            self.gpu_handle_resident.insert(name.to_string());
+            self.gpu_handles.insert(name.to_string(), Vec::new());
+            return true;
+        }
         if !self.arena.has_buffer(id) {
             // Keep host mirror until the arena slot exists (rare).
             self.gpu_handle_resident.remove(name);
@@ -141,6 +162,20 @@ impl MetalExecutable {
         let Some(&id) = self.input_ids.get(name) else {
             return false;
         };
+        if let Some(&shared_off) = self.shared_input_offsets.get(&id)
+            && let Some(ref sb) = self.shared_input_buffer
+        {
+            let cap = self.graph.node(id).shape.num_elements().unwrap_or(0);
+            if cap == 0 {
+                return false;
+            }
+            unsafe {
+                std::ptr::write_bytes((sb.contents() as *mut u8).add(shared_off), 0, cap * 4);
+            }
+            self.gpu_handle_resident.insert(name.to_string());
+            self.gpu_handles.insert(name.to_string(), Vec::new());
+            return true;
+        }
         if !self.arena.has_buffer(id) {
             return false;
         }

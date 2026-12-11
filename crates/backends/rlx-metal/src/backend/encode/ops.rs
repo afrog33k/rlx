@@ -5815,8 +5815,29 @@ pub(crate) fn encode_qk_mm_f32(
     k_dim: usize,
     n_dim: usize,
 ) {
+    encode_qk_mm_f32_wb(
+        enc, pipeline, buffer, buffer, x, w_q, dst, m_dim, k_dim, n_dim,
+    )
+}
+
+/// [`encode_qk_mm_f32`] binding `w_buffer` at index 20 (`bind_gguf_weight`) so
+/// packed weights can live in an external weight buffer separate from `buffer`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_qk_mm_f32_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    pipeline: &crate::mtl::ComputePipelineState,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
     enc.set_compute_pipeline_state(pipeline);
     enc.set_buffer(0, Some(buffer), 0);
+    bind_gguf_weight(enc, w_buffer);
     let x_u = x as u64;
     enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
     let w_u = w_q as u64;
@@ -6280,8 +6301,8 @@ pub(crate) fn encode_qk_mm_f32_xs(
     )
 }
 
-/// [`encode_qk_mm_f32_xs`] binding `w_buffer` at index 7 — read by
-/// `q8_0_mm_f32_xs` (the K-quant xs kernels ignore it).
+/// [`encode_qk_mm_f32_xs`] binding `w_buffer` at both index 7 (`q8_0_mm_f32_xs`)
+/// and index 20 (`q4k_mm_f32_xs`, `q5k_mm_f32_xs`, `q6k_mm_f32_xs`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_qk_mm_f32_xs_wb(
     enc: &crate::mtl::ComputeCommandEncoderRef,
@@ -6298,6 +6319,7 @@ pub(crate) fn encode_qk_mm_f32_xs_wb(
     enc.set_compute_pipeline_state(pipeline);
     enc.set_buffer(0, Some(buffer), 0);
     enc.set_buffer(7, Some(w_buffer), 0);
+    bind_gguf_weight(enc, w_buffer);
     let x_u = x as u64;
     enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
     let w_u = w_q as u64;
@@ -8712,9 +8734,18 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf_per_row(
             rlx_ir::quant::QuantScheme::GgufQ4K => {
                 encode_q4k_mv_f32(enc, k, buffer, x_off, w_off, y_off, k_dim, n)
             }
-            rlx_ir::quant::QuantScheme::GgufQ6K => {
-                encode_qk_mm_f32(enc, &k.q6k_mm_f32, buffer, x_off, w_off, y_off, 1, k_dim, n)
-            }
+            rlx_ir::quant::QuantScheme::GgufQ6K => encode_qk_mm_f32_wb(
+                enc,
+                &k.q6k_mm_f32,
+                buffer,
+                w_buffer,
+                x_off,
+                w_off,
+                y_off,
+                1,
+                k_dim,
+                n,
+            ),
             _ => unreachable!("per-row grouped scheme guard"),
         }
     }
@@ -9391,7 +9422,9 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf(
                 let x_off = pack_in_off + offsets[e] * k_dim * 4;
                 let y_off = pack_out_off + offsets[e] * n * 4;
                 let w_off = w_q + e * slab_bytes;
-                encode_qk_mm_f32(enc, pipeline, buffer, x_off, w_off, y_off, count, k_dim, n);
+                encode_qk_mm_f32_wb(
+                    enc, pipeline, buffer, w_buffer, x_off, w_off, y_off, count, k_dim, n,
+                );
             }
             enc.end_encoding();
         } else {
