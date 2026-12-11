@@ -122,6 +122,7 @@ struct Pipes {
     gate_down_par: ComputePipelineState,
     gate_down_icb: ComputePipelineState,
     gate_down_rows_t_icb: ComputePipelineState,
+    gate_down_rows_t_2304_icb: ComputePipelineState,
     gate_down_norms_icb: ComputePipelineState,
     gate_down_steel_f16_icb: ComputePipelineState,
     gate_down_steel_f16_sk_icb: ComputePipelineState,
@@ -140,6 +141,7 @@ struct Pipes {
     gate_down_x3_par: ComputePipelineState,
     gate_down_x3_icb: ComputePipelineState,
     gate_down_x3_rows_t_icb: ComputePipelineState,
+    gate_down_x3_rows_t_2304_icb: ComputePipelineState,
     gate_apply_x3: ComputePipelineState,
     gate_apply_x3_icb: ComputePipelineState,
     moe_w13_nvfp4: ComputePipelineState,
@@ -256,6 +258,7 @@ fn build_pipes() -> Result<Pipes, String> {
         gate_down_par: make("rlx_gate_down_par", false)?,
         gate_down_icb: make("rlx_gate_down", true)?,
         gate_down_rows_t_icb: make("rlx_gate_down_rows_t", true)?,
+        gate_down_rows_t_2304_icb: make("rlx_gate_down_rows_t_2304", true)?,
         gate_down_norms_icb: make("rlx_gate_down_norms", true)?,
         gate_down_steel_f16_icb: make("rlx_gate_down_steel_f16", true)?,
         gate_down_steel_f16_sk_icb: make("rlx_gate_down_steel_f16_sk", true)?,
@@ -274,6 +277,7 @@ fn build_pipes() -> Result<Pipes, String> {
         gate_down_x3_par: make("rlx_gate_down_x3_par", false)?,
         gate_down_x3_icb: make("rlx_gate_down_x3", true)?,
         gate_down_x3_rows_t_icb: make("rlx_gate_down_x3_rows_t", true)?,
+        gate_down_x3_rows_t_2304_icb: make("rlx_gate_down_x3_rows_t_2304", true)?,
         gate_apply_x3: make("rlx_gate_apply_x3", false)?,
         gate_apply_x3_icb: make("rlx_gate_apply_x3", true)?,
         moe_w13_nvfp4: make("rlx_moe_w13_decode_nvfp4", false)?,
@@ -1986,8 +1990,62 @@ impl RelBiasGqaKernel {
     }
 }
 
+std::thread_local! {
+    static FORCE_NO_GQA_SPLITK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn with_no_gqa_splitk<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCE_NO_GQA_SPLITK.with(|c| c.set(self.0));
+        }
+    }
+    let prev = FORCE_NO_GQA_SPLITK.with(|c| c.replace(true));
+    let _reset = Reset(prev);
+    f()
+}
+
+pub(crate) fn rel_bias_gqa_splitk_auto(kernel_name: &str, attrs: &[u8]) -> bool {
+    kernel_name == NAME_REL_GQA
+        && RelBiasGqaKernel::use_splitk(attrs)
+        && std::env::var("RLX_GQA_SPLITK").is_err()
+}
+
+pub(crate) fn mask_within_256(mask_buf: &crate::mtl::BufferRef, mask_off: usize, seq: u32, cap: u32) -> bool {
+    if cap <= 256 {
+        return true;
+    }
+    if !mask_off.is_multiple_of(4) {
+        return false;
+    }
+    let ptr = mask_buf.contents() as *const u8;
+    if ptr.is_null() {
+        return false;
+    }
+    let n = cap as usize + seq as usize;
+    let Some(need_bytes) = mask_off.checked_add(seq as usize * n * 4) else {
+        return false;
+    };
+    if need_bytes > mask_buf.length() as usize {
+        return false;
+    }
+    let fptr = unsafe { ptr.add(mask_off) as *const f32 };
+    for rq in 0..seq as usize {
+        let row_start = rq * n;
+        let tail = unsafe { std::slice::from_raw_parts(fptr.add(row_start + 256), cap as usize - 256) };
+        if tail.iter().any(|&v| v > -1.0e29f32) {
+            return false;
+        }
+    }
+    true
+}
+
 impl RelBiasGqaKernel {
     fn use_splitk(attrs: &[u8]) -> bool {
+        if FORCE_NO_GQA_SPLITK.with(|c| c.get()) {
+            return false;
+        }
         if attrs.len() < 28 || Self::use_steel(attrs) {
             return false;
         }
@@ -1998,7 +2056,7 @@ impl RelBiasGqaKernel {
         let heads = read_u32(attrs, 1);
         let hd = read_u32(attrs, 3);
         let cap = read_u32(attrs, 6);
-        (1..=4).contains(&seq) && heads > 0 && heads <= 32 && hd == 128 && cap >= 256
+        (1..=4).contains(&seq) && heads > 0 && heads <= 32 && hd == 128 && cap > 256
     }
 
     fn split_count(seq: u32) -> u32 {
@@ -2101,7 +2159,10 @@ impl MetalGpuKernel for RelBiasGqaKernel {
                     depth: 1,
                 },
             );
-        } else if Self::use_splitk(d.attrs) {
+        } else if Self::use_splitk(d.attrs)
+            && !(std::env::var("RLX_GQA_SPLITK").is_err()
+                && mask_within_256(bufs[9], offs[9], params.seq, params.cap))
+        {
             let mut params = params;
             let sk = Self::split_count(params.seq);
             params.split_k = sk;
@@ -3860,15 +3921,27 @@ impl MetalGpuKernel for GateDownKernel {
                 seq, h, rank, eps, split_k: 1, _pad: 0,
             };
             write_constants(d, &params);
-            d.cmd.set_compute_pipeline_state(&ps.gate_down_rows_t_icb);
-            for (i, b) in [cb, mb, &**slab, gab, bab, gbb, bbb, ob].iter().enumerate() {
-                d.cmd.set_kernel_buffer(i as u64, Some(*b), 0);
+            if seq == 1 && h == 2304 && rank.is_multiple_of(2) && rank >= 2 {
+                d.cmd.set_compute_pipeline_state(&ps.gate_down_rows_t_2304_icb);
+                for (i, b) in [cb, mb, &**slab, gab, bab, gbb, bbb, ob].iter().enumerate() {
+                    d.cmd.set_kernel_buffer(i as u64, Some(*b), 0);
+                }
+                d.cmd.set_kernel_buffer(8, Some(d.constants), d.cb_off as u64);
+                d.cmd.concurrent_dispatch_threadgroups(
+                    MTLSize { width: (rank as u64) / 2, height: 1, depth: 1 },
+                    MTLSize { width: 576, height: 1, depth: 1 },
+                );
+            } else {
+                d.cmd.set_compute_pipeline_state(&ps.gate_down_rows_t_icb);
+                for (i, b) in [cb, mb, &**slab, gab, bab, gbb, bbb, ob].iter().enumerate() {
+                    d.cmd.set_kernel_buffer(i as u64, Some(*b), 0);
+                }
+                d.cmd.set_kernel_buffer(8, Some(d.constants), d.cb_off as u64);
+                d.cmd.concurrent_dispatch_threadgroups(
+                    MTLSize { width: rank as u64, height: 1, depth: 1 },
+                    MTLSize { width: 256, height: 1, depth: 1 },
+                );
             }
-            d.cmd.set_kernel_buffer(8, Some(d.constants), d.cb_off as u64);
-            d.cmd.concurrent_dispatch_threadgroups(
-                MTLSize { width: rank as u64, height: 1, depth: 1 },
-                MTLSize { width: 256, height: 1, depth: 1 },
-            );
             return Ok(true);
         }
         let params = GateDownParams {
@@ -4033,15 +4106,27 @@ impl MetalGpuKernel for GateDownX3Kernel {
                     out_off: oo as u64, seq, h, rank, eps,
                 };
                 write_constants(d, &params);
-                d.cmd.set_compute_pipeline_state(&ps.gate_down_x3_rows_t_icb);
-                for (i, b) in bufs.iter().enumerate() {
-                    d.cmd.set_kernel_buffer(i as u64, Some(*b), 0);
+                if seq == 1 && h == 2304 && rank.is_multiple_of(2) && rank >= 2 {
+                    d.cmd.set_compute_pipeline_state(&ps.gate_down_x3_rows_t_2304_icb);
+                    for (i, b) in bufs.iter().enumerate() {
+                        d.cmd.set_kernel_buffer(i as u64, Some(*b), 0);
+                    }
+                    d.cmd.set_kernel_buffer(22, Some(d.constants), d.cb_off as u64);
+                    d.cmd.concurrent_dispatch_threadgroups(
+                        MTLSize { width: (rank as u64) / 2, height: 3, depth: 1 },
+                        MTLSize { width: 576, height: 1, depth: 1 },
+                    );
+                } else {
+                    d.cmd.set_compute_pipeline_state(&ps.gate_down_x3_rows_t_icb);
+                    for (i, b) in bufs.iter().enumerate() {
+                        d.cmd.set_kernel_buffer(i as u64, Some(*b), 0);
+                    }
+                    d.cmd.set_kernel_buffer(22, Some(d.constants), d.cb_off as u64);
+                    d.cmd.concurrent_dispatch_threadgroups(
+                        MTLSize { width: rank as u64, height: 3, depth: 1 },
+                        MTLSize { width: 256, height: 1, depth: 1 },
+                    );
                 }
-                d.cmd.set_kernel_buffer(22, Some(d.constants), d.cb_off as u64);
-                d.cmd.concurrent_dispatch_threadgroups(
-                    MTLSize { width: rank as u64, height: 3, depth: 1 },
-                    MTLSize { width: 256, height: 1, depth: 1 },
-                );
                 return Ok(true);
             }
         }
@@ -8264,7 +8349,7 @@ kernel void rlx_ar_mix_2304(
     const uint qown = tg - row * qn;
     if (row >= p.seq || qown >= qn || tid >= 576u) return;
     threadgroup float sg_m[5][NSG];
-    threadgroup float dinv[5], lv[5], wv[5];
+    threadgroup float dinv[5], wv[5];
 
     device const uchar* sbufs[5] = { s0_buf, s1_buf, s2_buf, s3_buf, s4_buf };
     const ulong roff = (ulong)row * p.h;
@@ -8331,23 +8416,17 @@ kernel void rlx_ar_mix_2304(
                 if (lane == 0u) sg_m[4][sgid] = l4;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid < p.n) {
-                float t = sg_m[tid][0];
-                for (uint s = 1u; s < NSG; ++s) t += sg_m[tid][s];
-                lv[tid] = t * p.inv_scale;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0u) {
-                float mx = lv[0];
-                for (uint j = 1u; j < p.n; ++j) mx = max(mx, lv[j]);
-                float sm = 0.0f;
-                for (uint j = 0u; j < p.n; ++j) {
-                    const float e = exp(lv[j] - mx);
-                    wv[j] = e;
-                    sm += e;
+            if (sgid == 0u) {
+                float lval = -INFINITY;
+                if (lane < p.n) {
+                    float t = sg_m[lane][0];
+                    for (uint s = 1u; s < NSG; ++s) t += sg_m[lane][s];
+                    lval = t * p.inv_scale;
                 }
-                const float inv = 1.0f / sm;
-                for (uint j = 0u; j < p.n; ++j) wv[j] *= inv;
+                const float mx = simd_max(lval);
+                const float ev = (lane < p.n) ? exp(lval - mx) : 0.0f;
+                const float inv = 1.0f / simd_sum(ev);
+                if (lane < p.n) wv[lane] = ev * inv;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -10698,6 +10777,82 @@ kernel void rlx_gate_down_rows_t(
 #undef RGD_OUT
 }
 
+kernel void rlx_gate_down_rows_t_2304(
+    device const uchar* cur_buf [[buffer(0)]],
+    device const uchar* msg_buf [[buffer(1)]],
+    device const uchar* w_buf   [[buffer(2)]],
+    device const uchar* ga_buf  [[buffer(3)]],
+    device const uchar* ba_buf  [[buffer(4)]],
+    device const uchar* gb_buf  [[buffer(5)]],
+    device const uchar* bb_buf  [[buffer(6)]],
+    device uchar*       out_buf [[buffer(7)]],
+    constant GateDownParams& p  [[buffer(8)]],
+    uint tg   [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint NSG = 18u;
+    const uint i0 = tg * 2u;
+    if (i0 + 1u >= p.rank || tid >= 576u) return;
+    threadgroup float sg_m[2][NSG];
+    threadgroup float sg_acc[2][NSG];
+    threadgroup float inv_tg[2];
+
+    const uint h4 = 576u;
+    const float4 hv = float4(((device const packed_float4*)(cur_buf + p.cur_off))[tid]);
+    const float4 mv = float4(((device const packed_float4*)(msg_buf + p.msg_off))[tid]);
+    const float ph = simd_sum((hv.x * hv.x + hv.y * hv.y) + (hv.z * hv.z + hv.w * hv.w));
+    const float pm = simd_sum((mv.x * mv.x + mv.y * mv.y) + (mv.z * mv.z + mv.w * mv.w));
+    if (lane == 0u) {
+        sg_m[0][sgid] = ph;
+        sg_m[1][sgid] = pm;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0u) {
+        const float sh = simd_sum((lane < NSG) ? sg_m[0][lane] : 0.0f);
+        const float sm = simd_sum((lane < NSG) ? sg_m[1][lane] : 0.0f);
+        if (lane == 0u) {
+            inv_tg[0] = rsqrt(sh / float(p.h) + p.eps);
+            inv_tg[1] = rsqrt(sm / float(p.h) + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float4 ga = float4(((device const packed_float4*)(ga_buf + p.ga_off))[tid]);
+    const float4 ba = float4(((device const packed_float4*)(ba_buf + p.ba_off))[tid]);
+    const float4 gb = float4(((device const packed_float4*)(gb_buf + p.gb_off))[tid]);
+    const float4 bb = float4(((device const packed_float4*)(bb_buf + p.bb_off))[tid]);
+    const float4 a = (hv * inv_tg[0]) * ga + ba;
+    const float4 b = (mv * inv_tg[1]) * gb + bb;
+
+    device const packed_float4* r0_0 = (device const packed_float4*)(w_buf + p.w_off + (ulong)i0 * (2u * p.h) * 4ul);
+    device const packed_float4* r0_1 = r0_0 + h4;
+    device const packed_float4* r1_0 = (device const packed_float4*)(w_buf + p.w_off + (ulong)(i0 + 1u) * (2u * p.h) * 4ul);
+    device const packed_float4* r1_1 = r1_0 + h4;
+    const float4 d00 = float4(r0_0[tid]), d01 = float4(r0_1[tid]);
+    const float4 d10 = float4(r1_0[tid]), d11 = float4(r1_1[tid]);
+    const float acc0 = ((a.x * d00.x + a.y * d00.y) + (a.z * d00.z + a.w * d00.w))
+                     + ((b.x * d01.x + b.y * d01.y) + (b.z * d01.z + b.w * d01.w));
+    const float acc1 = ((a.x * d10.x + a.y * d10.y) + (a.z * d10.z + a.w * d10.w))
+                     + ((b.x * d11.x + b.y * d11.y) + (b.z * d11.z + b.w * d11.w));
+    const float s0 = simd_sum(acc0);
+    const float s1 = simd_sum(acc1);
+    if (lane == 0u) {
+        sg_acc[0][sgid] = s0;
+        sg_acc[1][sgid] = s1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0u) {
+        const float tot0 = simd_sum((lane < NSG) ? sg_acc[0][lane] : 0.0f);
+        const float tot1 = simd_sum((lane < NSG) ? sg_acc[1][lane] : 0.0f);
+        if (lane == 0u) {
+            device float* out = (device float*)(out_buf + p.out_off);
+            out[i0] = tot0;
+            out[i0 + 1u] = tot1;
+        }
+    }
+}
+
 struct GateDownX3Params {
     ulong cur_offs[3];
     ulong msg_offs[3];
@@ -10995,6 +11150,91 @@ kernel void rlx_gate_down_x3_rows_t(
     RGD3_OUT(0u, a0); RGD3_OUT(1u, a1); RGD3_OUT(2u, a2); RGD3_OUT(3u, a3);
     RGD3_OUT(4u, a4); RGD3_OUT(5u, a5); RGD3_OUT(6u, a6); RGD3_OUT(7u, a7);
 #undef RGD3_OUT
+}
+
+kernel void rlx_gate_down_x3_rows_t_2304(
+    device const uchar* h0_b  [[buffer(0)]],  device const uchar* m0_b  [[buffer(1)]],  device const uchar* w0_b  [[buffer(2)]],
+    device const uchar* ga0_b [[buffer(3)]],  device const uchar* ba0_b [[buffer(4)]],  device const uchar* gb0_b [[buffer(5)]],  device const uchar* bb0_b [[buffer(6)]],
+    device const uchar* h1_b  [[buffer(7)]],  device const uchar* m1_b  [[buffer(8)]],  device const uchar* w1_b  [[buffer(9)]],
+    device const uchar* ga1_b [[buffer(10)]], device const uchar* ba1_b [[buffer(11)]], device const uchar* gb1_b [[buffer(12)]], device const uchar* bb1_b [[buffer(13)]],
+    device const uchar* h2_b  [[buffer(14)]], device const uchar* m2_b  [[buffer(15)]], device const uchar* w2_b  [[buffer(16)]],
+    device const uchar* ga2_b [[buffer(17)]], device const uchar* ba2_b [[buffer(18)]], device const uchar* gb2_b [[buffer(19)]], device const uchar* bb2_b [[buffer(20)]],
+    device uchar* out_buf     [[buffer(21)]],
+    constant GateDownX3Params& p [[buffer(22)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint2 tid2  [[thread_position_in_threadgroup]],
+    uint  sgid  [[simdgroup_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]])
+{
+    constexpr uint NSG = 18u;
+    const uint tid = tid2.x;
+    const uint i0 = tgpig.x * 2u;
+    const uint role = tgpig.y;
+    if (i0 + 1u >= p.rank || role >= 3u || tid >= 576u) return;
+    threadgroup float sg_m[2][NSG];
+    threadgroup float sg_acc[2][NSG];
+    threadgroup float inv_tg[2];
+
+    device const uchar* hb  = (role == 0u) ? h0_b  : ((role == 1u) ? h1_b  : h2_b);
+    device const uchar* mb  = (role == 0u) ? m0_b  : ((role == 1u) ? m1_b  : m2_b);
+    device const uchar* wb  = (role == 0u) ? w0_b  : ((role == 1u) ? w1_b  : w2_b);
+    device const uchar* gab = (role == 0u) ? ga0_b : ((role == 1u) ? ga1_b : ga2_b);
+    device const uchar* bab = (role == 0u) ? ba0_b : ((role == 1u) ? ba1_b : ba2_b);
+    device const uchar* gbb = (role == 0u) ? gb0_b : ((role == 1u) ? gb1_b : gb2_b);
+    device const uchar* bbb = (role == 0u) ? bb0_b : ((role == 1u) ? bb1_b : bb2_b);
+
+    const uint h4 = 576u;
+    const float4 hv = float4(((device const packed_float4*)(hb + p.cur_offs[role]))[tid]);
+    const float4 mv = float4(((device const packed_float4*)(mb + p.msg_offs[role]))[tid]);
+    const float ph = simd_sum((hv.x * hv.x + hv.y * hv.y) + (hv.z * hv.z + hv.w * hv.w));
+    const float pm = simd_sum((mv.x * mv.x + mv.y * mv.y) + (mv.z * mv.z + mv.w * mv.w));
+    if (lane == 0u) {
+        sg_m[0][sgid] = ph;
+        sg_m[1][sgid] = pm;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0u) {
+        const float sh = simd_sum((lane < NSG) ? sg_m[0][lane] : 0.0f);
+        const float sm = simd_sum((lane < NSG) ? sg_m[1][lane] : 0.0f);
+        if (lane == 0u) {
+            inv_tg[0] = rsqrt(sh / float(p.h) + p.eps);
+            inv_tg[1] = rsqrt(sm / float(p.h) + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float4 ga = float4(((device const packed_float4*)(gab + p.ga_offs[role]))[tid]);
+    const float4 ba = float4(((device const packed_float4*)(bab + p.ba_offs[role]))[tid]);
+    const float4 gb = float4(((device const packed_float4*)(gbb + p.gb_offs[role]))[tid]);
+    const float4 bb = float4(((device const packed_float4*)(bbb + p.bb_offs[role]))[tid]);
+    const float4 a = (hv * inv_tg[0]) * ga + ba;
+    const float4 b = (mv * inv_tg[1]) * gb + bb;
+
+    device const packed_float4* r0_0 = (device const packed_float4*)(wb + p.w_offs[role] + (ulong)i0 * (2u * p.h) * 4ul);
+    device const packed_float4* r0_1 = r0_0 + h4;
+    device const packed_float4* r1_0 = (device const packed_float4*)(wb + p.w_offs[role] + (ulong)(i0 + 1u) * (2u * p.h) * 4ul);
+    device const packed_float4* r1_1 = r1_0 + h4;
+    const float4 d00 = float4(r0_0[tid]), d01 = float4(r0_1[tid]);
+    const float4 d10 = float4(r1_0[tid]), d11 = float4(r1_1[tid]);
+    const float acc0 = ((a.x * d00.x + a.y * d00.y) + (a.z * d00.z + a.w * d00.w))
+                     + ((b.x * d01.x + b.y * d01.y) + (b.z * d01.z + b.w * d01.w));
+    const float acc1 = ((a.x * d10.x + a.y * d10.y) + (a.z * d10.z + a.w * d10.w))
+                     + ((b.x * d11.x + b.y * d11.y) + (b.z * d11.z + b.w * d11.w));
+    const float s0 = simd_sum(acc0);
+    const float s1 = simd_sum(acc1);
+    if (lane == 0u) {
+        sg_acc[0][sgid] = s0;
+        sg_acc[1][sgid] = s1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0u) {
+        const float tot0 = simd_sum((lane < NSG) ? sg_acc[0][lane] : 0.0f);
+        const float tot1 = simd_sum((lane < NSG) ? sg_acc[1][lane] : 0.0f);
+        if (lane == 0u) {
+            device float* out = (device float*)(out_buf + p.out_off) + (ulong)role * p.seq * p.rank;
+            out[i0] = tot0;
+            out[i0 + 1u] = tot1;
+        }
+    }
 }
 
 struct GateApplyParams {
@@ -12389,7 +12629,7 @@ kernel void rlx_sconv_res_ar_mix_2304(
     if (r >= p.seq || qown >= qn || tid >= 576u) return;
 
     threadgroup float sg_m[5][NSG];
-    threadgroup float dinv[5], lv[5], wv[5];
+    threadgroup float dinv[5], wv[5];
 
     const uint n4 = p.h >> 2u;
     device const packed_float4* x4   = (device const packed_float4*)(x_buf + p.x_off);
@@ -12463,23 +12703,17 @@ kernel void rlx_sconv_res_ar_mix_2304(
         if (p.m > 3u) { const float pr = simd_sum(fma(z3.x, qc.x, fma(z3.y, qc.y, fma(z3.z, qc.z, z3.w * qc.w)))); if (lane == 0u) sg_m[3][sgid] = pr; }
         { const float pr = simd_sum(fma(zc.x, qc.x, fma(zc.y, qc.y, fma(zc.z, qc.z, zc.w * qc.w)))); if (lane == 0u) sg_m[p.m][sgid] = pr; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < n) {
-            float t = sg_m[tid][0];
-            for (uint s = 1u; s < NSG; ++s) t += sg_m[tid][s];
-            lv[tid] = t * p.inv_scale;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) {
-            float mx = lv[0];
-            for (uint j = 1u; j < n; ++j) mx = max(mx, lv[j]);
-            float sm = 0.0f;
-            for (uint j = 0u; j < n; ++j) {
-                const float e = exp(lv[j] - mx);
-                wv[j] = e;
-                sm += e;
+        if (sgid == 0u) {
+            float lval = -INFINITY;
+            if (lane < n) {
+                float t = sg_m[lane][0];
+                for (uint s = 1u; s < NSG; ++s) t += sg_m[lane][s];
+                lval = t * p.inv_scale;
             }
-            const float inv = 1.0f / sm;
-            for (uint j = 0u; j < n; ++j) wv[j] *= inv;
+            const float mx = simd_max(lval);
+            const float ev = (lane < n) ? exp(lval - mx) : 0.0f;
+            const float inv = 1.0f / simd_sum(ev);
+            if (lane < n) wv[lane] = ev * inv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 

@@ -4196,6 +4196,24 @@ pub(crate) fn concurrent_barrier_set(
     barriers
 }
 
+/// Returns `true` if any thunk in `thunks` writes a byte range overlapping
+/// `[off, off + bytes)`, or if any thunk has opaque hazard I/O.
+pub(crate) fn any_thunk_writes_range(thunks: &[Thunk], off: usize, bytes: usize) -> bool {
+    let target = [rlx_ir::arena_range::ByteRange::new(off, bytes)];
+    for t in thunks {
+        if matches!(t, Thunk::Nop) {
+            continue;
+        }
+        let Some((_, writes)) = hazard_io(t) else {
+            return true;
+        };
+        if ranges_hazard(&target, &writes) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) const SENTINEL_OFF: usize = usize::MAX;
 
 /// Last thunk index in `[0, before)` that writes `off`, or `None`.

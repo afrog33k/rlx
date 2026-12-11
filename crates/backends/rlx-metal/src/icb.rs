@@ -152,12 +152,33 @@ pub fn icb_kernels() -> &'static IcbKernels {
 /// One ICB segment of pre-encoded compute commands. Built at compile time;
 /// at runtime, the outer compute encoder calls `execute_commands_in_buffer`
 /// over the recorded range and the GPU schedules them all in one shot.
+pub struct AltNoSplitkIcb {
+    pub icb: IndirectCommandBuffer,
+    pub command_count: u64,
+    pub constants: Buffer,
+    pub mask_checks: Vec<(usize, u32, u32)>,
+}
+
+impl AltNoSplitkIcb {
+    pub fn all_masks_within_256(&self, arena: &Buffer) -> bool {
+        for &(mask_off, seq, cap) in &self.mask_checks {
+            if !crate::pure_ir_match::mask_within_256(arena, mask_off, seq, cap) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 pub struct IcbSegment {
     pub icb: IndirectCommandBuffer,
     pub command_count: u64,
     /// Backing buffer for kernels' inline constants (m, n, len, eps, ...).
     /// Kept alive for the lifetime of the segment.
     pub constants: Buffer,
+    /// Optional non-split-K ICB selected at runtime when every RelBiasGqa mask
+    /// has `live_cap <= 256` (avoids 24x extra reduce dispatches/barriers on short context).
+    pub alt_no_splitk: Option<AltNoSplitkIcb>,
     /// Buffers the recorded commands bind that are neither the arena nor the
     /// constants, held by static storage (the coalesced `gate_down`'s scratch):
     /// residency must be declared for them too.
@@ -234,11 +255,18 @@ impl IcbSegment {
         arena: &Buffer,
         weight_buffer: Option<&Buffer>,
     ) {
-        if self.command_count == 0 {
+        let (icb_ref, cmd_count, const_ref): (&crate::mtl::IndirectCommandBufferRef, u64, &crate::mtl::BufferRef) =
+            if let Some(ref alt) = self.alt_no_splitk
+                && alt.all_masks_within_256(arena)
+            {
+                (&alt.icb, alt.command_count, &alt.constants)
+            } else {
+                (&self.icb, self.command_count, &self.constants)
+            };
+        if cmd_count == 0 {
             return;
         }
         unsafe {
-            let const_ref: &crate::mtl::BufferRef = &self.constants;
             let _: () = msg_send![enc, useResource: const_ref
                 usage: RESOURCE_USAGE_READ];
             let mut rw: Vec<*const crate::mtl::BufferRef> =
@@ -262,10 +290,10 @@ impl IcbSegment {
                 usage: (RESOURCE_USAGE_READ | RESOURCE_USAGE_WRITE)];
             let range = NSRange {
                 location: 0,
-                length: self.command_count,
+                length: cmd_count,
             };
             let _: () = msg_send![enc,
-                executeCommandsInBuffer: &*self.icb
+                executeCommandsInBuffer: icb_ref
                 withRange: range];
         }
     }
@@ -1199,7 +1227,11 @@ pub fn compile_segments_with_shared(
         let end = i;
         let barriers = hazard.then(|| crate::thunk::concurrent_barrier_set(thunks, start, end));
         if run.len() >= MIN_ICB_RUN
-            && let Some(seg) = build_segment(
+            && let Some(mut seg) = build_segment_with_alt(
+                thunks,
+                start,
+                end,
+                hazard,
                 &run,
                 arena,
                 weight_buffer,
@@ -1210,10 +1242,14 @@ pub fn compile_segments_with_shared(
         {
             if trace {
                 eprintln!(
-                    "[icb] segment thunks {}..{} ({} cmds)",
-                    start, end, seg.command_count
+                    "[icb] segment thunks {}..{} ({} cmds, alt_no_splitk={})",
+                    start,
+                    end,
+                    seg.command_count,
+                    seg.alt_no_splitk.as_ref().map_or(0, |a| a.command_count)
                 );
             }
+            let _ = &mut seg;
             out.push(IcbRange {
                 start,
                 end,
@@ -1319,95 +1355,77 @@ pub fn icb_mode_decision(
 ///
 /// `barriers` is the schedule's hazard set (absolute thunk indices that need a
 /// fence), or `None` to fence every command.
-fn build_segment(
+fn collect_auto_splitk_gqa_masks(
+    thunks: &[Thunk],
     icb_thunks: &[(&Thunk, usize)],
-    arena: &Buffer,
-    weight_buffer: Option<&Buffer>,
-    shared_input_buffer: Option<&Buffer>,
-    dev: &Device,
-    barriers: Option<&std::collections::HashSet<usize>>,
-) -> Option<IcbSegment> {
-    let trace = rlx_ir::env::flag("RLX_ICB_TRACE");
-    if icb_thunks.is_empty() {
-        return None;
+) -> Option<Vec<(usize, u32, u32)>> {
+    let mut masks: Vec<(usize, u32, u32)> = Vec::new();
+    for (t, _) in icb_thunks {
+        let Thunk::CustomGpuOp {
+            kernel,
+            attrs,
+            inputs,
+            ..
+        } = t
+        else {
+            continue;
+        };
+        if !crate::pure_ir_match::rel_bias_gqa_splitk_auto(kernel.name(), attrs) {
+            continue;
+        }
+        if inputs.len() < 10 || attrs.len() < 28 {
+            return None;
+        }
+        let mask_raw = inputs[9].0;
+        if crate::thunk::is_weight_off(mask_raw) || crate::thunk::is_shared_input_off(mask_raw) {
+            return None;
+        }
+        let seq = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+        let cap = u32::from_le_bytes(attrs[24..28].try_into().unwrap());
+        let key = (mask_raw, seq, cap);
+        if !masks.contains(&key) {
+            let bytes = (seq as usize) * ((cap as usize) + (seq as usize)) * 4;
+            if crate::thunk::any_thunk_writes_range(thunks, mask_raw, bytes) {
+                return None;
+            }
+            masks.push(key);
+        }
     }
-    let has_weight = weight_buffer.is_some();
-    // Commands, not thunks: every arm records one command today (see
-    // `icb_cmd_count`), and this sum is what the ICB capacity and the constants
-    // buffer are sized from.
-    let n: u64 = icb_thunks
-        .iter()
-        .map(|(t, _)| icb_cmd_count(t, has_weight).unwrap_or(0))
-        .sum();
-    if n == 0 {
-        return None;
-    }
-    if trace {
-        eprintln!("[icb] build_segment n={n}");
-    }
+    (!masks.is_empty()).then_some(masks)
+}
 
+fn new_icb_desc() -> IndirectCommandBufferDescriptor {
     let desc = IndirectCommandBufferDescriptor::new();
-    if trace {
-        eprintln!("[icb] descriptor created");
-    }
-    // Must include both ConcurrentDispatch (for `dispatch_thread_groups`)
-    // and ConcurrentDispatchThreads (for `dispatch_threads`) — our encoders
-    // use the threads form for elementwise/activation kernels and the
-    // threadgroups form for fused_residual_ln. Setting only one causes the
-    // other dispatch type to fault when the command runs.
     desc.set_command_types(
         MTLIndirectCommandType::ConcurrentDispatch
             | MTLIndirectCommandType::ConcurrentDispatchThreads,
     );
     desc.set_inherit_buffers(false);
     desc.set_inherit_pipeline_state(false);
-    // Must cover the widest encoder below, not a round number: `ink2.ar_mix`
-    // binds `[[buffer(0)]]..[[buffer(24)]]` = 25 slots, `rope` binds 13 and
-    // `nvfp4_mv_routed_f32` now 14 (0..13). Declaring 16 silently drops the
-    // binds past that index, which shows up as wrong output rather than an
-    // error.
     desc.set_max_kernel_buffer_bind_count(32);
-    if trace {
-        eprintln!("[icb] descriptor configured");
-    }
+    desc
+}
 
-    let icb =
-        dev.new_indirect_command_buffer_with_descriptor(&desc, n, MTLResourceOptions::empty());
-    if trace {
-        eprintln!("[icb] icb allocated");
-    }
-
-    let constants = dev.new_buffer(
-        (n as usize * CONSTANTS_BYTES_PER_CMD) as u64,
-        MTLResourceOptions::StorageModeShared,
-    );
-    if trace {
-        eprintln!("[icb] constants buffer allocated");
-    }
-
-    let kk = icb_kernels();
-    let mut fenced = 0usize;
-    // Buffers a recorded command binds besides the arena and the constants
-    // (collected by the op through `MetalIcbDispatch::resources`).
-    let extra: std::cell::RefCell<Vec<&'static Buffer>> = std::cell::RefCell::new(Vec::new());
-    let owned: std::cell::RefCell<Vec<std::sync::Arc<Buffer>>> =
-        std::cell::RefCell::new(Vec::new());
-    let transposes: std::cell::RefCell<Vec<DownTranspose>> = std::cell::RefCell::new(Vec::new());
-    let down_t_slab = crate::pure_ir_match::build_icb_down_t_slab(icb_thunks, dev);
-    if let Some((ref slab, _)) = down_t_slab {
-        owned.borrow_mut().push(std::sync::Arc::clone(slab));
-    }
-    let q8_col_built = build_icb_q8_col_slab(icb_thunks, has_weight, dev);
-    let (q8_col_slab, q8_repacks) = match q8_col_built {
-        Some((slab, slots, repacks)) => {
-            owned.borrow_mut().push(std::sync::Arc::clone(&slab));
-            (Some((slab, slots)), repacks)
-        }
-        None => (None, Vec::new()),
-    };
-    // Commands recorded so far. A shared-`x` Q8_0 run records ONE command for
-    // several thunks, so this is not the thunk index.
+#[allow(clippy::too_many_arguments)]
+fn encode_icb_commands(
+    icb: &IndirectCommandBuffer,
+    constants: &Buffer,
+    icb_thunks: &[(&Thunk, usize)],
+    arena: &Buffer,
+    weight_buffer: Option<&Buffer>,
+    shared_input_buffer: Option<&Buffer>,
+    barriers: Option<&std::collections::HashSet<usize>>,
+    down_t_slab: Option<&(std::sync::Arc<Buffer>, std::collections::HashMap<(usize, u32, u32), u64>)>,
+    q8_col_slab: Option<&(std::sync::Arc<Buffer>, std::collections::HashMap<(usize, u32, u32), u64>)>,
+    extra: &std::cell::RefCell<Vec<&'static Buffer>>,
+    owned: &std::cell::RefCell<Vec<std::sync::Arc<Buffer>>>,
+    transposes: &std::cell::RefCell<Vec<DownTranspose>>,
+    kk: &IcbKernels,
+    trace: bool,
+) -> (usize, usize) {
+    let has_weight = weight_buffer.is_some();
     let mut cmd_idx = 0usize;
+    let mut fenced = 0usize;
     let mut wave_uses_q8_scr = false;
     let mut i = 0usize;
     while i < icb_thunks.len() {
@@ -1416,10 +1434,7 @@ fn build_segment(
             i += 1;
             continue;
         }
-        // Shared-x Q8_0 GEMVs (up to five) in one `q8_0_multi_mv_f32_sg`
-        // command: the decode GEMVs of one attention block read the same `x`,
-        // and five commands per attention block cost five times their dispatch.
-        if let Some(run) = q8_multi_run(icb_thunks, i, weight_buffer.is_some(), barriers) {
+        if let Some(run) = q8_multi_run(icb_thunks, i, has_weight, barriers) {
             if trace {
                 eprintln!("[icb] encode cmd {cmd_idx} (q8_0 multi x{})", run.items.len());
             }
@@ -1427,15 +1442,15 @@ fn build_segment(
             let cb_off = cmd_idx * CONSTANTS_BYTES_PER_CMD;
             let (cmds_used, uses_scr) = encode_q8_multi_into_icb(
                 cmd,
-                &icb,
+                icb,
                 cmd_idx,
-                &extra,
+                extra,
                 &run,
                 arena,
                 weight_buffer,
-                &constants,
+                constants,
                 cb_off,
-                q8_col_slab.as_ref(),
+                q8_col_slab,
             );
             let mut fence = match barriers {
                 Some(set) => set.contains(&abs_idx),
@@ -1464,18 +1479,18 @@ fn build_segment(
         let cb_off = cmd_idx * CONSTANTS_BYTES_PER_CMD;
         encode_thunk_into_icb(
             cmd,
-            &icb,
+            icb,
             cmd_idx,
-            &extra,
-            &owned,
-            &transposes,
-            down_t_slab.as_ref(),
-            q8_col_slab.as_ref(),
+            extra,
+            owned,
+            transposes,
+            down_t_slab,
+            q8_col_slab,
             t,
             arena,
             weight_buffer,
             shared_input_buffer,
-            &constants,
+            constants,
             cb_off,
             kk,
         );
@@ -1502,16 +1517,87 @@ fn build_segment(
             wave_uses_q8_scr = true;
             fenced += 1;
         }
-        // Fences *inside* a recorded op (the coalesced gate_down's sub-passes)
-        // are hardware barriers too, so the trace reports them.
         if let Thunk::CustomGpuOp { kernel, attrs, .. } = t {
             fenced += kernel.icb_internal_barriers(attrs) as usize;
         }
-        // An op that records several sub-passes (the coalesced gate_down's
-        // norms → split → reduce) advances by its own count.
         cmd_idx += icb_cmd_count(t, has_weight).unwrap_or(1) as usize;
         i += 1;
     }
+    (cmd_idx, fenced)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_segment_with_alt(
+    all_thunks: &[Thunk],
+    start: usize,
+    end: usize,
+    hazard: bool,
+    icb_thunks: &[(&Thunk, usize)],
+    arena: &Buffer,
+    weight_buffer: Option<&Buffer>,
+    shared_input_buffer: Option<&Buffer>,
+    dev: &Device,
+    barriers: Option<&std::collections::HashSet<usize>>,
+) -> Option<IcbSegment> {
+    let mask_checks = collect_auto_splitk_gqa_masks(all_thunks, icb_thunks);
+    let trace = rlx_ir::env::flag("RLX_ICB_TRACE");
+    if icb_thunks.is_empty() {
+        return None;
+    }
+    let has_weight = weight_buffer.is_some();
+    let n: u64 = icb_thunks
+        .iter()
+        .map(|(t, _)| icb_cmd_count(t, has_weight).unwrap_or(0))
+        .sum();
+    if n == 0 {
+        return None;
+    }
+    if trace {
+        eprintln!("[icb] build_segment n={n}");
+    }
+
+    let desc = new_icb_desc();
+    let icb =
+        dev.new_indirect_command_buffer_with_descriptor(&desc, n, MTLResourceOptions::empty());
+    let constants = dev.new_buffer(
+        (n as usize * CONSTANTS_BYTES_PER_CMD) as u64,
+        MTLResourceOptions::StorageModeShared,
+    );
+
+    let kk = icb_kernels();
+    let extra: std::cell::RefCell<Vec<&'static Buffer>> = std::cell::RefCell::new(Vec::new());
+    let owned: std::cell::RefCell<Vec<std::sync::Arc<Buffer>>> =
+        std::cell::RefCell::new(Vec::new());
+    let transposes: std::cell::RefCell<Vec<DownTranspose>> = std::cell::RefCell::new(Vec::new());
+    let down_t_slab = crate::pure_ir_match::build_icb_down_t_slab(icb_thunks, dev);
+    if let Some((ref slab, _)) = down_t_slab {
+        owned.borrow_mut().push(std::sync::Arc::clone(slab));
+    }
+    let q8_col_built = build_icb_q8_col_slab(icb_thunks, has_weight, dev);
+    let (q8_col_slab, q8_repacks) = match q8_col_built {
+        Some((slab, slots, repacks)) => {
+            owned.borrow_mut().push(std::sync::Arc::clone(&slab));
+            (Some((slab, slots)), repacks)
+        }
+        None => (None, Vec::new()),
+    };
+
+    let (cmd_idx, fenced) = encode_icb_commands(
+        &icb,
+        &constants,
+        icb_thunks,
+        arena,
+        weight_buffer,
+        shared_input_buffer,
+        barriers,
+        down_t_slab.as_ref(),
+        q8_col_slab.as_ref(),
+        &extra,
+        &owned,
+        &transposes,
+        kk,
+        trace,
+    );
     let down_transposes = transposes.into_inner();
     if trace {
         eprintln!(
@@ -1520,8 +1606,55 @@ fn build_segment(
         );
     }
 
-    // Buffers the recorded commands bind besides the arena/constants/weights:
-    // the statics an op declares by attrs, plus what it pushed while recording.
+    let alt_no_splitk = mask_checks.and_then(|checks| {
+        crate::pure_ir_match::with_no_gqa_splitk(|| {
+            let n_alt: u64 = icb_thunks
+                .iter()
+                .map(|(t, _)| icb_cmd_count(t, has_weight).unwrap_or(0))
+                .sum();
+            if n_alt == 0 {
+                return None;
+            }
+            let alt_barriers = hazard.then(|| crate::thunk::concurrent_barrier_set(all_thunks, start, end));
+            let alt_icb = dev.new_indirect_command_buffer_with_descriptor(
+                &desc,
+                n_alt,
+                MTLResourceOptions::empty(),
+            );
+            let alt_constants = dev.new_buffer(
+                (n_alt as usize * CONSTANTS_BYTES_PER_CMD) as u64,
+                MTLResourceOptions::StorageModeShared,
+            );
+            let discard_transposes: std::cell::RefCell<Vec<DownTranspose>> =
+                std::cell::RefCell::new(Vec::new());
+            let (alt_cmds, alt_fenced) = encode_icb_commands(
+                &alt_icb,
+                &alt_constants,
+                icb_thunks,
+                arena,
+                weight_buffer,
+                shared_input_buffer,
+                alt_barriers.as_ref(),
+                down_t_slab.as_ref(),
+                q8_col_slab.as_ref(),
+                &extra,
+                &owned,
+                &discard_transposes,
+                kk,
+                false,
+            );
+            if trace {
+                eprintln!("[icb] alt_no_splitk done ({alt_fenced}/{alt_cmds} barriers)");
+            }
+            Some(AltNoSplitkIcb {
+                icb: alt_icb,
+                command_count: alt_cmds as u64,
+                constants: alt_constants,
+                mask_checks: checks,
+            })
+        })
+    });
+
     let mut resources: Vec<&'static Buffer> = extra.into_inner();
     for (t, _) in icb_thunks {
         if let Thunk::CustomGpuOp { kernel, .. } = t {
@@ -1537,19 +1670,38 @@ fn build_segment(
 
     Some(IcbSegment {
         icb,
-        // Fused runs emit fewer commands than thunks; `execute_on` runs
-        // `0..command_count`, so this must be what was actually recorded.
         command_count: cmd_idx as u64,
         constants,
+        alt_no_splitk,
         resources,
         owned,
         shared_input_buffers,
         down_transposes,
         q8_repacks,
-        // The ICB was encoded before any weight existed (`compile` runs before
-        // `bind_*`), so the transposes must run on the first execution.
         down_t_dirty: std::cell::Cell::new(true),
     })
+}
+
+fn build_segment(
+    icb_thunks: &[(&Thunk, usize)],
+    arena: &Buffer,
+    weight_buffer: Option<&Buffer>,
+    shared_input_buffer: Option<&Buffer>,
+    dev: &Device,
+    barriers: Option<&std::collections::HashSet<usize>>,
+) -> Option<IcbSegment> {
+    build_segment_with_alt(
+        &[],
+        0,
+        0,
+        false,
+        icb_thunks,
+        arena,
+        weight_buffer,
+        shared_input_buffer,
+        dev,
+        barriers,
+    )
 }
 
 /// A fused run of Q8_0 GEMVs / small-M matmuls sharing `(m, k_dim, weight_tagged)`.
