@@ -66,6 +66,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 
+pub mod bf16_lossless;
+pub mod expert_stream;
 pub mod fv5_dequant;
 pub mod g8_dequant;
 pub mod grid;
