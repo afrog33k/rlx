@@ -849,22 +849,30 @@ impl ChatTemplate {
                     .collect::<Vec<_>>(),
             )
         };
-        let extra: std::collections::BTreeMap<String, Value> = opts
-            .extra
-            .into_iter()
-            .map(|(k, v)| (k, GettableValue::from_json(v)))
-            .collect();
-        let ctx = minijinja::context! {
-            ..Value::from(extra),
-            ..minijinja::context! {
-                messages => Value::from(msgs),
-                add_generation_prompt => opts.add_generation_prompt,
-                enable_thinking => opts.enable_thinking,
-                tools => tools,
-                bos_token => self.bos_token.clone().unwrap_or_default(),
-                eos_token => self.eos_token.clone().unwrap_or_default(),
-            }
-        };
+        let mut ctx_map: std::collections::BTreeMap<String, Value> =
+            std::collections::BTreeMap::new();
+        ctx_map.insert("messages".to_string(), Value::from(msgs));
+        ctx_map.insert(
+            "add_generation_prompt".to_string(),
+            Value::from(opts.add_generation_prompt),
+        );
+        ctx_map.insert(
+            "enable_thinking".to_string(),
+            Value::from(opts.enable_thinking),
+        );
+        ctx_map.insert("tools".to_string(), tools);
+        ctx_map.insert(
+            "bos_token".to_string(),
+            Value::from(self.bos_token.clone().unwrap_or_default()),
+        );
+        ctx_map.insert(
+            "eos_token".to_string(),
+            Value::from(self.eos_token.clone().unwrap_or_default()),
+        );
+        for (k, v) in opts.extra {
+            ctx_map.insert(k, GettableValue::from_json(v));
+        }
+        let ctx = Value::from(ctx_map);
         let tmpl = self
             .env
             .get_template(TEMPLATE_NAME)
@@ -1292,5 +1300,58 @@ mod tests {
         assert_eq!(strftime_utc("%H:%M:%S %I%p %%", t), "13:05:09 01PM %");
         assert_eq!(strftime_utc("%Y-%m-%d %a", 0), "1970-01-01 Thu");
         assert_eq!(strftime_utc("%Y-%m-%d", 951_782_400), "2000-02-29");
+    }
+
+    #[test]
+    fn extra_overrides_enable_thinking_and_passes_reasoning_effort() {
+        const QWEN4_MINI: &str = concat!(
+            "{%- set enable_thinking = enable_thinking | default(none) -%}",
+            "{%- set reasoning_effort = reasoning_effort | default(none) -%}",
+            "{%- if enable_thinking is none -%}",
+            "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}",
+            "{%- elif enable_thinking -%}",
+            "{%- if reasoning_effort == 'off' -%}{{ raise_exception('conflict') }}{%- endif -%}",
+            "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}",
+            "{%- else -%}",
+            "{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}{{ raise_exception('conflict') }}{%- endif -%}",
+            "{%- set effort = 'off' -%}",
+            "{%- endif -%}",
+            "effort={{ effort }};think=<think>{%- if effort == 'off' -%}</think>{%- endif -%}",
+        );
+        let t = ChatTemplate::compile(QWEN4_MINI, None, None).unwrap();
+        let msg = vec![serde_json::json!({"role": "user", "content": "hi"})];
+
+        let mut opts_off = ChatRenderOptions::gemma4_thinking(true);
+        opts_off
+            .extra
+            .insert("enable_thinking".into(), serde_json::json!(false));
+        assert_eq!(
+            t.render_json_with_options(&msg, opts_off).unwrap(),
+            "effort=off;think=<think></think>"
+        );
+
+        let mut opts_effort_high = ChatRenderOptions::default();
+        opts_effort_high
+            .extra
+            .insert("enable_thinking".into(), serde_json::Value::Null);
+        opts_effort_high
+            .extra
+            .insert("reasoning_effort".into(), serde_json::json!("high"));
+        assert_eq!(
+            t.render_json_with_options(&msg, opts_effort_high).unwrap(),
+            "effort=high;think=<think>"
+        );
+
+        let mut opts_effort_off = ChatRenderOptions::default();
+        opts_effort_off
+            .extra
+            .insert("enable_thinking".into(), serde_json::Value::Null);
+        opts_effort_off
+            .extra
+            .insert("reasoning_effort".into(), serde_json::json!("off"));
+        assert_eq!(
+            t.render_json_with_options(&msg, opts_effort_off).unwrap(),
+            "effort=off;think=<think></think>"
+        );
     }
 }

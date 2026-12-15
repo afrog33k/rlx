@@ -1364,28 +1364,6 @@ pub enum Thunk {
         /// not `state != 0` — arena offset 0 is a valid state slot.
         carry_state: bool,
     },
-    /// Qwen4 3-into-1 fused Conv1d + GDN prep + GatedDeltaNet (`<= 24.2 KiB` TG SMEM, ICB-safe).
-    Qwen4GdnLazyFused3 {
-        args: crate::qwen4_prep::Qwen4GdnFused3Args,
-    },
-    /// Qwen4 hyper-connection collapse (`DequantMatMul + Sigmoid + Mul + Mean`, `<= 8 KiB` TG SMEM).
-    Qwen4HcCollapse {
-        x: usize,
-        w_q: usize,
-        xn: usize,
-        out: usize,
-        m: u32,
-        k: u32,
-        d: u32,
-        hc: u32,
-        scheme_id: u32,
-    },
-    /// Qwen4 hyper-connection combine + grouped RMSNorm + Q8_0 low-rank mix (`32 KiB` TG SMEM).
-    Qwen4HcCombineRmsNormMix {
-        args: crate::qwen4_prep::Qwen4HcCombineMixArgs,
-        w0_q: usize,
-        w1_q: usize,
-    },
     /// Mamba selective scan. Native MSL kernel (`selective_scan`) for f32
     /// with `state_size ≤ 128`; host fallback otherwise.
     SelectiveScan {
