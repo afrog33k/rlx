@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
-use rlx_ir::bytes::AlignedCast;
 
 /// Fused dequant + matmul (plan #5). Int8-blockwise weights: each
 /// `block_size` consecutive elements of a column share one f32
@@ -713,8 +712,7 @@ pub(crate) unsafe fn lowp_read_scales(
     use rlx_ir::lowp_codec;
     match layout {
         rlx_ir::ScaleLayout::PerTensor => {
-            unsafe { std::slice::from_raw_parts(base.add(offset).aligned_cast::<f32>(), n) }
-                .to_vec()
+            unsafe { std::slice::from_raw_parts(base.add(offset) as *const f32, n) }.to_vec()
         }
         rlx_ir::ScaleLayout::BlockMxE8M0 { .. } => {
             let bytes = unsafe { std::slice::from_raw_parts(base.add(offset), n) };
@@ -2455,7 +2453,7 @@ pub(crate) fn exec_q_mat_mul(t: &Thunk, base: *mut u8) {
         unsafe {
             let x_ptr = base.add(*x) as *const i8;
             let w_ptr = base.add(*w) as *const i8;
-            let bias_ptr = base.add(*bias).aligned_cast::<i32>();
+            let bias_ptr = base.add(*bias) as *const i32;
             let out_ptr = base.add(*out) as *mut i8;
             for mi in 0..m {
                 for ni in 0..n {
@@ -3174,7 +3172,7 @@ pub unsafe fn execute_scaled_dequantize_f32(
         };
         let cs = std::slice::from_raw_parts(base.add(codes), rows * cols);
         let scales = lowp_read_scales(layout, base, scale, n_scale);
-        let out = std::slice::from_raw_parts_mut(base.add(dst).aligned_cast::<f32>(), rows * cols);
+        let out = std::slice::from_raw_parts_mut(base.add(dst) as *mut f32, rows * cols);
         lowp_dequantize(cs, &scales, fmt, layout, rows, cols, out);
     }
 }

@@ -112,6 +112,9 @@ impl ExecutableGraph for RocmExecutableWrapper {
     fn set_param(&mut self, name: &str, data: &[f32]) {
         self.inner.set_param(name, data);
     }
+    fn param_already_set(&self, name: &str) -> bool {
+        self.inner.param_already_set(name)
+    }
     fn run(&mut self, inputs: &[(&str, &[f32])]) -> Vec<Vec<f32>> {
         self.inner.run(inputs)
     }
@@ -124,6 +127,9 @@ impl ExecutableGraph for RocmExecutableWrapper {
     }
     fn bind_gpu_handle(&mut self, name: &str, data: &[f32]) -> bool {
         self.inner.bind_gpu_handle(name, data)
+    }
+    fn prepare_resident_gpu_handle(&mut self, name: &str) -> bool {
+        self.inner.prepare_resident_gpu_handle(name)
     }
     fn has_gpu_handle(&self, name: &str) -> bool {
         self.inner.has_gpu_handle(name)
@@ -142,6 +148,82 @@ impl ExecutableGraph for RocmExecutableWrapper {
     fn feed_kv_row(&mut self, src_row: usize, dst_row: usize, row_elems: usize) -> bool {
         self.inner.feed_kv_row(src_row, dst_row, row_elems);
         true
+    }
+    fn feed_kv_slots(
+        &mut self,
+        slots5: &[[u32; 5]],
+        pos: usize,
+        n_tokens: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.inner.feed_kv_slots(slots5, pos, n_tokens, row_elems)
+    }
+    fn copy_output_to_handle(
+        &mut self,
+        input_name: &str,
+        output_index: usize,
+        src_elem: usize,
+        dst_elem: usize,
+        elem_len: usize,
+    ) -> bool {
+        self.inner
+            .copy_output_to_handle(input_name, output_index, src_elem, dst_elem, elem_len)
+    }
+    fn copy_gpu_handles_from(&mut self, src: &dyn ExecutableGraph, names: &[&str]) -> bool {
+        let Some(dst_exe) = self.rocm_executable_for_kv_seed() else {
+            return false;
+        };
+        let Some(src_exe) = src.rocm_executable_for_kv_seed_ref() else {
+            return false;
+        };
+        dst_exe.copy_gpu_handles_from(src_exe, names)
+    }
+    fn copy_outputs_to_handles_from(
+        &mut self,
+        src: &dyn ExecutableGraph,
+        items: &[(&str, usize, usize, usize, usize)],
+    ) -> bool {
+        let Some(dst_exe) = self.rocm_executable_for_kv_seed() else {
+            return false;
+        };
+        let Some(src_exe) = src.rocm_executable_for_kv_seed_ref() else {
+            return false;
+        };
+        dst_exe.copy_outputs_to_handles_from(src_exe, items)
+    }
+    fn bind_gpu_handle_bytes(&mut self, name: &str, data: &[u8]) -> bool {
+        self.inner.bind_gpu_handle_bytes(name, data)
+    }
+    fn commit_kv_q8_batch(
+        &mut self,
+        items: &[(usize, &str, &str, &str, &str)],
+        pos: usize,
+        commit: usize,
+        s: usize,
+        kv_w: usize,
+        scale_b: usize,
+    ) -> bool {
+        self.inner
+            .commit_kv_q8_batch(items, pos, commit, s, kv_w, scale_b)
+    }
+    fn commit_qsa_batch(
+        &mut self,
+        items: &[(usize, usize, &str, &str)],
+        pos: usize,
+        commit: usize,
+        s: usize,
+        r: usize,
+        hd_idx: usize,
+        sel_stride: usize,
+    ) -> bool {
+        self.inner
+            .commit_qsa_batch(items, pos, commit, s, r, hd_idx, sel_stride)
+    }
+    fn rocm_executable_for_kv_seed(&mut self) -> Option<&mut rlx_rocm::backend::RocmExecutable> {
+        Some(&mut self.inner)
+    }
+    fn rocm_executable_for_kv_seed_ref(&self) -> Option<&rlx_rocm::backend::RocmExecutable> {
+        Some(&self.inner)
     }
     fn read_output_row(&self, out_idx: usize, row: usize, row_inner: usize) -> Option<Vec<f32>> {
         self.inner.read_output_row(out_idx, row, row_inner)

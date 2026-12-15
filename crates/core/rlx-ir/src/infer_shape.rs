@@ -214,9 +214,8 @@ fn infer_output_shape_inner(
         Op::Gather { axis } => shape::gather_shape(in_shape(0), in_shape(1), *axis).sink(rejected),
         // ScatterND / ScatterElements output matches `data` (input 0).
         Op::ScatterNd { .. } | Op::ScatterElements { .. } => Some(shape::unary_shape(in_shape(0))),
-        // GatherElements output has the dims of `indices` (input 1) and the
-        // dtype of `data` (input 0).
-        Op::GatherElements { .. } => Some(in_shape(1).clone().with_dtype(in_shape(0).dtype())),
+        // GatherElements output matches `indices` (input 1).
+        Op::GatherElements { .. } => Some(in_shape(1).clone()),
         // GatherND: indices[:-1] + data[batch+k:] — fall back to declared shape.
         Op::GatherNd { .. } => Some(node.shape.clone()),
         // Reverse flips element order along axes; shape is unchanged.
@@ -413,17 +412,6 @@ fn infer_output_shape_inner(
             shape::matmul_shape(in_shape(0), in_shape(1)).sink(rejected)
         }
 
-        // x [.., k] · w[n, k]ᵀ → [.., n], f32.
-        Op::DynQuantMatMul { .. } => {
-            let (x, w) = (in_shape(0), in_shape(1));
-            if x.rank() < 1 || w.rank() != 2 {
-                return None;
-            }
-            let mut dims = x.dims().to_vec();
-            *dims.last_mut().unwrap() = w.dim(0);
-            Some(Shape::from_dims(&dims, crate::DType::F32))
-        }
-
         // x [m, k] · Wᵀ → [m, n]; `n` is the row count of the `indices`
         // tensor ([n, k/entry_dim]). The weight is synthesized in-loop,
         // so its shape is derived from the operands, not a stored [k,n].
@@ -608,11 +596,33 @@ fn infer_output_shape_inner(
             }
         }
 
+        Op::GatedDeltaNet {
+            state_size,
+            carry_state,
+            ..
+        } => {
+            let q = in_shape(0);
+            let packed = if *carry_state {
+                q.num_elements().and_then(|out_elems| {
+                    out_elems
+                        .checked_mul(*state_size)
+                        .and_then(|c| out_elems.checked_add(c))
+                })
+            } else {
+                None
+            };
+            match packed {
+                Some(n) if node.shape.rank() == 1 && node.shape.num_elements() == Some(n) => {
+                    Some(shape::Shape::new(&[n], q.dtype()))
+                }
+                _ => Some(shape::unary_shape(q)),
+            }
+        }
+
         Op::DotGeneral { .. }
         | Op::If { .. }
         | Op::While { .. }
         | Op::SelectiveScan { .. }
-        | Op::GatedDeltaNet { .. }
         | Op::Mamba2 { .. }
         | Op::FusedAttentionBlock { .. }
         | Op::FusedTransformerLayer { .. } => Some(shape::unary_shape(in_shape(0))),

@@ -60,6 +60,3 @@ Around that core:
 `rlx-models` has the LM drivers (`rlx-quantc-lm`: bins `quantc-qwen3` and
 `quantc-inkling2`): text calibration windows, stock mixes as equal-size
 references, and held-out scoring.
-## License
-
-MIT OR Apache-2.0.

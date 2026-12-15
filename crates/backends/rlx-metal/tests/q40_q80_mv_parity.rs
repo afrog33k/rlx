@@ -5,7 +5,6 @@
 
 #![cfg(target_os = "macos")]
 
-use rlx_ir::bytes::AlignedCast;
 use rlx_ir::quant::QuantScheme;
 use rlx_metal::kernels::kernels;
 use rlx_metal::mtl::{Buffer, Device, MTLResourceOptions, MTLSize};
@@ -96,11 +95,7 @@ fn run_fused_mv(
 
     let mut out = vec![0.0f32; n];
     unsafe {
-        let src = arena
-            .contents()
-            .cast::<u8>()
-            .add(x_bytes + w_bytes)
-            .aligned_cast::<f32>();
+        let src = (arena.contents() as *const u8).add(x_bytes + w_bytes) as *const f32;
         std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n);
     }
 
@@ -274,11 +269,7 @@ fn run_sg_mv(
 
     let mut out = vec![0.0f32; n];
     unsafe {
-        let src = arena
-            .contents()
-            .cast::<u8>()
-            .add(dst_u as usize)
-            .aligned_cast::<f32>();
+        let src = (arena.contents() as *const u8).add(dst_u as usize) as *const f32;
         std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n);
     }
     let mut cpu_out = vec![0f32; n];

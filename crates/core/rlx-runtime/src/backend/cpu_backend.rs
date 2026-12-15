@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::*;
 use rlx_cpu::{arena::Arena, thunk};
-use rlx_ir::bytes::AlignedCast;
 use rlx_ir::{DType, NodeId, Op};
 use rlx_opt::memory::{self, MemoryPlan};
 // Arena typed read/write helpers live in `crate::arena` so every
@@ -627,9 +626,8 @@ impl CpuExecutable {
                 }
                 let off = self.arena.byte_offset(node.id);
                 let n = node.shape.num_elements().unwrap_or(0);
-                let data: &[f32] = unsafe {
-                    std::slice::from_raw_parts(buf.as_ptr().add(off).aligned_cast::<f32>(), n)
-                };
+                let data: &[f32] =
+                    unsafe { std::slice::from_raw_parts(buf.as_ptr().add(off) as *const f32, n) };
                 let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
                 let path = format!("{dir}/node_{want}.f32");
                 match std::fs::write(&path, &bytes) {
@@ -671,9 +669,8 @@ impl CpuExecutable {
             }
             let off = self.arena.byte_offset(node.id);
             let n = node.shape.num_elements().unwrap_or(0);
-            let data: &[f32] = unsafe {
-                std::slice::from_raw_parts(buf.as_ptr().add(off).aligned_cast::<f32>(), n)
-            };
+            let data: &[f32] =
+                unsafe { std::slice::from_raw_parts(buf.as_ptr().add(off) as *const f32, n) };
             let max = data.iter().fold(0f32, |m, &v| m.max(v.abs()));
             let nz = data.iter().filter(|&&v| v != 0.0).count();
             // f64 sum: max/tail are single-element summaries and two tensors can
@@ -1309,23 +1306,30 @@ impl ExecutableGraph for CpuExecutable {
             }
             thunk::execute_thunks(&self.schedule, self.arena.raw_buf_mut());
         } else {
-            // Mixed-dtype path: dtypes that survive untouched
-            // through the f32-aliased arena (F64, I32, I64, U32)
-            // go in as bytes; F32 routes through widen-to-f32 + run.
+            // Ensure compile-time constants are resident and scratch slots are zeroed.
+            self.restore_arena_baseline();
+            // Mixed-dtype path: dtypes whose arena storage matches the caller's
+            // byte layout go in as a direct memcpy; other boundary dtypes route
+            // through widen-to-f32 + write_input.
             let mut f32_owned: Vec<(String, Vec<f32>)> = Vec::new();
             for (name, data, dt) in inputs {
                 let direct = matches!(
                     *dt,
                     DType::F64 | DType::I32 | DType::I64 | DType::U32 | DType::C64 | DType::C128
-                );
+                ) || ((*dt == DType::I8 || *dt == DType::F32)
+                    && self.input_ids.get(*name).is_some_and(|&id| {
+                        self.arena.has_buffer(id) && self.storage_dtype(id) == *dt
+                    }));
                 if direct {
                     if let Some(&id) = self.input_ids.get(*name) {
                         if !self.arena.has_buffer(id) {
                             continue;
                         }
                         let off = self.arena.byte_offset(id);
+                        let cap_bytes = self.arena.byte_size(id);
+                        let n = data.len().min(cap_bytes);
                         let buf = self.arena.raw_buf_mut();
-                        buf[off..off + data.len()].copy_from_slice(data);
+                        buf[off..off + n].copy_from_slice(&data[..n]);
                     }
                 } else {
                     let v = super::widen_bytes_to_f32(data, *dt);
@@ -1651,20 +1655,20 @@ unsafe fn write_f32_as(dst: *mut u8, dtype: DType, src: &[f32], max_elems: usize
     let n = src.len().min(max_elems);
     match dtype {
         DType::I32 => {
-            let d = dst.aligned_cast::<i32>();
+            let d = dst as *mut i32;
             for (i, v) in src[..n].iter().enumerate() {
                 unsafe { d.add(i).write_unaligned(*v as i32) };
             }
         }
         DType::U32 => {
-            let d = dst.aligned_cast::<u32>();
+            let d = dst as *mut u32;
             for (i, v) in src[..n].iter().enumerate() {
                 unsafe { d.add(i).write_unaligned(*v as u32) };
             }
         }
         // An I64 slot is 8 bytes: an f32 there was half a value.
         DType::I64 => {
-            let d = dst.aligned_cast::<i64>();
+            let d = dst as *mut i64;
             for (i, v) in src[..n].iter().enumerate() {
                 unsafe { d.add(i).write_unaligned(*v as i64) };
             }
@@ -1680,13 +1684,13 @@ unsafe fn write_f32_as(dst: *mut u8, dtype: DType, src: &[f32], max_elems: usize
 unsafe fn read_as_f32(src: *const u8, dtype: DType, n: usize) -> Vec<f32> {
     match dtype {
         DType::I32 => (0..n)
-            .map(|i| unsafe { src.add(i * size_of::<i32>()).cast::<i32>().read_unaligned() } as f32)
+            .map(|i| unsafe { (src as *const i32).add(i).read_unaligned() } as f32)
             .collect(),
         DType::U32 => (0..n)
-            .map(|i| unsafe { src.add(i * size_of::<u32>()).cast::<u32>().read_unaligned() } as f32)
+            .map(|i| unsafe { (src as *const u32).add(i).read_unaligned() } as f32)
             .collect(),
         DType::I64 => (0..n)
-            .map(|i| unsafe { src.add(i * size_of::<i64>()).cast::<i64>().read_unaligned() } as f32)
+            .map(|i| unsafe { (src as *const i64).add(i).read_unaligned() } as f32)
             .collect(),
         _ => unsafe { read_typed_to_f32(src, dtype, n) },
     }

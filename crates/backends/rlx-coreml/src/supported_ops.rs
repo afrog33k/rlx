@@ -84,10 +84,6 @@ pub const SUPPORTED_OPS: &[rlx_ir::OpKind] = {
         ArgMin,
         Reverse,
         Fft,
-        // pocketfft-exact FFT: the CPU row kernel on the host (`host_exec`).
-        // Its elementwise replay (`LowerPocketFft`) needs IEEE-rounded
-        // `Binary`/`Fma`, which CoreML's compile does not keep.
-        FftPocketFft,
         LogMel,
         Sample,
         RngNormal,
@@ -112,11 +108,9 @@ pub const SUPPORTED_OPS: &[rlx_ir::OpKind] = {
         FakeQuantizeLSQBackwardX,
         FakeQuantizeLSQBackwardScale,
         RoundToFormat,
-        // MIL has no fused multiply-add, and `LowerFma`'s exact emulation is not
-        // exact under CoreML (its compile folds the error-free transforms — see
-        // `host_exec::is_host_node`), so an f32 `Fma` runs on the host with
-        // `f32::mul_add`. Non-f32 `Fma` keeps the MIL `mul` + `add`.
-        Fma,
+        // Not `Fma`: MIL has no fused multiply-add (`lower_fma` is mul + add, two
+        // roundings), so the legalizer's `LowerFma` supplies the exact f32
+        // emulation instead (bit-identical to a hardware FMA on ANE, measured).
         ElementwiseRegion,
         TransformRegion,
         BatchElementwiseRegion,

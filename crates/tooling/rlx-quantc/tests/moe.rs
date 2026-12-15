@@ -25,8 +25,8 @@ fn rand(n: usize, seed: u64, scale: f32) -> Vec<f32> {
 
 /// `RLX_TEST_DEVICE=metal` (with `--features metal`) runs on Metal.
 fn dev() -> Device {
-    match rlx_ir::env::var("RLX_TEST_DEVICE").as_deref() {
-        Some("metal") => Device::Metal,
+    match std::env::var("RLX_TEST_DEVICE").as_deref() {
+        Ok("metal") => Device::Metal,
         _ => Device::Cpu,
     }
 }

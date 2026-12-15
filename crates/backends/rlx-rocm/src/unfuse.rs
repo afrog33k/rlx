@@ -44,6 +44,10 @@ impl DecomposePolicy for RocmPolicy {
     fn promote_attention_backward(&self) -> bool {
         true
     }
+
+    fn attention_accepts_rank3(&self) -> bool {
+        !rlx_ir::env::flag("RLX_ROCM_NO_RANK3_ATTN")
+    }
 }
 
 pub fn unfuse(graph: Graph) -> Graph {

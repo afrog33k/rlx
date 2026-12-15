@@ -10,6 +10,10 @@
 // IQ-family schemes (12..=18) read grid tables from `iq_lut`. Same
 // concatenated layout as the Metal kernel — see IQ_GRID_OFF_* constants.
 
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP_DEVICE_COMPILE__)
+#include <cuda_fp16.h>
+#endif
+
 static __constant__ int kvalues_iq4nl_lut_d[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
@@ -79,21 +83,22 @@ static __device__ __forceinline__ unsigned int lut_u16(const unsigned char* lut,
     return (unsigned int)lut[off] | ((unsigned int)lut[off + 1u] << 8u);
 }
 
-extern "C" __global__ void dequant_gguf(
+// One GGUF block, thread `gid` of the slab at `w_byte_off`, decoded to f32 at
+// `dst_f32_off + gid * <block elems>`. The whole body of `dequant_gguf`; the two
+// entry points below share it.
+//
+// 64-bit arena offsets: a packed 27B (Bonsai Q1_0) arena exceeds 4 GB, so
+// a `unsigned int` byte offset overflows and the kernel reads/writes the
+// wrong slot (garbage logits). Matches the vulkan/wgpu >4 GiB u32-offset
+// fix. Host passes these as u64 (see gguf_gpu.rs).
+static __device__ __forceinline__ void dequant_gguf_block(
     float* arena,
-    // 64-bit arena offsets: a packed 27B (Bonsai Q1_0) arena exceeds 4 GB, so
-    // a `unsigned int` byte offset overflows and the kernel reads/writes the
-    // wrong slot (garbage logits). Matches the vulkan/wgpu >4 GiB u32-offset
-    // fix. Host passes these as u64 (see gguf_gpu.rs).
     unsigned long long w_byte_off,
     unsigned long long dst_f32_off,
     unsigned int scheme_id,
-    unsigned int num_blocks,
+    unsigned int gid,
     const unsigned char* iq_lut
 ) {
-    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= num_blocks) return;
-
     unsigned char* w_base = reinterpret_cast<unsigned char*>(arena) + w_byte_off;
 
     // ── 256-elem block schemes ──
@@ -849,4 +854,87 @@ extern "C" __global__ void dequant_gguf(
         }
         return;
     }
+}
+
+extern "C" __global__ void dequant_gguf(
+    float* arena,
+    unsigned long long w_byte_off,
+    unsigned long long dst_f32_off,
+    unsigned int scheme_id,
+    unsigned int num_blocks,
+    const unsigned char* iq_lut
+) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= num_blocks) return;
+    dequant_gguf_block(arena, w_byte_off, dst_f32_off, scheme_id, gid, iq_lut);
+}
+
+// The grouped (MoE) form: the expert is the f32 routing id at `id_f32_off`, read on the
+// device, and its slab starts at `w_byte_off + id * slab_stride_bytes`. A grouped step
+// launches it once per routed row with that row's id, so it needs no host copy of the ids
+// and records into a HIP graph.
+extern "C" __global__ void dequant_gguf_indexed(
+    float* arena,
+    unsigned long long w_byte_off,
+    unsigned long long slab_stride_bytes,
+    unsigned long long id_f32_off,
+    unsigned long long dst_f32_off,
+    unsigned int scheme_id,
+    unsigned int num_blocks,
+    const unsigned char* iq_lut
+) {
+    unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= num_blocks) return;
+    int expert = (int)arena[id_f32_off];
+    dequant_gguf_block(
+        arena,
+        w_byte_off + (unsigned long long)expert * slab_stride_bytes,
+        dst_f32_off,
+        scheme_id,
+        gid,
+        iq_lut
+    );
+}
+
+extern "C" __global__ void dequant_gguf_f32_to_f16(
+    float* arena,
+    unsigned long long src_f32_off,
+    unsigned long long dst_byte_off,
+    unsigned long long n_elems
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * (unsigned long long)blockDim.x + (unsigned long long)threadIdx.x;
+    unsigned long long base = idx * 4ull;
+    if (base >= n_elems) return;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP_DEVICE_COMPILE__)
+    _Float16* dst = reinterpret_cast<_Float16*>(reinterpret_cast<unsigned char*>(arena) + dst_byte_off);
+    if (base + 4ull <= n_elems && ((src_f32_off & 3ull) == 0ull)) {
+        float4 v = reinterpret_cast<const float4*>(arena + src_f32_off)[idx];
+        dst[base + 0ull] = (_Float16)v.x;
+        dst[base + 1ull] = (_Float16)v.y;
+        dst[base + 2ull] = (_Float16)v.z;
+        dst[base + 3ull] = (_Float16)v.w;
+    } else {
+        for (unsigned long long t = 0ull; t < 4ull && base + t < n_elems; ++t) {
+            dst[base + t] = (_Float16)arena[src_f32_off + base + t];
+        }
+    }
+#else
+    unsigned short* dst = reinterpret_cast<unsigned short*>(reinterpret_cast<unsigned char*>(arena) + dst_byte_off);
+    if (base + 4ull <= n_elems && ((src_f32_off & 3ull) == 0ull)) {
+        float4 v = reinterpret_cast<const float4*>(arena + src_f32_off)[idx];
+        __half h0 = __float2half_rn(v.x);
+        __half h1 = __float2half_rn(v.y);
+        __half h2 = __float2half_rn(v.z);
+        __half h3 = __float2half_rn(v.w);
+        dst[base + 0ull] = *reinterpret_cast<const unsigned short*>(&h0);
+        dst[base + 1ull] = *reinterpret_cast<const unsigned short*>(&h1);
+        dst[base + 2ull] = *reinterpret_cast<const unsigned short*>(&h2);
+        dst[base + 3ull] = *reinterpret_cast<const unsigned short*>(&h3);
+    } else {
+        for (unsigned long long t = 0ull; t < 4ull && base + t < n_elems; ++t) {
+            __half h = __float2half_rn(arena[src_f32_off + base + t]);
+            dst[base + t] = *reinterpret_cast<const unsigned short*>(&h);
+        }
+    }
+#endif
 }

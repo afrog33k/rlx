@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
-use rlx_ir::bytes::AlignedCast;
 
 /// Compile graph into thunk schedule.
 pub fn compile_thunks(graph: &Graph, arena: &Arena) -> ThunkSchedule {
@@ -485,7 +484,6 @@ pub fn compile_thunks_with_rng(
                     }
                 } else if matches!(op, BinaryOp::Add)
                     && node.shape.dtype() == rlx_ir::DType::F32
-                    && lhs_len == out_len
                     && rhs_len < out_len
                     && out_len % rhs_len == 0
                     && is_trailing_bias_broadcast(
@@ -507,11 +505,6 @@ pub fn compile_thunks_with_rng(
                     // `[bh, h, w, 1, w] + [bh, h, w, h, w]` has rhs_len divide
                     // out_len cleanly but is a mid-shape singleton, NOT a
                     // trailing broadcast.
-                    //
-                    // And only when the lhs is the output's own shape: BiasAdd
-                    // reads `src` as `out_len` contiguous values, so an lhs that
-                    // broadcasts too (`[1, T, 1, c] + [s, c]` → `[1, T, s, c]`)
-                    // was read past its end, silently.
                     Thunk::BiasAdd {
                         src: node_offset(arena, node.inputs[0]),
                         bias: node_offset(arena, node.inputs[1]),
@@ -900,7 +893,6 @@ pub fn compile_thunks_with_rng(
                 out_zp,
                 mult,
             } => compile_q_mat_mul(node, graph, arena, &matmul_fold, &rng_shared, rng),
-            Op::DynQuantMatMul { .. } => compile_dyn_quant_mat_mul(node, graph, arena),
             Op::QConv2d {
                 kernel_size,
                 stride,
@@ -1867,8 +1859,8 @@ pub fn compile_thunks_with_rng(
                     Arc::new(move |base: *mut u8| unsafe {
                         let out = sl_mut(dst, base, len);
                         if src != dst {
-                            let src_ptr = base.add(src).aligned_cast::<f32>();
-                            let dst_ptr = base.add(dst).aligned_cast::<f32>();
+                            let src_ptr = base.add(src) as *const f32;
+                            let dst_ptr = base.add(dst) as *mut f32;
                             if src_ptr != dst_ptr {
                                 std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, len);
                             }
@@ -2005,8 +1997,8 @@ pub fn compile_thunks_with_rng(
                         if src == dst || len == 0 {
                             return;
                         }
-                        let src_ptr = base.add(src).aligned_cast::<f32>();
-                        let dst_ptr = base.add(dst).aligned_cast::<f32>();
+                        let src_ptr = base.add(src) as *const f32;
+                        let dst_ptr = base.add(dst) as *mut f32;
                         if src_ptr == dst_ptr {
                             return;
                         }

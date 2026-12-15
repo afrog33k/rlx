@@ -33,21 +33,21 @@ use crate::device::{
 };
 use crate::host_staging::F32HostSlot;
 use crate::kernels::{
-    ada_layer_norm_backward_kernel, ada_layer_norm_kernel, argmax_kernel, attention_kernel,
-    attention_row_kernel, batch_elementwise_region_kernel, binary_kernel, compare_kernel,
-    concat_kernel, conv_transpose2d_kernel, conv1d_kernel, conv2d_kernel, conv3d_kernel,
-    copy_kernel, cumsum_backward_kernel, cumsum_kernel, dequant_matmul_kernel, dispatch_grid_1d,
-    dispatch_grid_prologue_nchw, elementwise_region_kernel, expand_kernel, fused_attn_kernel,
-    fused_binary_unary_kernel, fused_residual_ln_kernel, fused_residual_rms_norm_kernel,
-    gated_delta_net_kernel, gated_residual_backward_kernel, gated_residual_kernel,
-    gather_axis_kernel, gather_backward_kernel, gather_kernel, group_norm_kernel,
-    grouped_gemv_splitk_kernel, grouped_matmul_kernel, im2col_kernel, layer_norm2d_kernel,
-    layernorm_kernel, matmul_epilogue_kernel, matmul_kernel, matmul_wmma_kernel,
-    maxpool2d_backward_kernel, narrow_kernel, pool1d_kernel, pool2d_kernel, pool3d_kernel,
-    reduce_kernel, resize_nearest_2x_kernel, rms_norm_backward_kernel, rms_norm_bwd_zero_kernel,
-    rope_backward_kernel, rope_kernel, sample_kernel, scatter_add_acc_kernel,
-    scatter_add_zero_kernel, selective_scan_kernel, softmax_kernel, topk_kernel, transpose_kernel,
-    unary_kernel, where_kernel,
+    ada_layer_norm_backward_kernel, ada_layer_norm_kernel, argmax_kernel, attention_bwd_kernel,
+    attention_kernel, attention_row_kernel, batch_elementwise_region_kernel, binary_kernel,
+    compare_kernel, concat_kernel, conv_transpose2d_kernel, conv1d_kernel, conv2d_kernel,
+    conv3d_kernel, copy_kernel, cumsum_backward_kernel, cumsum_kernel, dequant_matmul_kernel,
+    dispatch_grid_1d, dispatch_grid_prologue_nchw, elementwise_region_kernel, expand_kernel,
+    fused_attn_kernel, fused_binary_unary_kernel, fused_residual_ln_kernel,
+    fused_residual_rms_norm_kernel, gated_delta_net_kernel, gated_residual_backward_kernel,
+    gated_residual_kernel, gather_axis_kernel, gather_backward_kernel, gather_kernel,
+    group_norm_kernel, grouped_gemv_splitk_kernel, grouped_matmul_kernel, im2col_kernel,
+    layer_norm2d_kernel, layernorm_kernel, matmul_epilogue_kernel, matmul_kernel,
+    matmul_wmma_kernel, maxpool2d_backward_kernel, narrow_kernel, pool1d_kernel, pool2d_kernel,
+    pool3d_kernel, reduce_kernel, resize_nearest_2x_kernel, rms_norm_backward_kernel,
+    rms_norm_bwd_zero_kernel, rope_backward_kernel, rope_kernel, sample_kernel,
+    scatter_add_acc_kernel, scatter_add_zero_kernel, selective_scan_kernel, softmax_kernel,
+    topk_kernel, transpose_kernel, unary_kernel, where_kernel,
 };
 
 mod compile;
@@ -63,6 +63,10 @@ mod step;
 pub(crate) use bwd_launch::*;
 pub(crate) use helpers::*;
 pub(crate) use step::*;
+
+pub(crate) fn gdn_on_device(_use_carry: bool, state_size: u32) -> bool {
+    !rlx_ir::env::flag("RLX_CUDA_GDN_HOST") && state_size <= rlx_cpu::gdn::GDN_MAX_STATE as u32
+}
 
 /// When kernels turn into PTX device code.
 ///
@@ -237,6 +241,8 @@ pub struct CudaExecutable {
     moe_resident_layers: Option<Vec<std::sync::Arc<[bool]>>>,
     /// Merged (union) residency mask, used when no per-layer table is set.
     moe_resident_merged: Option<std::sync::Arc<[bool]>>,
+    /// Cached device descriptor table `[src_row, dst_row, cap, kv_heads, is_swa]` for `feed_kv_slots`.
+    kv_slot_desc_cache: Option<(Vec<[u32; 5]>, cudarc::driver::CudaSlice<u32>)>,
 }
 
 impl CudaExecutable {
@@ -338,6 +344,19 @@ impl CudaExecutable {
             .insert(handle_name.to_string(), output_index);
     }
 
+    /// Prewarm and capture the CUDA graph without returning outputs.
+    pub fn prewarm_and_capture(&mut self, inputs: &[(&str, &[f32])]) -> bool {
+        if self.exec_mode != ExecMode::Graph || self.capture_disabled {
+            return false;
+        }
+        if self.captured_graph.is_some() {
+            return true;
+        }
+        let _ = self.run_read_outputs(inputs, Some(&[]));
+        let _ = self.run_read_outputs(inputs, Some(&[]));
+        self.captured_graph.is_some()
+    }
+
     /// Register a row feed for resident KV decode (mirrors rlx-vulkan).
     pub fn register_kv_row_feed(&mut self, handle_name: &str, output_index: usize) {
         self.kv_row_feeds
@@ -352,7 +371,7 @@ impl CudaExecutable {
         }
     }
 
-    /// In-arena f32 copy (element offsets into the unified arena buffer).
+    /// In-arena f32 copy (`memcpy_dtod_async` over u64 byte offsets so slots past 16 GiB do not wrap).
     fn copy_arena_f32_range(
         ctx: &Arc<CudaContext>,
         stream: &Arc<cudarc::driver::CudaStream>,
@@ -364,57 +383,59 @@ impl CudaExecutable {
         if n == 0 || src_off == dst_off {
             return;
         }
-        let kernel = copy_kernel(ctx);
-        let count = n as u32;
-        let src = src_off as u32;
-        let dst = dst_off as u32;
-        let (grid, block) = dispatch_grid_1d(count, 64);
-        let cfg = LaunchConfig {
-            grid_dim: (grid, 1, 1),
-            block_dim: (block, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut launcher = stream.launch_builder(&kernel.function);
-        launcher.arg(buffer).arg(&count).arg(&src).arg(&dst);
+        let _ = ctx.bind_to_thread();
+        let (base, _rec) = cudarc::driver::DevicePtr::device_ptr(&*buffer, stream);
+        let bytes = n * std::mem::size_of::<f32>();
         unsafe {
-            let _ = launcher.launch(cfg);
+            let _ = cudarc::driver::result::memcpy_dtod_async(
+                base + (dst_off * 4) as u64,
+                base + (src_off * 4) as u64,
+                bytes,
+                stream.cu_stream(),
+            );
         }
     }
 
     /// D2D copy of one KV row from a decode output into its resident handle input.
-    /// Syncs the stream so a subsequent bucket rollover read sees the new row.
+    /// Enqueued on `default_stream`, so CUDA stream order serializes it before
+    /// the next step without blocking the host thread.
     pub fn feed_kv_row(&mut self, src_row: usize, dst_row: usize, row_elems: usize) {
         if row_elems == 0 {
             return;
         }
-        let stream = self.ctx.default_stream();
-        let feeds: Vec<(String, usize)> = self
-            .kv_row_feeds
-            .iter()
-            .map(|(k, &v)| (k.clone(), v))
-            .collect();
-        for (name, out_idx) in &feeds {
+        let stream = self
+            .segment_stream
+            .clone()
+            .unwrap_or_else(|| self.ctx.default_stream());
+        let rel_src = src_row * row_elems;
+        let rel_dst = dst_row * row_elems;
+        let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(self.kv_row_feeds.len());
+        let mut newly_resident: Vec<String> = Vec::new();
+        for (name, &out_idx) in &self.kv_row_feeds {
             let Some(&in_id) = self.input_offsets.get(name.as_str()) else {
                 continue;
             };
-            if *out_idx >= self.graph.outputs.len() {
+            if out_idx >= self.graph.outputs.len() {
                 continue;
             }
-            let out_id = self.graph.outputs[*out_idx];
+            let out_id = self.graph.outputs[out_idx];
             if in_id == out_id {
                 continue;
             }
-            let base_out = self.arena.offset(out_id) / 4;
-            let base_in = self.arena.offset(in_id) / 4;
-            let rel_src = src_row * row_elems;
-            let rel_dst = dst_row * row_elems;
             let cap_in = self.arena.len_of(in_id) / 4;
             let cap_out = self.arena.len_of(out_id) / 4;
             if rel_src + row_elems > cap_out || rel_dst + row_elems > cap_in {
                 continue;
             }
-            let src_off = base_out + rel_src;
-            let dst_off = base_in + rel_dst;
+            pairs.push((
+                self.arena.offset(out_id) / 4 + rel_src,
+                self.arena.offset(in_id) / 4 + rel_dst,
+            ));
+            if !self.gpu_handle_resident.contains(name.as_str()) {
+                newly_resident.push(name.clone());
+            }
+        }
+        for (src_off, dst_off) in pairs {
             Self::copy_arena_f32_range(
                 &self.ctx,
                 &stream,
@@ -423,10 +444,233 @@ impl CudaExecutable {
                 dst_off,
                 row_elems,
             );
-            self.gpu_handle_resident.insert(name.clone());
-            self.gpu_handles.insert(name.clone(), Vec::new());
         }
-        let _ = stream.synchronize();
+        for name in newly_resident {
+            self.gpu_handle_resident.insert(name.clone());
+            self.gpu_handles.insert(name, Vec::new());
+        }
+    }
+
+    /// Async D2D copy of `[src_elem .. src_elem + elem_len]` from
+    /// `outputs[output_index]` into `[dst_elem .. dst_elem + elem_len]` of a
+    /// resident input handle `input_name`. Returns `false` if handles or
+    /// bounds are invalid.
+    pub fn copy_output_to_handle(
+        &mut self,
+        input_name: &str,
+        output_index: usize,
+        src_elem: usize,
+        dst_elem: usize,
+        elem_len: usize,
+    ) -> bool {
+        let Some(&in_id) = self.input_offsets.get(input_name) else {
+            return false;
+        };
+        let Some(&out_id) = self.graph.outputs.get(output_index) else {
+            return false;
+        };
+        if in_id == out_id || !self.arena.has(in_id) || !self.arena.has(out_id) {
+            return false;
+        }
+        if elem_len == 0 {
+            self.gpu_handle_resident.insert(input_name.to_string());
+            self.gpu_handles.insert(input_name.to_string(), Vec::new());
+            return true;
+        }
+        let cap_in = self.arena.len_of(in_id) / 4;
+        let cap_out = self.arena.len_of(out_id) / 4;
+        if src_elem + elem_len > cap_out || dst_elem + elem_len > cap_in {
+            return false;
+        }
+        let src_off = self.arena.offset(out_id) / 4 + src_elem;
+        let dst_off = self.arena.offset(in_id) / 4 + dst_elem;
+        let stream = self
+            .segment_stream
+            .clone()
+            .unwrap_or_else(|| self.ctx.default_stream());
+        Self::copy_arena_f32_range(
+            &self.ctx,
+            &stream,
+            self.arena.f32_buf_mut(),
+            src_off,
+            dst_off,
+            elem_len,
+        );
+        self.gpu_handle_resident.insert(input_name.to_string());
+        self.gpu_handles.insert(input_name.to_string(), Vec::new());
+        true
+    }
+
+    /// Batched D2D scatter of all KV slots across `n_tokens` in one kernel launch per
+    /// registered feed (`K_STATE` and `V_STATE`). Returns `false` if handles/bounds
+    /// cannot be satisfied cleanly so the caller can fall back to `feed_kv_row`.
+    pub fn feed_kv_slots(
+        &mut self,
+        slots5: &[[u32; 5]],
+        pos: usize,
+        n_tokens: usize,
+        row_elems: usize,
+    ) -> bool {
+        if n_tokens == 0 || row_elems == 0 {
+            return true;
+        }
+        if slots5.is_empty() || self.kv_row_feeds.is_empty() {
+            return false;
+        }
+        let mut pairs: Vec<(u64, u64)> = Vec::with_capacity(self.kv_row_feeds.len());
+        let mut newly_resident: Vec<String> = Vec::new();
+        for (name, &out_idx) in &self.kv_row_feeds {
+            let Some(&in_id) = self.input_offsets.get(name.as_str()) else {
+                return false;
+            };
+            if out_idx >= self.graph.outputs.len() {
+                return false;
+            }
+            let out_id = self.graph.outputs[out_idx];
+            if in_id == out_id {
+                return false;
+            }
+            let cap_in = self.arena.len_of(in_id) / 4;
+            let cap_out = self.arena.len_of(out_id) / 4;
+            for &[src_row, dst_row, cap, kv_heads, flags] in slots5 {
+                if cap == 0 || kv_heads == 0 {
+                    return false;
+                }
+                let max_srow = src_row as usize + n_tokens * kv_heads as usize;
+                if max_srow * row_elems > cap_out {
+                    return false;
+                }
+                let is_swa = (flags & 1) != 0;
+                let tok_maj = (flags & 2) != 0;
+                let max_p = if is_swa {
+                    cap as usize - 1
+                } else {
+                    pos + n_tokens - 1
+                };
+                let max_drow = if tok_maj {
+                    dst_row as usize + max_p * kv_heads as usize + (kv_heads as usize - 1)
+                } else {
+                    dst_row as usize + (kv_heads as usize - 1) * (cap as usize) + max_p
+                };
+                if (max_drow + 1) * row_elems > cap_in {
+                    return false;
+                }
+            }
+            pairs.push((
+                (self.arena.offset(out_id) / 4) as u64,
+                (self.arena.offset(in_id) / 4) as u64,
+            ));
+            if !self.gpu_handle_resident.contains(name.as_str()) {
+                newly_resident.push(name.clone());
+            }
+        }
+        let stream = self
+            .segment_stream
+            .clone()
+            .unwrap_or_else(|| self.ctx.default_stream());
+        let cache_hit = self
+            .kv_slot_desc_cache
+            .as_ref()
+            .is_some_and(|(cached, _)| cached.as_slice() == slots5);
+        if !cache_hit {
+            let mut flat = Vec::with_capacity(slots5.len() * 5);
+            for s in slots5 {
+                flat.extend_from_slice(s);
+            }
+            let Ok(mut dev) = stream.alloc_zeros::<u32>(flat.len()) else {
+                return false;
+            };
+            if stream.memcpy_htod(&flat, &mut dev).is_err() {
+                return false;
+            }
+            self.kv_slot_desc_cache = Some((slots5.to_vec(), dev));
+        }
+        let (_, desc_buf) = self.kv_slot_desc_cache.as_ref().unwrap();
+        let kernel = crate::kernels::copy_kv_slots_kernel(&self.ctx);
+        let n_slots_u32 = slots5.len() as u32;
+        let pos_u32 = pos as u32;
+        let n_tok_u32 = n_tokens as u32;
+        let row_u32 = row_elems as u32;
+        let cfg = LaunchConfig {
+            grid_dim: (n_slots_u32, n_tok_u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let arena_buf = self.arena.f32_buf_mut();
+        for (src_base_f32, dst_base_f32) in pairs {
+            let mut launcher = stream.launch_builder(&kernel.function);
+            launcher
+                .arg(&mut *arena_buf)
+                .arg(desc_buf)
+                .arg(&n_slots_u32)
+                .arg(&src_base_f32)
+                .arg(&dst_base_f32)
+                .arg(&pos_u32)
+                .arg(&n_tok_u32)
+                .arg(&row_u32);
+            unsafe {
+                if launcher.launch(cfg).is_err() {
+                    return false;
+                }
+            }
+        }
+        for name in newly_resident {
+            self.gpu_handle_resident.insert(name.clone());
+            self.gpu_handles.insert(name, Vec::new());
+        }
+        true
+    }
+
+    /// D2D copy named resident GPU handles from another `CudaExecutable` sharing the context,
+    /// avoiding any D2H+H2D round-trip when switching chunk shapes.
+    pub fn copy_gpu_handles_from(&mut self, src: &Self, names: &[&str]) -> bool {
+        if !Arc::ptr_eq(&self.ctx, &src.ctx) || names.is_empty() {
+            return false;
+        }
+        let mut copies: Vec<(usize, usize, usize)> = Vec::with_capacity(names.len());
+        for &name in names {
+            if !src.gpu_handle_resident.contains(name) {
+                return false;
+            }
+            let Some(&src_id) = src.input_offsets.get(name) else {
+                return false;
+            };
+            let Some(&dst_id) = self.input_offsets.get(name) else {
+                return false;
+            };
+            let src_bytes = src.arena.len_of(src_id);
+            let dst_bytes = self.arena.len_of(dst_id);
+            if src_bytes == 0 || src_bytes != dst_bytes {
+                return false;
+            }
+            copies.push((
+                src.arena.offset(src_id) / 4,
+                self.arena.offset(dst_id) / 4,
+                dst_bytes / 4,
+            ));
+        }
+        if let Some(ref src_stream) = src.segment_stream {
+            let _ = src_stream.synchronize();
+        }
+        let stream = self
+            .segment_stream
+            .clone()
+            .unwrap_or_else(|| self.ctx.default_stream());
+        for (src_off, dst_off, elems) in copies {
+            Self::copy_f32_dtod_between(
+                &stream,
+                src.arena.f32_buf(),
+                src_off,
+                self.arena.f32_buf_mut(),
+                dst_off,
+                elems,
+            );
+        }
+        for &name in names {
+            self.gpu_handle_resident.insert(name.to_string());
+            self.gpu_handles.insert(name.to_string(), Vec::new());
+        }
+        true
     }
 
     /// Read one row from a graph output without full-tensor D2H.
@@ -878,12 +1122,14 @@ impl CudaExecutable {
                 let dst_off = self.arena.offset(in_id) / 4;
                 let n_f32 = copy_bytes / 4;
                 if n_f32 > 0 && src_off != dst_off {
-                    let mut tmp = vec![0.0f32; n_f32];
-                    let src = self.arena.f32_buf().slice(src_off..src_off + n_f32);
-                    if stream.memcpy_dtoh(&src, &mut tmp).is_ok() {
-                        let mut dst = self.arena.f32_buf_mut().slice_mut(dst_off..dst_off + n_f32);
-                        let _ = stream.memcpy_htod(&tmp, &mut dst);
-                    }
+                    Self::copy_arena_f32_range(
+                        &self.ctx,
+                        stream,
+                        self.arena.f32_buf_mut(),
+                        src_off,
+                        dst_off,
+                        n_f32,
+                    );
                 }
             }
             self.gpu_handle_resident.insert(name.clone());
@@ -1062,6 +1308,10 @@ mod tests {
             o_batch_stride: qb,
             o_head_stride: qh,
             o_seq_stride: qs,
+            kv_group_size: 1,
+            k_prefix_off: 0,
+            v_prefix_off: 0,
+            kv_prefix_len: 0,
         };
         let (r, _) = step_offsets(&s);
         assert!(!r.contains(&9999), "causal mask must not consume mask_off");
@@ -1103,6 +1353,10 @@ mod tests {
             o_batch_stride: qb,
             o_head_stride: qh,
             o_seq_stride: qs,
+            kv_group_size: 1,
+            k_prefix_off: 0,
+            v_prefix_off: 0,
+            kv_prefix_len: 0,
         };
         let (r, _) = step_offsets(&s);
         assert!(r.contains(&9999));
@@ -1143,6 +1397,8 @@ mod tests {
                 in_off: 8,
                 out_off: 12,
                 op: 0,
+                row_elems: 0,
+                row_stride: 0,
             },
         ];
         let fused = fuse_elementwise_chains(schedule);
@@ -1185,6 +1441,8 @@ mod tests {
                 in_off: 8,
                 out_off: 12,
                 op: 0,
+                row_elems: 0,
+                row_stride: 0,
             },
             Step::Binary {
                 n: 4,
@@ -1217,6 +1475,8 @@ mod tests {
                 in_off: 8,
                 out_off: 16,
                 op: 0,
+                row_elems: 0,
+                row_stride: 0,
             },
         ];
         let fused = fuse_elementwise_chains(schedule);
@@ -1239,6 +1499,8 @@ mod tests {
                 in_off: 99,
                 out_off: 16,
                 op: 0,
+                row_elems: 0,
+                row_stride: 0,
             },
         ];
         let fused = fuse_elementwise_chains(schedule);
@@ -1261,6 +1523,8 @@ mod tests {
                 in_off: 8,
                 out_off: 12,
                 op: 0,
+                row_elems: 0,
+                row_stride: 0,
             },
             Step::Binary {
                 n: 4,
@@ -1274,6 +1538,8 @@ mod tests {
                 in_off: 24,
                 out_off: 28,
                 op: 9,
+                row_elems: 0,
+                row_stride: 0,
             },
         ];
         let fused = fuse_elementwise_chains(schedule);

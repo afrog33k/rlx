@@ -216,6 +216,11 @@ pub mod shared_weights;
 /// build/launch configuration for Metal kernel families.
 pub mod kernel_plan;
 
+/// Qwen4 Metal offline preparation: Apple8 legality (`<= 32 KiB` TG SMEM),
+/// pure-IR matching (`GdnLazyFused3`, `HcCollapse`, `HcCombineRmsNormMix`),
+/// and ICB lowering descriptors (`Wave M2U-3`).
+pub mod qwen4_prep;
+
 /// Whether a usable Metal device is present. `rlx-metal` is a Metal-only
 /// dependency (its consumers gate it to `cfg(all(target_vendor = "apple",
 /// not(target_os = "watchos")))` — every Apple platform with Metal: macOS,

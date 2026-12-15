@@ -16,11 +16,26 @@
 // in the CUDA/ROCm backends and unary.comp / unary.cl:
 //   100=f32->i8  101=f32->i16 102=f32->i32 103=f32->i64
 //   104=f32->u8  105=f32->u32 106=(x!=0)->bool
-//   107=packed i8 bytes->f32  108=packed u8 bytes->f32
 // float->int truncates toward zero and saturates to the dst range (matches
-// Rust `as`, i.e. rlx-cpu); NaN maps to 0. 107/108 read an I8 / U8 param, which
-// the backends upload as raw bytes (one per element) at its slot's start, so
-// `in_off` (f32 lanes) is a byte offset of `in_off * 4`.
+// Rust `as`, i.e. rlx-cpu); NaN maps to 0.
+
+__device__ __forceinline__ float rlx_unary_eval(float x, unsigned int op) {
+    if (op < 100u) {
+        return rlx_activation_apply(op, x);
+    }
+    switch (op) {
+        // f32 -> int: truncate toward zero, saturate to dst range, NaN -> 0.
+        case 100: return isnan(x) ? 0.0f : fminf(fmaxf(truncf(x), -128.0f), 127.0f);
+        case 101: return isnan(x) ? 0.0f : fminf(fmaxf(truncf(x), -32768.0f), 32767.0f);
+        case 102: return isnan(x) ? 0.0f : fminf(fmaxf(truncf(x), -2147483648.0f), 2147483647.0f);
+        case 103: return isnan(x) ? 0.0f : fminf(fmaxf(truncf(x), -9223372036854775808.0f), 9223372036854775807.0f);
+        case 104: return isnan(x) ? 0.0f : fminf(fmaxf(truncf(x), 0.0f), 255.0f);
+        case 105: return isnan(x) ? 0.0f : fminf(fmaxf(truncf(x), 0.0f), 4294967295.0f);
+        // -> Bool: x != 0 ? 1 : 0 (NaN is non-zero -> 1, matching Rust).
+        case 106: return (x != 0.0f) ? 1.0f : 0.0f;
+        default: return x;
+    }
+}
 
 extern "C" __global__ void unary(
     float* arena,
@@ -31,28 +46,23 @@ extern "C" __global__ void unary(
 ) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    if (op == 107u || op == 108u) {
-        const unsigned char b = ((const unsigned char*)arena)[(size_t)in_off * 4u + i];
-        arena[out_off + i] = op == 107u ? (float)(signed char)b : (float)b;
-        return;
-    }
-    float x = arena[in_off + i];
-    float y;
-    if (op < 100u) {
-        y = rlx_activation_apply(op, x);
-    } else {
-        switch (op) {
-            // f32 -> int: truncate toward zero, saturate to dst range, NaN -> 0.
-            case 100: y = isnan(x) ? 0.0f : fminf(fmaxf(truncf(x), -128.0f), 127.0f); break;
-            case 101: y = isnan(x) ? 0.0f : fminf(fmaxf(truncf(x), -32768.0f), 32767.0f); break;
-            case 102: y = isnan(x) ? 0.0f : fminf(fmaxf(truncf(x), -2147483648.0f), 2147483647.0f); break;
-            case 103: y = isnan(x) ? 0.0f : fminf(fmaxf(truncf(x), -9223372036854775808.0f), 9223372036854775807.0f); break;
-            case 104: y = isnan(x) ? 0.0f : fminf(fmaxf(truncf(x), 0.0f), 255.0f); break;
-            case 105: y = isnan(x) ? 0.0f : fminf(fmaxf(truncf(x), 0.0f), 4294967295.0f); break;
-            // -> Bool: x != 0 ? 1 : 0 (NaN is non-zero -> 1, matching Rust).
-            case 106: y = (x != 0.0f) ? 1.0f : 0.0f; break;
-            default: y = x;
-        }
-    }
-    arena[out_off + i] = y;
+    arena[out_off + i] = rlx_unary_eval(arena[in_off + i], op);
+}
+
+// Strided input view (`row_elems` contiguous elements every `row_stride`); writes
+// contiguous `n`-element output.
+extern "C" __global__ void unary_strided(
+    float* arena,
+    unsigned int n,
+    unsigned int row_elems,
+    unsigned int row_stride,
+    unsigned int in_off,
+    unsigned int out_off,
+    unsigned int op
+) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    unsigned int row = i / row_elems;
+    unsigned int col = i - row * row_elems;
+    arena[out_off + i] = rlx_unary_eval(arena[in_off + row * row_stride + col], op);
 }

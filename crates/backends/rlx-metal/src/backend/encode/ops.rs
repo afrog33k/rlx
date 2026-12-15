@@ -9,7 +9,6 @@
 #![allow(dead_code)]
 #![allow(clippy::too_many_arguments)]
 
-use rlx_ir::bytes::AlignedCast;
 use rlx_ir::{Graph, NodeId, Op};
 use std::collections::{HashMap, HashSet};
 
@@ -7558,8 +7557,7 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf_per_row(
         && n.is_multiple_of(8)
         && !rlx_ir::env::flag("RLX_METAL_Q4K_SG_DISABLE");
     let base = buffer.contents() as *const u8;
-    let idx_host =
-        unsafe { std::slice::from_raw_parts(base.add(expert_idx).aligned_cast::<f32>(), m) };
+    let idx_host = unsafe { std::slice::from_raw_parts(base.add(expert_idx) as *const f32, m) };
     for row in 0..m {
         let e = idx_host[row] as usize;
         debug_assert!(e < num_experts, "expert_idx[{row}]={e} >= {num_experts}");
@@ -7612,8 +7610,8 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf(
 
     let base = buffer.contents() as *const u8;
     unsafe {
-        let x_host = std::slice::from_raw_parts(base.add(input).aligned_cast::<f32>(), m * k_dim);
-        let idx_host = std::slice::from_raw_parts(base.add(expert_idx).aligned_cast::<f32>(), m);
+        let x_host = std::slice::from_raw_parts(base.add(input) as *const f32, m * k_dim);
+        let idx_host = std::slice::from_raw_parts(base.add(expert_idx) as *const f32, m);
         let (packed_in, original_pos, offsets) =
             rlx_cpu::gguf_matmul::grouped_moe_sort_plan(x_host, idx_host, m, k_dim, num_experts);
 
@@ -7623,7 +7621,7 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf(
 
         std::ptr::copy_nonoverlapping(
             packed_in.as_ptr(),
-            base.add(pack_in_off).aligned_cast::<f32>().cast_mut(),
+            base.add(pack_in_off) as *mut f32,
             packed_in.len(),
         );
 
@@ -7766,8 +7764,7 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf(
         cmd_buf.commit();
         cmd_buf.wait_until_completed();
 
-        let pack_out_host =
-            std::slice::from_raw_parts(base.add(pack_out_off).aligned_cast::<f32>(), m * n);
+        let pack_out_host = std::slice::from_raw_parts(base.add(pack_out_off) as *const f32, m * n);
         let mut out_host = vec![0f32; m * n];
         rlx_cpu::gguf_matmul::grouped_moe_unpermute_out(
             pack_out_host,
@@ -7776,11 +7773,7 @@ pub(crate) fn encode_dequant_grouped_matmul_gguf(
             m,
             n,
         );
-        std::ptr::copy_nonoverlapping(
-            out_host.as_ptr(),
-            base.add(dst).aligned_cast::<f32>().cast_mut(),
-            out_host.len(),
-        );
+        std::ptr::copy_nonoverlapping(out_host.as_ptr(), base.add(dst) as *mut f32, out_host.len());
     }
 }
 
@@ -7906,6 +7899,102 @@ pub(crate) fn encode_gated_delta_net(
             },
         );
     }
+}
+
+pub(crate) fn encode_qwen4_gdn_lazy_fused3(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    arena: &crate::mtl::Buffer,
+    args: &crate::qwen4_prep::Qwen4GdnFused3Args,
+) {
+    enc.set_compute_pipeline_state(&k.qwen4_gdn_lazy_fused3);
+    enc.set_buffer(0, Some(arena), 0);
+    enc.set_bytes(
+        1,
+        std::mem::size_of::<crate::qwen4_prep::Qwen4GdnFused3Args>() as u64,
+        args as *const _ as *const _,
+    );
+    let tiles_per_head = if args.seq <= 4 { 2u64 } else { 1u64 };
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: args.nv as u64 * tiles_per_head,
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_qwen4_hc_collapse(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    arena: &crate::mtl::Buffer,
+    wbuf: &crate::mtl::Buffer,
+    args: &crate::qwen4_prep::Qwen4HcCollapseArgs,
+    scheme_id: u32,
+) {
+    let pipe = if scheme_id == 2 {
+        &k.qwen4_hc_collapse_q6_k
+    } else {
+        &k.qwen4_hc_collapse_q8_0
+    };
+    enc.set_compute_pipeline_state(pipe);
+    enc.set_buffer(0, Some(arena), 0);
+    enc.set_bytes(
+        1,
+        std::mem::size_of::<crate::qwen4_prep::Qwen4HcCollapseArgs>() as u64,
+        args as *const _ as *const _,
+    );
+    enc.set_buffer(2, Some(wbuf), 0);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (args.d as u64).div_ceil(8),
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+}
+
+pub(crate) fn encode_qwen4_hc_combine_rms_norm_mix(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    arena: &crate::mtl::Buffer,
+    wbuf0: &crate::mtl::Buffer,
+    wbuf1: &crate::mtl::Buffer,
+    args: &crate::qwen4_prep::Qwen4HcCombineMixArgs,
+) {
+    enc.set_compute_pipeline_state(&k.qwen4_hc_combine_rms_norm_mix_q8_0);
+    enc.set_buffer(0, Some(arena), 0);
+    enc.set_bytes(
+        1,
+        std::mem::size_of::<crate::qwen4_prep::Qwen4HcCombineMixArgs>() as u64,
+        args as *const _ as *const _,
+    );
+    enc.set_buffer(2, Some(wbuf0), 0);
+    enc.set_buffer(3, Some(wbuf1), 0);
+    let total_n = (args.n0 + args.n1) as u64;
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: total_n.div_ceil(4),
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
 }
 
 /// Native MSL gated-delta-net backward. One thread per `(batch, head)`,
@@ -10087,6 +10176,102 @@ pub(crate) fn encode_elementwise_region(
             },
         );
     }
+}
+
+pub(crate) fn encode_qwen4_gdn_lazy_fused3(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    arena: &crate::mtl::Buffer,
+    args: &crate::qwen4_prep::Qwen4GdnFused3Args,
+) {
+    enc.set_compute_pipeline_state(&k.qwen4_gdn_lazy_fused3);
+    enc.set_buffer(0, Some(arena), 0);
+    enc.set_bytes(
+        1,
+        std::mem::size_of::<crate::qwen4_prep::Qwen4GdnFused3Args>() as u64,
+        args as *const _ as *const _,
+    );
+    let tiles_per_head = if args.seq <= 4 { 2u64 } else { 1u64 };
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: args.nv as u64 * tiles_per_head,
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_qwen4_hc_collapse(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    arena: &crate::mtl::Buffer,
+    wbuf: &crate::mtl::Buffer,
+    args: &crate::qwen4_prep::Qwen4HcCollapseArgs,
+    scheme_id: u32,
+) {
+    let pipe = if scheme_id == 2 {
+        &k.qwen4_hc_collapse_q6_k
+    } else {
+        &k.qwen4_hc_collapse_q8_0
+    };
+    enc.set_compute_pipeline_state(pipe);
+    enc.set_buffer(0, Some(arena), 0);
+    enc.set_bytes(
+        1,
+        std::mem::size_of::<crate::qwen4_prep::Qwen4HcCollapseArgs>() as u64,
+        args as *const _ as *const _,
+    );
+    enc.set_buffer(2, Some(wbuf), 0);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (args.d as u64).div_ceil(8),
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+}
+
+pub(crate) fn encode_qwen4_hc_combine_rms_norm_mix(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    arena: &crate::mtl::Buffer,
+    wbuf0: &crate::mtl::Buffer,
+    wbuf1: &crate::mtl::Buffer,
+    args: &crate::qwen4_prep::Qwen4HcCombineMixArgs,
+) {
+    enc.set_compute_pipeline_state(&k.qwen4_hc_combine_rms_norm_mix_q8_0);
+    enc.set_buffer(0, Some(arena), 0);
+    enc.set_bytes(
+        1,
+        std::mem::size_of::<crate::qwen4_prep::Qwen4HcCombineMixArgs>() as u64,
+        args as *const _ as *const _,
+    );
+    enc.set_buffer(2, Some(wbuf0), 0);
+    enc.set_buffer(3, Some(wbuf1), 0);
+    let total_n = (args.n0 + args.n1) as u64;
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: total_n.div_ceil(4),
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
 }
 
 pub(crate) fn encode_batch_elementwise_region(

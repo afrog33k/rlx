@@ -991,6 +991,54 @@ impl CompiledGraph {
         self.inner.feed_kv_row(src_row, dst_row, row_elems)
     }
 
+    /// Batched resident KV slot scatter across `[src_row, dst_row, cap, kv_heads, is_swa]`
+    /// descriptors. Returns false when unsupported.
+    pub fn feed_kv_slots(
+        &mut self,
+        slots5: &[[u32; 5]],
+        pos: usize,
+        n_tokens: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.inner.feed_kv_slots(slots5, pos, n_tokens, row_elems)
+    }
+
+    /// Copy a contiguous f32 slice `[src_elem .. src_elem + elem_len]` of graph
+    /// output `output_index` into `[dst_elem .. dst_elem + elem_len]` of a
+    /// resident GPU input handle `input_name` on device. Returns false when unsupported.
+    pub fn copy_output_to_handle(
+        &mut self,
+        input_name: &str,
+        output_index: usize,
+        src_elem: usize,
+        dst_elem: usize,
+        elem_len: usize,
+    ) -> bool {
+        self.inner
+            .copy_output_to_handle(input_name, output_index, src_elem, dst_elem, elem_len)
+    }
+
+    /// D2D copy named resident GPU handles from another compiled graph on the same backend.
+    pub fn copy_gpu_handles_from(&mut self, src: &CompiledGraph, names: &[&str]) -> bool {
+        if self.device != src.device {
+            return false;
+        }
+        self.inner.copy_gpu_handles_from(src.inner.as_ref(), names)
+    }
+
+    /// D2D copy slices of `src`'s outputs into resident GPU input handles of `self`.
+    pub fn copy_outputs_to_handles_from(
+        &mut self,
+        src: &CompiledGraph,
+        items: &[(&str, usize, usize, usize, usize)],
+    ) -> bool {
+        if self.device != src.device {
+            return false;
+        }
+        self.inner
+            .copy_outputs_to_handles_from(src.inner.as_ref(), items)
+    }
+
     /// Batch-major resident KV feed (`past[b, dst_row]` ← `new[b, 0]`).
     pub fn feed_kv_batch_major(
         &mut self,
@@ -1048,9 +1096,53 @@ impl CompiledGraph {
         )
     }
 
+    /// Bind raw bytes (`I8`/`U8` resident cache handles) to a graph input.
+    pub fn bind_gpu_handle_bytes(&mut self, name: &str, data: &[u8]) -> bool {
+        let ok = self.inner.bind_gpu_handle_bytes(name, data);
+        if ok && let Some(io) = self.io.as_mut() {
+            io.mark_input_bound(name);
+        }
+        ok
+    }
+
+    /// Commit staged `int8` KV rows + `f16` scales across QSA layers on device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_kv_q8_batch(
+        &mut self,
+        items: &[(usize, &str, &str, &str, &str)],
+        pos: usize,
+        commit: usize,
+        s: usize,
+        kv_w: usize,
+        scale_b: usize,
+    ) -> bool {
+        self.inner
+            .commit_kv_q8_batch(items, pos, commit, s, kv_w, scale_b)
+    }
+
+    /// Commit pooled QSA blocks and update right-aligned `idx_tail` across QSA layers on device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_qsa_batch(
+        &mut self,
+        items: &[(usize, usize, &str, &str)],
+        pos: usize,
+        commit: usize,
+        s: usize,
+        r: usize,
+        hd_idx: usize,
+        sel_stride: usize,
+    ) -> bool {
+        self.inner
+            .commit_qsa_batch(items, pos, commit, s, r, hd_idx, sel_stride)
+    }
+
     /// Mark a graph input as device-resident without host staging.
     pub fn prepare_resident_gpu_handle(&mut self, name: &str) -> bool {
-        self.inner.prepare_resident_gpu_handle(name)
+        let ok = self.inner.prepare_resident_gpu_handle(name);
+        if ok && let Some(io) = self.io.as_mut() {
+            io.mark_input_bound(name);
+        }
+        ok
     }
 
     /// Upload bound (non-resident) GPU handle mirrors into the arena.

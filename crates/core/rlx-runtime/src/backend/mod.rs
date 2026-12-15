@@ -656,6 +656,46 @@ pub trait ExecutableGraph: Send {
         false
     }
 
+    /// Batched resident KV slot scatter across `[src_row, dst_row, cap, kv_heads, is_swa]`
+    /// descriptors. Default: unsupported (`false`, caller falls back to `feed_kv_row`).
+    fn feed_kv_slots(
+        &mut self,
+        _slots5: &[[u32; 5]],
+        _pos: usize,
+        _n_tokens: usize,
+        _row_elems: usize,
+    ) -> bool {
+        false
+    }
+
+    /// Copy a contiguous f32 slice `[src_elem .. src_elem + elem_len]` of graph
+    /// output `output_index` into `[dst_elem .. dst_elem + elem_len]` of a
+    /// resident GPU input handle `input_name` on device. Default: unsupported (`false`).
+    fn copy_output_to_handle(
+        &mut self,
+        _input_name: &str,
+        _output_index: usize,
+        _src_elem: usize,
+        _dst_elem: usize,
+        _elem_len: usize,
+    ) -> bool {
+        false
+    }
+
+    /// D2D copy named resident/bound GPU handles from another executable on the same backend.
+    fn copy_gpu_handles_from(&mut self, _src: &dyn ExecutableGraph, _names: &[&str]) -> bool {
+        false
+    }
+
+    /// D2D copy slices of `src`'s outputs into resident GPU input handles of `self`.
+    fn copy_outputs_to_handles_from(
+        &mut self,
+        _src: &dyn ExecutableGraph,
+        _items: &[(&str, usize, usize, usize, usize)],
+    ) -> bool {
+        false
+    }
+
     /// Batch-major resident KV: `new` is `[B,1,row_elems]`, past is
     /// `[B,seq_cap,row_elems]`. Writes each batch's new row into
     /// `past[b, dst_row, :]`. Default falls back to contiguous `feed_kv_row`
@@ -702,6 +742,40 @@ pub trait ExecutableGraph: Send {
         row_elems: usize,
     ) -> bool {
         let _ = (src_row, src_seq_cap, dst_rows, dst_seq_cap, row_elems);
+        false
+    }
+
+    /// Bind raw bytes (`I8`/`U8` resident cache handles) to a graph input.
+    fn bind_gpu_handle_bytes(&mut self, _name: &str, _data: &[u8]) -> bool {
+        false
+    }
+
+    /// Commit staged `int8` KV rows + `f16` scales across QSA layers on device.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_kv_q8_batch(
+        &mut self,
+        _items: &[(usize, &str, &str, &str, &str)],
+        _pos: usize,
+        _commit: usize,
+        _s: usize,
+        _kv_w: usize,
+        _scale_b: usize,
+    ) -> bool {
+        false
+    }
+
+    /// Commit pooled QSA blocks and update right-aligned `idx_tail` across QSA layers on device.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_qsa_batch(
+        &mut self,
+        _items: &[(usize, usize, &str, &str)],
+        _pos: usize,
+        _commit: usize,
+        _s: usize,
+        _r: usize,
+        _hd_idx: usize,
+        _sel_stride: usize,
+    ) -> bool {
         false
     }
 
@@ -791,6 +865,19 @@ pub trait ExecutableGraph: Send {
     /// CUDA-only: immutable access for device KV seeding. Default `None`.
     #[cfg(feature = "cuda")]
     fn cuda_executable_for_kv_seed_ref(&self) -> Option<&rlx_cuda::backend::CudaExecutable> {
+        None
+    }
+
+    /// ROCm-only: mutable access for device KV handle copy. Default `None`.
+    #[cfg(feature = "rocm")]
+    fn rocm_executable_for_kv_seed(&mut self) -> Option<&mut rlx_rocm::backend::RocmExecutable> {
+        let _ = self;
+        None
+    }
+
+    /// ROCm-only: immutable access for device KV handle copy. Default `None`.
+    #[cfg(feature = "rocm")]
+    fn rocm_executable_for_kv_seed_ref(&self) -> Option<&rlx_rocm::backend::RocmExecutable> {
         None
     }
 

@@ -14,7 +14,6 @@
 use crate::device::{OneApiDevice, oneapi_device};
 use rlx_compile::memory::MemoryPlan;
 use rlx_ir::NodeId;
-use rlx_ir::bytes::AlignedCast;
 use std::collections::HashMap;
 
 pub struct Arena {
@@ -79,7 +78,7 @@ impl Arena {
         let cap = self.lens.get(&id).copied().unwrap_or(0) / 4;
         let n = data.len().min(cap);
         unsafe {
-            let dst = self.base.cast::<u8>().add(off).aligned_cast::<f32>();
+            let dst = (self.base as *mut u8).add(off) as *mut f32;
             std::ptr::copy_nonoverlapping(data.as_ptr(), dst, n);
         }
     }
@@ -103,7 +102,7 @@ impl Arena {
         let n = n.min(cap);
         let mut out = vec![0.0f32; n];
         unsafe {
-            let src = self.base.cast::<u8>().add(off).aligned_cast::<f32>();
+            let src = (self.base as *const u8).add(off) as *const f32;
             std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n);
         }
         out

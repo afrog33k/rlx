@@ -12,15 +12,15 @@ use crate::device::{
 };
 use crate::host_staging::F32HostSlot;
 use crate::kernels::{
-    ada_layer_norm_backward_kernel, ada_layer_norm_kernel, argmax_kernel, attention_kernel,
-    attention_row_kernel, batch_elementwise_region_kernel, binary_kernel, compare_kernel,
-    concat_kernel, conv_transpose2d_kernel, conv1d_kernel, conv2d_kernel, conv3d_kernel,
-    copy_kernel, cumsum_backward_kernel, cumsum_kernel, dequant_matmul_kernel, dispatch_grid_1d,
-    dispatch_grid_prologue_nchw, elementwise_region_kernel, expand_kernel, fused_attn_kernel,
-    fused_binary_unary_kernel, fused_residual_ln_kernel, fused_residual_rms_norm_kernel,
-    gated_delta_net_kernel, gated_residual_backward_kernel, gated_residual_kernel,
-    gather_axis_kernel, gather_backward_kernel, gather_kernel, group_norm_kernel,
-    grouped_matmul_kernel, im2col_kernel, layer_norm2d_kernel, layernorm_kernel,
+    ada_layer_norm_backward_kernel, ada_layer_norm_kernel, argmax_kernel, attention_bwd_kernel,
+    attention_kernel, attention_row_kernel, batch_elementwise_region_kernel, binary_kernel,
+    compare_kernel, concat_kernel, conv_transpose2d_kernel, conv1d_kernel, conv2d_kernel,
+    conv3d_kernel, copy_kernel, cumsum_backward_kernel, cumsum_kernel, dequant_matmul_kernel,
+    dispatch_grid_1d, dispatch_grid_prologue_nchw, elementwise_region_kernel, expand_kernel,
+    fused_attn_kernel, fused_binary_unary_kernel, fused_residual_ln_kernel,
+    fused_residual_rms_norm_kernel, gated_delta_net_kernel, gated_residual_backward_kernel,
+    gated_residual_kernel, gather_axis_kernel, gather_backward_kernel, gather_kernel,
+    group_norm_kernel, grouped_matmul_kernel, im2col_kernel, layer_norm2d_kernel, layernorm_kernel,
     matmul_epilogue_kernel, matmul_kernel, matmul_wmma_kernel, maxpool2d_backward_kernel,
     narrow_kernel, pool1d_kernel, pool2d_kernel, pool3d_kernel, reduce_kernel,
     resize_nearest_2x_kernel, rms_norm_backward_kernel, rms_norm_bwd_zero_kernel,
@@ -101,7 +101,6 @@ impl CudaExecutable {
 
         let dequant_scratch = crate::gguf_gpu::dequant_gguf_scratch_bytes(&graph);
         let gn_stats_scratch = group_norm_stats_bytes(&graph);
-        let attn_bwd_stats_scratch = attention_bwd_stats_bytes(&graph);
         // Native `Op::FusedAttentionBlock`: per-block packed-QKV + attn scratch
         // (the projections are GEMMs into these buffers, read by the
         // `fused_attn_block` kernel). Empty when every FAB was decomposed.
@@ -118,10 +117,55 @@ impl CudaExecutable {
         let mut shared_skip_upload: std::collections::HashSet<rlx_ir::NodeId> =
             std::collections::HashSet::new();
         let mut shared_snapshot: Option<crate::vmem::RegionSnapshot> = None;
+        let mut vmem_params_high = false;
         if crate::vmem::enabled() {
+            let mut total_param_bytes = 0usize;
+            for node in graph.nodes() {
+                if matches!(node.op, Op::Param { .. }) {
+                    total_param_bytes += node
+                        .shape
+                        .size_bytes()
+                        .unwrap_or_else(|| node.shape.num_elements().unwrap_or(0) * 4);
+                }
+            }
+            // Past 12 GiB of params, placing shared params in front of private
+            // activations risks pushing 32-bit-indexed activations past 16 GiB.
+            // Share only u64-addressed GGUF weights (`>= 1 MiB`) and map them
+            // ABOVE the private low arena (`params_high = true`).
+            let existing_committed =
+                crate::vmem::with_region(ctx.cu_device(), crate::vmem::scope(), |region| {
+                    region.snapshot().committed
+                })
+                .unwrap_or(0);
+            let high_gguf =
+                if existing_committed.saturating_add(total_param_bytes) > (12usize << 30) {
+                    vmem_params_high = true;
+                    Some(crate::arena::gguf_weight_params(&graph, 1 << 20))
+                } else {
+                    None
+                };
+            let mut carried_gdn_states: std::collections::HashSet<rlx_ir::NodeId> =
+                std::collections::HashSet::new();
+            for node in graph.nodes() {
+                if let Op::GatedDeltaNet {
+                    carry_state: true, ..
+                } = &node.op
+                    && let Some(&state_id) = node.inputs.get(5)
+                {
+                    carried_gdn_states.insert(state_id);
+                }
+            }
             let mut params: Vec<(rlx_ir::NodeId, String, usize)> = Vec::new();
             for node in graph.nodes() {
                 if let Op::Param { name } = &node.op {
+                    if carried_gdn_states.contains(&node.id) {
+                        continue;
+                    }
+                    if let Some(ref allow) = high_gguf
+                        && !allow.contains(&node.id)
+                    {
+                        continue;
+                    }
                     let bytes = node
                         .shape
                         .size_bytes()
@@ -232,13 +276,6 @@ impl CudaExecutable {
         } else {
             0
         };
-        let mut attn_bwd_stats_off = if attn_bwd_stats_scratch > 0 {
-            let aligned = plan.arena_size.div_ceil(16) * 16;
-            plan.arena_size = aligned + attn_bwd_stats_scratch;
-            aligned
-        } else {
-            0
-        };
 
         crate::arena::place_gguf_params_high(&mut plan, &graph, &hoisted, 16);
         if let Err((id, off, end, size)) = crate::arena::u32_reach_ok(&plan, &graph, &hoisted) {
@@ -260,6 +297,14 @@ impl CudaExecutable {
             );
         }
 
+        if vmem_params_high && plan.arena_size / 4 > u32::MAX as usize {
+            panic!(
+                "rlx-cuda: low activation+param arena is {:.3} GiB with shared GGUF weights above it, \
+                 past the 16 GiB a 32-bit f32 element index reaches.",
+                plan.arena_size as f64 / (1u64 << 30) as f64,
+            );
+        }
+
         if rlx_ir::env::flag("RLX_CUDA_ARENA_DEBUG") {
             eprintln!(
                 "[cuda-arena] plan.arena_size={:.3} GiB (dequant_scratch={:.3} GiB, fab_scratch={:.3} GiB, gdn_scratch={:.3} GiB)",
@@ -276,6 +321,7 @@ impl CudaExecutable {
                 snap,
                 &shared_param_offsets,
                 shared_skip_upload,
+                vmem_params_high,
             )
             .unwrap_or_else(|e| {
                 panic!("rlx-cuda: shared-param arena mapping failed ({e:?}); unset RLX_CUDA_SHARED_PARAMS")
@@ -300,9 +346,6 @@ impl CudaExecutable {
             }
             if gn_stats_scratch > 0 {
                 gn_stats_scratch_off += arena_act_base;
-            }
-            if attn_bwd_stats_scratch > 0 {
-                attn_bwd_stats_off += arena_act_base;
             }
         }
         let half_widen_scratch_f32 = elem_off_u32(half_widen_scratch_off + arena_act_base);
@@ -452,6 +495,7 @@ impl CudaExecutable {
             }
         }
 
+        let strided_plan = crate::strided_view::analyze(&graph);
         let mut schedule = Vec::new();
 
         // ── Static weight packs: which Concat steps may be run once ──────────
@@ -725,11 +769,7 @@ impl CudaExecutable {
                     // and need a real conversion via the unary kernel; the value
                     // is stored back as an f32 lane on the f32-uniform arena.
                     let src_dtype = graph.node(node.inputs[0]).shape.dtype();
-                    let lower = match crate::arena::packed_param_cast(&graph, node) {
-                        Some(op) => CastLower::Kernel(op),
-                        None => classify_cast(src_dtype, *to),
-                    };
-                    match lower {
+                    match classify_cast(src_dtype, *to) {
                         CastLower::Identity => {}
                         CastLower::Kernel(op) => {
                             schedule.push(Step::Unary {
@@ -737,6 +777,8 @@ impl CudaExecutable {
                                 in_off: elem_off_u32(arena.offset(node.inputs[0])),
                                 out_off: elem_off_u32(arena.offset(node.id)),
                                 op,
+                                row_elems: 0,
+                                row_stride: 0,
                             });
                         }
                         CastLower::Complex(mode) => {
@@ -1181,11 +1223,23 @@ impl CudaExecutable {
                     }
                 }
                 Op::Activation(act) => {
+                    let (in_off, row_elems, row_stride) =
+                        if let Some(sr) = strided_plan.unary_reads.get(&node.id) {
+                            (
+                                elem_off_u32(arena.offset(sr.parent_id)) + sr.elem_delta,
+                                sr.row_elems,
+                                sr.row_stride,
+                            )
+                        } else {
+                            (elem_off_u32(arena.offset(node.inputs[0])), 0, 0)
+                        };
                     schedule.push(Step::Unary {
                         n: elems,
-                        in_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        in_off,
                         out_off: elem_off_u32(arena.offset(node.id)),
                         op: activation_op_id(*act),
+                        row_elems,
+                        row_stride,
                     });
                 }
                 Op::Compare(cop) => {
@@ -1428,11 +1482,22 @@ impl CudaExecutable {
                         .map(|d| d.unwrap_static() as u32)
                         .product::<u32>()
                         .max(1);
+                    let (in_off, in_row_stride) = if stride == 1
+                        && let Some(sr) = strided_plan.softmax_reads.get(&node.id)
+                    {
+                        (
+                            elem_off_u32(arena.offset(sr.parent_id)) + sr.elem_delta,
+                            sr.in_row_stride,
+                        )
+                    } else {
+                        (elem_off_u32(arena.offset(in_id)), 0)
+                    };
                     schedule.push(Step::Softmax {
                         num_rows: outer * stride,
                         axis_len,
                         stride,
-                        in_off: elem_off_u32(arena.offset(in_id)),
+                        in_row_stride,
+                        in_off,
                         out_off: elem_off_u32(arena.offset(node.id)),
                     });
                 }
@@ -1528,10 +1593,22 @@ impl CudaExecutable {
                     } else {
                         gamma_id
                     };
+                    let (in_off, group_rows, group_stride) =
+                        if let Some(sr) = strided_plan.norm_reads.get(&node.id) {
+                            (
+                                elem_off_u32(arena.offset(sr.parent_id)) + sr.elem_delta,
+                                sr.group_rows,
+                                sr.group_stride,
+                            )
+                        } else {
+                            (elem_off_u32(arena.offset(in_id)), 0, 0)
+                        };
                     schedule.push(Step::LayerNorm {
                         outer,
                         inner,
-                        in_off: elem_off_u32(arena.offset(in_id)),
+                        group_rows,
+                        group_stride,
+                        in_off,
                         out_off: elem_off_u32(arena.offset(node.id)),
                         gamma_off: elem_off_u32(arena.offset(gamma_id)),
                         beta_off: elem_off_u32(arena.offset(beta_id)),
@@ -1840,6 +1917,9 @@ impl CudaExecutable {
                     });
                 }
                 Op::Narrow { axis, start, len } => {
+                    if strided_plan.elided_narrows.contains(&node.id) {
+                        continue;
+                    }
                     let in_id = node.inputs[0];
                     let in_dims = graph.node(in_id).shape.dims();
                     // A contiguous block the planner aliased into its input's
@@ -1939,8 +2019,10 @@ impl CudaExecutable {
                     });
                 }
                 Op::Expand { target_shape } => {
-                    if elide_expand.contains(&node.id) {
-                        continue; // folded into a BinaryBroadcast consumer
+                    if elide_expand.contains(&node.id)
+                        || strided_plan.elided_expands.contains(&node.id)
+                    {
+                        continue; // folded into a BinaryBroadcast or strided consumer
                     }
                     let in_id = node.inputs[0];
                     let in_shape = graph.node(in_id).shape.dims();
@@ -2008,6 +2090,9 @@ impl CudaExecutable {
                     });
                 }
                 Op::Concat { axis } => {
+                    if strided_plan.elided_concats.contains(&node.id) {
+                        continue;
+                    }
                     let sched_before = schedule.len();
                     // One Step::Concat per run of up to four inputs, copying
                     // their slices into the output at the right axis offsets.
@@ -2119,13 +2204,20 @@ impl CudaExecutable {
                     // Gemma 2 attention logit soft-cap (0 = disabled). Applied
                     // pre-mask in the kernel; matches rlx-cpu executor.rs.
                     let softcap_bits = attn_logit_softcap.unwrap_or(0.0).to_bits();
-                    let mask_shape = if matches!(mask_kind, MaskKind::Custom | MaskKind::Bias) {
-                        Some(graph.node(node.inputs[3]).shape.dims())
+                    let mask_node_id = if matches!(mask_kind, MaskKind::Custom | MaskKind::Bias) {
+                        Some(
+                            strided_plan
+                                .attn_mask_reads
+                                .get(&node.id)
+                                .copied()
+                                .unwrap_or(node.inputs[3]),
+                        )
                     } else {
                         None
                     };
+                    let mask_shape = mask_node_id.map(|id| graph.node(id).shape.dims());
                     let packed_parent = packed_bshd_attn.get(&node.id).copied();
-                    let st = if let Some((_, head_width)) = packed_parent {
+                    let mut st = if let Some((_, head_width)) = packed_parent {
                         let (qb, qh, qs) =
                             rlx_ir::packed_bshd_qkv_strides(head_width as usize, hd, seq_q);
                         let (ob, oh, os) =
@@ -2161,28 +2253,64 @@ impl CudaExecutable {
                             mask_shape,
                         )
                     };
-                    let (q_off, k_off, v_off) = if let Some((parent, head_width)) = packed_parent {
-                        let p = elem_off_u32(arena.offset(parent));
-                        (
-                            p,
-                            p.saturating_add(head_width),
-                            p.saturating_add(head_width * 2),
+                    let (q_off, mut k_off, mut v_off) =
+                        if let Some((parent, head_width)) = packed_parent {
+                            let p = elem_off_u32(arena.offset(parent));
+                            (
+                                p,
+                                p.saturating_add(head_width),
+                                p.saturating_add(head_width * 2),
+                            )
+                        } else {
+                            (
+                                elem_off_u32(arena.offset(q_id)),
+                                elem_off_u32(arena.offset(k_id)),
+                                elem_off_u32(arena.offset(v_id)),
+                            )
+                        };
+                    let mut kv_group_size = 1u32;
+                    let mut k_prefix_off = 0u32;
+                    let mut v_prefix_off = 0u32;
+                    let mut kv_prefix_len = 0u32;
+                    if packed_parent.is_none()
+                        && let (Some(kr), Some(vr)) = (
+                            strided_plan.attn_k_reads.get(&node.id),
+                            strided_plan.attn_v_reads.get(&node.id),
                         )
-                    } else {
-                        (
-                            elem_off_u32(arena.offset(q_id)),
-                            elem_off_u32(arena.offset(k_id)),
-                            elem_off_u32(arena.offset(v_id)),
-                        )
-                    };
+                    {
+                        kv_group_size = kr.kv_group_size;
+                        k_off = elem_off_u32(arena.offset(kr.src_id));
+                        v_off = elem_off_u32(arena.offset(vr.src_id));
+                        if let (Some((kp, kpl)), Some((vp, vpl))) = (kr.prefix, vr.prefix)
+                            && kpl == vpl
+                        {
+                            k_prefix_off = elem_off_u32(arena.offset(kp));
+                            v_prefix_off = elem_off_u32(arena.offset(vp));
+                            kv_prefix_len = kpl;
+                        }
+                        let (kb, kh, ks) = rlx_ir::strides_bshd(kr.in_heads, hd, seq_k);
+                        let (vb, vh, vs) = rlx_ir::strides_bshd(vr.in_heads, hd, seq_k);
+                        st.k_batch = kb;
+                        st.k_head = kh;
+                        st.k_seq = ks;
+                        st.v_batch = vb;
+                        st.v_head = vh;
+                        st.v_seq = vs;
+                    }
                     let (mask_kind_id, mask_off, window) = match mask_kind {
                         MaskKind::None => (0u32, 0u32, 0u32),
                         MaskKind::Causal => (1u32, 0u32, 0u32),
-                        MaskKind::Custom => {
-                            (2u32, elem_off_u32(arena.offset(node.inputs[3])), 0u32)
-                        }
+                        MaskKind::Custom => (
+                            2u32,
+                            elem_off_u32(arena.offset(mask_node_id.unwrap())),
+                            0u32,
+                        ),
                         MaskKind::SlidingWindow(w) => (3u32, 0u32, *w as u32),
-                        MaskKind::Bias => (4u32, elem_off_u32(arena.offset(node.inputs[3])), 0u32),
+                        MaskKind::Bias => (
+                            4u32,
+                            elem_off_u32(arena.offset(mask_node_id.unwrap())),
+                            0u32,
+                        ),
                     };
                     schedule.push(Step::Attention {
                         batch,
@@ -2215,6 +2343,10 @@ impl CudaExecutable {
                         o_batch_stride: st.o_batch,
                         o_head_stride: st.o_head,
                         o_seq_stride: st.o_seq,
+                        kv_group_size,
+                        k_prefix_off,
+                        v_prefix_off,
+                        kv_prefix_len,
                     });
                 }
                 Op::FusedAttentionBlock {
@@ -2335,19 +2467,27 @@ impl CudaExecutable {
                     if q_shape.len() != 4 {
                         panic!("rlx-cuda AttentionBackward: unfuse should have promoted to rank-4");
                     }
-                    // Small shapes take `attention_bwd_small`; every other
-                    // shape the tiled `attention_bwd_stats` + `attention_bwd_rows`
-                    // pair, which has no sequence-length bound and reads its
-                    // row statistics from the shared scratch planned above.
-                    let stats_off = if attention_bwd_is_small(
-                        q_shape[2].unwrap_static(),
-                        k_shape[2].unwrap_static(),
-                        *head_dim,
-                    ) {
-                        ATTN_BWD_NO_STATS
-                    } else {
-                        (attn_bwd_stats_off / 4) as u32
-                    };
+                    // `scores`/`dp` in attention_bwd.cu are fixed at
+                    // MAX_ATTN_SEQ; past that the kernel returns having written
+                    // nothing and the gradient comes back as exact zeros. A
+                    // silent zero gradient is far worse than a stop — training
+                    // proceeds and learns nothing from these tensors — so refuse
+                    // explicitly. head_dim is no longer bounded: its accumulator
+                    // is tiled at MAX_HEAD_DIM inside the kernel.
+                    const MAX_ATTN_SEQ: usize = 512;
+                    let seq_q_chk = q_shape[2].unwrap_static();
+                    let seq_k_chk = k_shape[2].unwrap_static();
+                    assert!(
+                        seq_q_chk <= MAX_ATTN_SEQ && seq_k_chk <= MAX_ATTN_SEQ,
+                        "{}: seq_q {} / seq_k {} exceed the backward kernel's \
+                         supported {}; it would silently produce zero gradients. \
+                         Decompose Op::AttentionBackward for this shape or extend \
+                         the kernel.",
+                        "rlx-cuda AttentionBackward",
+                        seq_q_chk,
+                        seq_k_chk,
+                        MAX_ATTN_SEQ
+                    );
                     let batch = q_shape[0].unwrap_static() as u32;
                     let heads = q_shape[1].unwrap_static() as u32;
                     let seq_q = q_shape[2].unwrap_static() as u32;
@@ -2384,7 +2524,6 @@ impl CudaExecutable {
                         scale_bits: scale.to_bits(),
                         window,
                         wrt: wrt_id,
-                        stats_off,
                     });
                 }
                 Op::Rope {
@@ -2536,16 +2675,54 @@ impl CudaExecutable {
                     let slab_bytes = (k as usize * n as usize) / block_elems * block_bytes;
                     let total_bytes = graph.node(w_id).shape.num_elements().unwrap();
                     let ne = (total_bytes / slab_bytes.max(1)) as u32;
+                    let ids_elems = graph.node(idx_id).shape.num_elements().unwrap() as u32;
+                    assert!(
+                        m > 0 && ids_elems.is_multiple_of(m),
+                        "rlx-cuda: DequantGroupedMatMul: {ids_elems} ids for {m} rows"
+                    );
+                    let n_used = ids_elems / m;
+                    let out_rows = out_dims[..out_dims.len() - 1]
+                        .iter()
+                        .map(|d| d.unwrap_static() as u32)
+                        .product::<u32>();
+                    assert_eq!(
+                        out_rows,
+                        m * n_used,
+                        "rlx-cuda: DequantGroupedMatMul output rows {out_rows} != {m} rows x \
+                         {n_used} used"
+                    );
+                    let (x_byte_off, x_row_div) =
+                        if let Some(xr) = strided_plan.grouped_gguf_x.get(&node.id) {
+                            (arena.offset(xr.src_id) as u64, xr.x_row_div)
+                        } else {
+                            (arena.offset(in_id) as u64, 1)
+                        };
+                    let (idx_byte_off, idx_width, idx_row_stride) =
+                        if let Some(ir) = strided_plan.grouped_gguf_idx.get(&node.id) {
+                            (
+                                arena.offset(ir.parent_id) as u64 + ir.byte_delta,
+                                ir.idx_width,
+                                ir.idx_row_stride,
+                            )
+                        } else {
+                            (arena.offset(idx_id) as u64, 1, 1)
+                        };
                     schedule.push(Step::DequantGroupedMatmulGguf {
                         m,
                         k,
                         n,
                         num_experts: ne,
+                        n_used,
                         scheme_id: crate::gguf_host::gguf_scheme_id(*scheme),
-                        x_byte_off: arena.offset(in_id) as u64,
+                        dtype_in: crate::kreg_hook::KREG_DT_F32,
+                        dtype_out: crate::kreg_hook::KREG_DT_F32,
+                        x_byte_off,
                         w_byte_off: arena.offset(w_id) as u64,
-                        idx_byte_off: arena.offset(idx_id) as u64,
+                        idx_byte_off,
                         out_byte_off: arena.offset(node.id) as u64,
+                        x_row_div,
+                        idx_width,
+                        idx_row_stride,
                     });
                 }
                 Op::DequantGroupedMatMulMlx { scheme } => {
@@ -2647,6 +2824,8 @@ impl CudaExecutable {
                             k,
                             n,
                             scheme_id: crate::gguf_host::gguf_scheme_id(*scheme),
+                            dtype_in: crate::kreg_hook::KREG_DT_F32,
+                            dtype_out: crate::kreg_hook::KREG_DT_F32,
                             x_byte_off: arena.offset(x_id) as u64,
                             w_byte_off: arena.offset(w_id) as u64,
                             out_byte_off: arena.offset(node.id) as u64,
@@ -3176,21 +3355,41 @@ impl CudaExecutable {
                             );
                         }
                     }
+                    let (batch, seq, heads) = (
+                        q_shape.dim(0).unwrap_static(),
+                        q_shape.dim(1).unwrap_static(),
+                        q_shape.dim(2).unwrap_static(),
+                    );
+                    let out_elems = batch * seq * heads * *state_size;
+                    let ckpt_elems = out_elems * *state_size;
+                    let save_checkpoints =
+                        *carry_state && node.shape.num_elements() == Some(out_elems + ckpt_elems);
+                    let (v_byte_off, v_row_stride) =
+                        if let Some(vr) = strided_plan.gdn_v_reads.get(&node.id) {
+                            (
+                                arena.offset(vr.parent_id) as u64 + vr.byte_delta,
+                                vr.v_row_stride,
+                            )
+                        } else {
+                            (arena.offset(node.inputs[2]) as u64, 0)
+                        };
                     schedule.push(Step::GatedDeltaNet {
                         q_byte_off: arena.offset(q_id) as u64,
                         k_byte_off: arena.offset(node.inputs[1]) as u64,
-                        v_byte_off: arena.offset(node.inputs[2]) as u64,
+                        v_byte_off,
                         g_byte_off: arena.offset(node.inputs[3]) as u64,
                         beta_byte_off: arena.offset(node.inputs[4]) as u64,
                         state_byte_off: state_off as u64,
                         dst_byte_off: arena.offset(node.id) as u64,
-                        batch: q_shape.dim(0).unwrap_static() as u32,
-                        seq: q_shape.dim(1).unwrap_static() as u32,
-                        heads: q_shape.dim(2).unwrap_static() as u32,
+                        batch: batch as u32,
+                        seq: seq as u32,
+                        heads: heads as u32,
                         state_size: *state_size as u32,
                         use_carry: *carry_state,
                         use_gpu,
                         gate_per_channel: *gate_per_channel,
+                        save_checkpoints,
+                        v_row_stride,
                     });
                 }
                 Op::Lstm {
@@ -3462,6 +3661,575 @@ impl CudaExecutable {
                     }
                 }
                 Op::Custom { name, attrs, .. } => match name.as_str() {
+                    "ink2.rms_norm" => {
+                        let rows = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let d = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let round_bf16 = i32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let has_w = node.inputs.len() >= 2;
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::RmsNorm {
+                                rows,
+                                d,
+                                eps,
+                                round_bf16,
+                                has_w,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.l2_clip" => {
+                        let rows = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let d = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let thr = f32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let round_bf16 = i32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let flags = u32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        let scale_rows = if attrs.len() >= 28 {
+                            i32::from_le_bytes(attrs[24..28].try_into().unwrap())
+                        } else {
+                            0
+                        };
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::L2Clip {
+                                rows,
+                                d,
+                                thr,
+                                eps,
+                                round_bf16,
+                                has_scale: (flags & 1) != 0,
+                                has_tau: (flags & 2) != 0,
+                                scale_rows,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.ar_mix" => {
+                        let n_src = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let d = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let res_scale = f32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let round_bf16 = i32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let has_norm = u32::from_le_bytes(attrs[20..24].try_into().unwrap()) != 0;
+                        let rows = if attrs.len() >= 28 {
+                            i32::from_le_bytes(attrs[24..28].try_into().unwrap())
+                        } else {
+                            1
+                        };
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::ArMix {
+                                n_src,
+                                d,
+                                eps,
+                                res_scale,
+                                round_bf16,
+                                has_norm,
+                                rows,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.sconv4_y" => {
+                        let c = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let heads = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let round_bf16 = i32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let flags = if attrs.len() >= 16 {
+                            u32::from_le_bytes(attrs[12..16].try_into().unwrap())
+                        } else if node.inputs.len() >= 4 {
+                            1u32
+                        } else {
+                            0u32
+                        };
+                        let has_dyn = (flags & 1) != 0;
+                        let has_res = (flags & 2) != 0;
+                        let round_post = ((flags >> 2) & 1) as i32;
+                        let rows = if attrs.len() >= 20 {
+                            i32::from_le_bytes(attrs[16..20].try_into().unwrap())
+                        } else {
+                            1
+                        };
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::Sconv4Y {
+                                c,
+                                heads,
+                                round_bf16,
+                                has_dyn,
+                                has_res,
+                                round_post,
+                                rows,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.sconv4_shift" => {
+                        let c = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::Sconv4Shift { c },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.sconv4_tail3" => {
+                        let c = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let seq = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::Sconv4Tail3 { c, seq },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.gather_row" => {
+                        let h = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::GatherRow { h },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.gqa_verify_attn" | "ink2.gqa_prompt_attn" => {
+                        let seq = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let heads = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let kv = i32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let hd = i32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let keys = i32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let d_rel = i32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        let qk_scale = f32::from_le_bytes(attrs[24..28].try_into().unwrap());
+                        let flags = u32::from_le_bytes(attrs[28..32].try_into().unwrap());
+                        crate::fused_ops_hook::prepare_verify_attn();
+                        let scratch_ptr = crate::fused_ops_hook::ensure_scratch(&ctx);
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::GqaVerifyAttn {
+                                seq,
+                                heads,
+                                kv,
+                                hd,
+                                keys,
+                                d_rel,
+                                qk_scale,
+                                round_probs: (flags & 1) != 0,
+                                round_out: (flags & 2) != 0,
+                                scratch_ptr,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.qkv_segmented" => {
+                        let n_q = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let n_r = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let n_g = i32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let k = i32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let rows = i32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::QkvSegmented {
+                                rows,
+                                k,
+                                n_q,
+                                n_r,
+                                n_g,
+                                round_bf16: 0,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.qkv_segmented5" => {
+                        let n_q = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let n_r = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let n_g = i32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let n_k = i32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let n_v = i32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let k = i32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        let rows = i32::from_le_bytes(attrs[24..28].try_into().unwrap());
+                        let round_bf16 = if attrs.len() >= 32 {
+                            i32::from_le_bytes(attrs[28..32].try_into().unwrap())
+                        } else {
+                            0
+                        };
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::QkvSegmented5 {
+                                rows,
+                                k,
+                                n_q,
+                                n_r,
+                                n_g,
+                                n_k,
+                                n_v,
+                                round_bf16,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.moe_ffn_prefill" => {
+                        let seq = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let h = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let inter = i32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let e = i32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let tk = i32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let wts_off = i32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        let is_q8 = i32::from_le_bytes(attrs[24..28].try_into().unwrap());
+                        let round_bf16 = i32::from_le_bytes(attrs[28..32].try_into().unwrap());
+                        let scale_mask = u32::from_le_bytes(attrs[32..36].try_into().unwrap());
+                        let gate_cap = f32::from_le_bytes(attrs[36..40].try_into().unwrap());
+                        let up_cap = f32::from_le_bytes(attrs[40..44].try_into().unwrap());
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::MoeFfnPrefill {
+                                seq,
+                                h,
+                                inter,
+                                e,
+                                tk,
+                                wts_off,
+                                is_q8,
+                                round_bf16,
+                                has_w13_s: (scale_mask & 1) != 0,
+                                has_w2_s: (scale_mask & 2) != 0,
+                                gate_cap,
+                                up_cap,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.softcap_swiglu" => {
+                        let rows = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let inter = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let gate_cap = f32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let up_cap = f32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let round_bf16 = i32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let has_scale = node.inputs.len() >= 3;
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::SoftcapSwiGlu {
+                                rows,
+                                inter,
+                                gate_cap,
+                                up_cap,
+                                round_bf16,
+                                has_scale,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.gate_pre" => {
+                        let d = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let round_bf16 = i32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let m_off = if attrs.len() >= 16 {
+                            i32::from_le_bytes(attrs[12..16].try_into().unwrap())
+                        } else {
+                            0
+                        };
+                        let rows = if attrs.len() >= 20 {
+                            i32::from_le_bytes(attrs[16..20].try_into().unwrap())
+                        } else {
+                            1
+                        };
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::GatePre {
+                                d,
+                                eps,
+                                round_bf16,
+                                m_off,
+                                rows,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.gate_post" => {
+                        let d = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::GatePost { d },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.moe_combine" => {
+                        let tk = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let h = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let wts_off = if attrs.len() >= 12 {
+                            i32::from_le_bytes(attrs[8..12].try_into().unwrap())
+                        } else {
+                            0
+                        };
+                        let rows = if attrs.len() >= 16 {
+                            i32::from_le_bytes(attrs[12..16].try_into().unwrap())
+                        } else {
+                            1
+                        };
+                        let has_scale = node.inputs.len() >= 4;
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::MoeCombine {
+                                tk,
+                                h,
+                                wts_off,
+                                has_scale,
+                                rows,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.f32_gemv_kn" => {
+                        let k = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let n = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let round_bf16 = i32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let scratch_ptr = crate::fused_ops_hook::ensure_scratch(&ctx);
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::F32GemvKn {
+                                k,
+                                n,
+                                round_bf16,
+                                scratch_ptr,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.f32_gemv_kn_p1" => {
+                        let k = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let n = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let rows = if attrs.len() >= 12 {
+                            i32::from_le_bytes(attrs[8..12].try_into().unwrap())
+                        } else {
+                            1
+                        };
+                        let scratch_ptr = crate::fused_ops_hook::ensure_scratch(&ctx);
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::F32GemvKnP1 {
+                                k,
+                                n,
+                                scratch_ptr,
+                                rows,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.ar_mix_4q" => {
+                        let d = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let res_scale = f32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let rows = if attrs.len() >= 16 {
+                            i32::from_le_bytes(attrs[12..16].try_into().unwrap())
+                        } else {
+                            1
+                        };
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::ArMix4Q {
+                                d,
+                                eps,
+                                res_scale,
+                                rows,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.gate_up_post" => {
+                        let d = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let r = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let m_off = if attrs.len() >= 12 {
+                            i32::from_le_bytes(attrs[8..12].try_into().unwrap())
+                        } else {
+                            0
+                        };
+                        let from_scratch = if attrs.len() >= 16 {
+                            i32::from_le_bytes(attrs[12..16].try_into().unwrap())
+                        } else {
+                            0
+                        };
+                        let round_bf16 = if attrs.len() >= 20 {
+                            i32::from_le_bytes(attrs[16..20].try_into().unwrap())
+                        } else {
+                            0
+                        };
+                        let rows = if attrs.len() >= 24 {
+                            i32::from_le_bytes(attrs[20..24].try_into().unwrap())
+                        } else {
+                            1
+                        };
+                        let scratch_ptr = crate::fused_ops_hook::ensure_scratch(&ctx);
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::GateUpPost {
+                                d,
+                                r,
+                                m_off,
+                                from_scratch,
+                                round_bf16,
+                                scratch_ptr,
+                                rows,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.moe_router" => {
+                        let k = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let e = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let tk = i32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let route_scale = f32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let rows = if attrs.len() >= 20 {
+                            i32::from_le_bytes(attrs[16..20].try_into().unwrap())
+                        } else {
+                            1
+                        };
+                        let scratch_ptr = crate::fused_ops_hook::ensure_scratch(&ctx);
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::MoeRouter {
+                                k,
+                                e,
+                                tk,
+                                route_scale,
+                                scratch_ptr,
+                                rows,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.argmax" => {
+                        let n = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let rows = if attrs.len() >= 8 {
+                            i32::from_le_bytes(attrs[4..8].try_into().unwrap())
+                        } else {
+                            1
+                        };
+                        let scratch_ptr = crate::fused_ops_hook::ensure_scratch(&ctx);
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::Argmax {
+                                n,
+                                scratch_ptr,
+                                rows,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.gqa_decode_attn" => {
+                        let hq = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let hkv = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let hd = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let ring_last_slot = i32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let bias_stride = i32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let rel_extent = i32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        let window = i32::from_le_bytes(attrs[24..28].try_into().unwrap());
+                        let qk_scale = f32::from_le_bytes(attrs[28..32].try_into().unwrap());
+                        let flags = u32::from_le_bytes(attrs[32..36].try_into().unwrap());
+                        let (scratch_ptr, scratch_bytes) =
+                            crate::gqa_attn_hook::ensure_scratch(&ctx, 32, hq, hd);
+                        schedule.push(Step::FusedGqaDecodeAttn {
+                            q_byte_off: arena.offset(node.inputs[0]) as u64,
+                            k_ring_byte_off: arena.offset(node.inputs[1]) as u64,
+                            v_ring_byte_off: arena.offset(node.inputs[2]) as u64,
+                            rel_tab_byte_off: arena.offset(node.inputs[3]) as u64,
+                            sink_byte_off: arena.offset(node.inputs[4]) as u64,
+                            gate_byte_off: arena.offset(node.inputs[5]) as u64,
+                            kv_len_byte_off: arena.offset(node.inputs[6]) as u64,
+                            out_byte_off: arena.offset(node.id) as u64,
+                            scratch_ptr,
+                            scratch_bytes,
+                            hq,
+                            hkv,
+                            hd,
+                            ring_last_slot,
+                            bias_stride,
+                            rel_extent,
+                            window,
+                            qk_scale,
+                            flags,
+                        });
+                    }
                     "llada2.group_limited_gate" => {
                         let sig_id = node.inputs[0];
                         let route_id = node.inputs[1];
@@ -3475,6 +4243,421 @@ impl CudaExecutable {
                             out_off: elem_off_u32(arena.offset(node.id)),
                             n_elems,
                             attrs: attr_buf,
+                        });
+                    }
+                    "rlx.causal_conv_residual" => {
+                        let t = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let c = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let k = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let heads = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let has_dyn = u32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let scale = f32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        let dyn_off = if has_dyn != 0 {
+                            elem_off_u32(arena.offset(node.inputs[2]))
+                        } else {
+                            0
+                        };
+                        schedule.push(Step::CausalConvResidual {
+                            xx_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            w_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            dyn_off,
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            t,
+                            c,
+                            k,
+                            heads,
+                            has_dyn,
+                            scale,
+                        });
+                    }
+                    "rlx.l2_row_clip" => {
+                        let rows = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let d = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let heads = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let has_scale = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let thr = f32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        let scale_off = if has_scale != 0 {
+                            elem_off_u32(arena.offset(node.inputs[1]))
+                        } else {
+                            0
+                        };
+                        schedule.push(Step::L2RowClip {
+                            x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            scale_off,
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            rows,
+                            d,
+                            heads,
+                            has_scale,
+                            thr,
+                            eps,
+                        });
+                    }
+                    "rlx.softcap_swiglu" => {
+                        let rows = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let inter = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let gate_cap = f32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let up_cap = f32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        schedule.push(Step::SoftcapSwiGlu {
+                            y_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            rows,
+                            inter,
+                            gate_cap,
+                            up_cap,
+                        });
+                    }
+                    "rlx.tanh_gate_blend" => {
+                        let n = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        schedule.push(Step::TanhGateBlend {
+                            cur_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            msg_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            forget_off: elem_off_u32(arena.offset(node.inputs[2])),
+                            gain_off: elem_off_u32(arena.offset(node.inputs[3])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            n,
+                        });
+                    }
+                    "rlx.qwen4_hc_grouped_rms_norm" => {
+                        let hc = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let d = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let total_elems =
+                            graph.node(node.inputs[0]).shape.num_elements().unwrap() as u32;
+                        let outer = total_elems / d.max(1);
+                        schedule.push(Step::Qwen4HcGroupedRmsNorm {
+                            x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            gamma_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            outer,
+                            hc,
+                            d,
+                            eps,
+                        });
+                    }
+                    "rlx.qwen4_hc_lo_silu" => {
+                        let inv_hc = f32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let n = node.shape.num_elements().unwrap() as u32;
+                        schedule.push(Step::Qwen4HcLoSilu {
+                            lo_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            n,
+                            inv_hc,
+                        });
+                    }
+                    "rlx.qwen4_hc_mix_collapse" => {
+                        let s = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let hc = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let d = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        schedule.push(Step::Qwen4HcMixCollapse {
+                            xn_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            gate_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            s,
+                            hc,
+                            d,
+                        });
+                    }
+                    "rlx.qwen4_hc_combine" => {
+                        let s = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let hc = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let d = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let inv_hc = f32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        schedule.push(Step::Qwen4HcCombine {
+                            res_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            y_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            inject_off: elem_off_u32(arena.offset(node.inputs[2])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            s,
+                            hc,
+                            d,
+                            inv_hc,
+                        });
+                    }
+                    "rlx.qwen4_swiglu2" => {
+                        let n = node.shape.num_elements().unwrap() as u32;
+                        schedule.push(Step::Qwen4SwiGlu2 {
+                            gate_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            up_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            n,
+                        });
+                    }
+                    "dflash.gqa_attn" => {
+                        let batch = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let block = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let past = i32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let nh = i32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let nkv = i32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let dh = i32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        let split_k = if attrs.len() >= 28 {
+                            i32::from_le_bytes(attrs[24..28].try_into().unwrap())
+                        } else {
+                            0
+                        };
+                        let rows = (batch.max(1) as usize)
+                            * (nh.max(1) as usize)
+                            * (block.max(1) as usize);
+                        let sk = if split_k >= 2 {
+                            split_k
+                        } else if past + block >= 256 {
+                            4
+                        } else {
+                            1
+                        };
+                        let _ = crate::fused_ops_hook::gqa_native_splitk_scratch_bytes(
+                            rows,
+                            dh.max(0) as usize,
+                            sk as usize,
+                        )
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "dflash.gqa_attn: native split-K {sk} of {rows} rows x dh {dh} \
+                                 does not fit scratch"
+                            )
+                        });
+                        let scratch_ptr = crate::fused_ops_hook::ensure_scratch(&ctx);
+                        schedule.push(Step::DflashGqaAttnSplitK {
+                            q_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            pk_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            pv_off: elem_off_u32(arena.offset(node.inputs[2])),
+                            bk_off: elem_off_u32(arena.offset(node.inputs[3])),
+                            bv_off: elem_off_u32(arena.offset(node.inputs[4])),
+                            mask_off: elem_off_u32(arena.offset(node.inputs[5])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            scratch_ptr,
+                            batch: batch.max(1) as u32,
+                            block: block.max(1) as u32,
+                            past: past.max(0) as u32,
+                            nh: nh.max(1) as u32,
+                            nkv: nkv.max(1) as u32,
+                            dh: dh.max(1) as u32,
+                            split_k: sk as u32,
+                        });
+                    }
+                    "rlx.qwen4_moe_combine" => {
+                        let s = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let top_k = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let d = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let (probs_off, probs_stride) =
+                            if let Some(pr) = strided_plan.moe_combine_probs.get(&node.id) {
+                                (
+                                    elem_off_u32(arena.offset(pr.parent_id)) + pr.elem_delta,
+                                    pr.stride,
+                                )
+                            } else {
+                                (elem_off_u32(arena.offset(node.inputs[1])), top_k)
+                            };
+                        let (sgate_off, sgate_stride) =
+                            if let Some(sr) = strided_plan.moe_combine_sgate.get(&node.id) {
+                                (
+                                    elem_off_u32(arena.offset(sr.parent_id)) + sr.elem_delta,
+                                    sr.stride,
+                                )
+                            } else {
+                                (elem_off_u32(arena.offset(node.inputs[3])), 1)
+                            };
+                        schedule.push(Step::Qwen4MoeCombine {
+                            down_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            probs_off,
+                            shared_off: elem_off_u32(arena.offset(node.inputs[2])),
+                            sgate_off,
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            s,
+                            top_k,
+                            d,
+                            probs_stride,
+                            sgate_stride,
+                        });
+                    }
+                    "rlx.qwen4_carried_conv1d" | "rlx.qwen4_carried_conv1d_shift" => {
+                        let seq = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let channels = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let k = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let dilation = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let flags = u32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let shift_off = if (flags & 2) != 0 && node.inputs.len() >= 4 {
+                            elem_off_u32(arena.offset(node.inputs[3]))
+                        } else {
+                            0
+                        };
+                        schedule.push(Step::Qwen4CarriedConv1d {
+                            x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            state_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            w_off: elem_off_u32(arena.offset(node.inputs[2])),
+                            shift_off,
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            seq,
+                            channels,
+                            k,
+                            dilation,
+                            flags,
+                        });
+                    }
+                    "rlx.qwen4_carried_conv1d_ring" => {
+                        let seq = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let channels = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let k = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let dilation = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let flags = u32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let ring_slots = u32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        schedule.push(Step::Qwen4CarriedConv1dRing {
+                            x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            conv_ring_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            w_off: elem_off_u32(arena.offset(node.inputs[2])),
+                            ctrl_off: elem_off_u32(arena.offset(node.inputs[3])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            seq,
+                            channels,
+                            k,
+                            dilation,
+                            flags,
+                            ring_slots,
+                        });
+                    }
+                    "rlx.qwen4_gdn_lazy" => {
+                        let state_size = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let gate_per_channel = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let ring_slots = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let q_id = node.inputs[0];
+                        let q_shape = &graph.node(q_id).shape;
+                        let batch = q_shape.dim(0).unwrap_static() as u32;
+                        let seq = q_shape.dim(1).unwrap_static() as u32;
+                        let heads = q_shape.dim(2).unwrap_static() as u32;
+                        let (v_byte_off, v_row_stride) =
+                            if let Some(vr) = strided_plan.gdn_v_reads.get(&node.id) {
+                                (
+                                    arena.offset(vr.parent_id) as u64 + vr.byte_delta,
+                                    vr.v_row_stride,
+                                )
+                            } else {
+                                (arena.offset(node.inputs[2]) as u64, heads * state_size)
+                            };
+                        schedule.push(Step::Qwen4GdnLazy {
+                            q_byte_off: arena.offset(q_id) as u64,
+                            k_byte_off: arena.offset(node.inputs[1]) as u64,
+                            v_byte_off,
+                            g_byte_off: arena.offset(node.inputs[3]) as u64,
+                            beta_byte_off: arena.offset(node.inputs[4]) as u64,
+                            state_byte_off: arena.offset(node.inputs[5]) as u64,
+                            ring_byte_off: arena.offset(node.inputs[6]) as u64,
+                            ctrl_byte_off: arena.offset(node.inputs[7]) as u64,
+                            dst_byte_off: arena.offset(node.id) as u64,
+                            batch,
+                            seq,
+                            heads,
+                            state_size,
+                            gate_per_channel,
+                            v_row_stride,
+                            ring_slots,
+                        });
+                    }
+                    "rlx.qwen4_gdn_prep" | "rlx.qwen4_gdn_prep_masked" => {
+                        let s = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let nk = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let nv = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let state = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let conv_dim = u32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        let has_pad = u32::from_le_bytes(attrs[24..28].try_into().unwrap());
+                        let pad_off = if has_pad != 0 && node.inputs.len() >= 6 {
+                            elem_off_u32(arena.offset(node.inputs[5]))
+                        } else {
+                            0
+                        };
+                        schedule.push(Step::Qwen4GdnPrep {
+                            conv_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            alpha_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            beta_off: elem_off_u32(arena.offset(node.inputs[2])),
+                            ssm_a_off: elem_off_u32(arena.offset(node.inputs[3])),
+                            dt_bias_off: elem_off_u32(arena.offset(node.inputs[4])),
+                            pad_off,
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            s,
+                            nk,
+                            nv,
+                            state,
+                            conv_dim,
+                            eps,
+                            has_pad,
+                        });
+                    }
+                    "rlx.qwen4_gdn_gated_rms_norm" => {
+                        let n = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let use_sigmoid = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let total = graph.node(node.inputs[0]).shape.num_elements().unwrap() as u32;
+                        let outer = total / n.max(1);
+                        schedule.push(Step::Qwen4GdnGatedRmsNorm {
+                            scan_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            z_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            gamma_off: elem_off_u32(arena.offset(node.inputs[2])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            outer,
+                            n,
+                            eps,
+                            use_sigmoid,
+                        });
+                    }
+                    "rlx.qwen4_per_head_rms_rope" => {
+                        let seq = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let heads = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let head_dim = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let rot_half = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let in_row_stride = u32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        let cos_id = node.inputs[2];
+                        let half = graph
+                            .node(cos_id)
+                            .shape
+                            .dims()
+                            .last()
+                            .map(|d| d.unwrap_static() as u32)
+                            .unwrap_or(head_dim / 2);
+                        schedule.push(Step::Qwen4PerHeadRmsRope {
+                            x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            gamma_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            cos_off: elem_off_u32(arena.offset(cos_id)),
+                            sin_off: elem_off_u32(arena.offset(node.inputs[3])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            seq,
+                            heads,
+                            head_dim,
+                            half,
+                            rot_half,
+                            in_row_stride,
+                            eps,
+                        });
+                    }
+                    "rlx.dflash_dyn_conv" => {
+                        let b = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let s = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let h = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let k = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let gsz = u32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let side = u32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        schedule.push(Step::DflashDynConv {
+                            x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            delta_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            base_off: elem_off_u32(arena.offset(node.inputs[2])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            b,
+                            s,
+                            h,
+                            k,
+                            gsz,
+                            side,
+                        });
+                    }
+                    "rlx.dflash_swiglu_split" => {
+                        let rows = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let inter = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        schedule.push(Step::DflashSwiGluSplit {
+                            gu_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            rows,
+                            inter,
                         });
                     }
                     "umap.knn" => {
@@ -5315,6 +6498,21 @@ impl CudaExecutable {
         let host_arena = vec![0.0f32; host_total];
 
         let _ = mark("staging", t);
+        let prewarm_stream = ctx.default_stream();
+        crate::kreg_hook::prewarm(&prewarm_stream);
+        if schedule.iter().any(|s| {
+            matches!(
+                s,
+                Step::Ink2FusedOp { .. } | Step::FusedGqaDecodeAttn { .. }
+            )
+        }) {
+            crate::fused_ops_hook::prewarm(&prewarm_stream);
+        }
+        prewarm_schedule_kernels(&ctx, &schedule);
+        if schedule.iter().any(|s| matches!(s, Step::Matmul { .. })) {
+            let _ = crate::device::cuda_blas();
+            let _ = crate::device::cuda_blas_lt_handle();
+        }
         if timing {
             eprintln!("[cuda-compile] TOTAL = {:.2?}", t0.elapsed());
         }
@@ -5368,6 +6566,7 @@ impl CudaExecutable {
             rng: std::sync::Arc::new(std::sync::RwLock::new(rng)),
             moe_resident_layers: None,
             moe_resident_merged: None,
+            kv_slot_desc_cache: None,
         }
     }
 
@@ -5444,37 +6643,225 @@ fn group_norm_stats_bytes(graph: &rlx_ir::Graph) -> usize {
         .unwrap_or(0)
 }
 
-/// Bytes of `(lse, δ)` row statistics the largest tiled attention backward
-/// needs: two f32 per (batch, head, query). Shared by all of them (they are
-/// serialized through the step write set).
-fn attention_bwd_stats_bytes(graph: &rlx_ir::Graph) -> usize {
-    graph
-        .nodes()
-        .iter()
-        .filter_map(|node| match node.op {
-            rlx_ir::Op::AttentionBackward { head_dim, .. } => {
-                let q = graph.node(node.inputs[0]).shape.dims();
-                let k = graph.node(node.inputs[1]).shape.dims();
-                if q.len() != 4 || k.len() != 4 {
-                    return None;
-                }
-                let (b, h, sq, sk) = (
-                    q[0].unwrap_static(),
-                    q[1].unwrap_static(),
-                    q[2].unwrap_static(),
-                    k[2].unwrap_static(),
-                );
-                (!attention_bwd_is_small(sq, sk, head_dim)).then_some(b * h * sq * 2 * 4)
-            }
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0)
-}
-
 /// Largest input (bytes) given pinned host staging; larger ones upload from
 /// the caller's slice.
 const PINNED_INPUT_MAX_BYTES: usize = 16 << 10;
 
 /// `GN_CHUNK` in `group_norm.cu`: elements of a group one block reduces.
 pub(crate) const GN_CHUNK: u32 = 8192;
+
+fn prewarm_schedule_kernels(ctx: &Arc<CudaContext>, schedule: &[Step]) {
+    use crate::kernels::*;
+    for step in schedule {
+        match step {
+            Step::Unary { row_stride, .. } if *row_stride != 0 => {
+                let _ = unary_strided_kernel(ctx);
+            }
+            Step::Softmax { in_row_stride, .. } if *in_row_stride != 0 => {
+                let _ = softmax_strided_kernel(ctx);
+            }
+            Step::LayerNorm { group_stride, .. } if *group_stride != 0 => {
+                let _ = layernorm_strided_kernel(ctx);
+            }
+            Step::Attention { kv_group_size, .. } if *kv_group_size > 1 => {
+                let _ = attention_warp_gqa_kernel(ctx);
+                let _ = attention_warp_split_gqa_kernel(ctx);
+            }
+            Step::GatedDeltaNet {
+                v_row_stride,
+                save_checkpoints,
+                use_gpu,
+                ..
+            } if *v_row_stride != 0 && *use_gpu => {
+                if *save_checkpoints {
+                    let _ = gated_delta_net_ckpt_strided_kernel(ctx);
+                } else {
+                    let _ = gated_delta_net_strided_kernel(ctx);
+                }
+            }
+            Step::DequantMatmulGguf {
+                m, k, n, scheme_id, ..
+            } => {
+                if *m > 1
+                    && crate::gguf_gpu::gguf_gemv_rows_supported(
+                        *scheme_id,
+                        *m as usize,
+                        *k as usize,
+                    )
+                {
+                    let _ = dequant_matmul_gguf_gemv_rows_kernel(ctx);
+                    match *scheme_id {
+                        1 => {
+                            let _ = dequant_matmul_gguf_gemv_rows_q5_k_kernel(ctx);
+                        }
+                        2 => {
+                            let _ = dequant_matmul_gguf_gemv_rows_q6_k_k256_kernel(ctx);
+                            let _ = dequant_matmul_gguf_gemv_rows_q6_k_tiled_kernel(ctx);
+                        }
+                        20 => {
+                            let _ = dequant_matmul_gguf_gemv_rows_q8_0_col_kernel(ctx);
+                            let _ = dequant_matmul_gguf_gemv_rows_q8_0_splitk_kernel(ctx);
+                            let _ = dequant_matmul_gguf_gemv_rows_q8_0_tiled_kernel(ctx);
+                            let _ = dequant_matmul_gguf_splitk_reduce_kernel(ctx);
+                        }
+                        _ => {}
+                    }
+                } else if *m == 1 && *scheme_id == 20 {
+                    let _ = dequant_matmul_gguf_gemv_q8_0_col_kernel(ctx);
+                    let _ = dequant_matmul_gguf_gemv_q8_0_splitk_kernel(ctx);
+                    let _ = dequant_matmul_gguf_splitk_reduce_kernel(ctx);
+                } else if *m == 1 && *scheme_id == 1 {
+                    let _ = dequant_matmul_gguf_gemv_q5_k_kernel(ctx);
+                }
+                let _ = n;
+            }
+            Step::DequantMatmulGgufMulti {
+                k,
+                scheme_id,
+                mode,
+                ns,
+                ..
+            } => {
+                if *mode == 1 {
+                    let _ = dequant_matmul_gguf_q8_0_col_swiglu_kernel(ctx);
+                } else {
+                    let total_n = ns[0] + ns[1] + ns[2];
+                    if *scheme_id == 20 && total_n <= 512 && (*k as usize).is_multiple_of(2048) {
+                        let _ = dequant_matmul_gguf_q8_0_col_multi_kernel(ctx);
+                    } else if *scheme_id == 20 {
+                        let _ = dequant_matmul_gguf_q8_0_multi_kernel(ctx);
+                    } else if *scheme_id == 1 {
+                        let _ = dequant_matmul_gguf_q5_k_multi_kernel(ctx);
+                        let _ = dequant_matmul_gguf_q5_k_multi_tiled_fast_kernel(ctx);
+                    }
+                }
+            }
+            Step::DequantMatmulGgufHcCollapse { scheme_id, .. } => {
+                if *scheme_id == 2 {
+                    let _ = dequant_matmul_gguf_hc_collapse_q6_k_k256_kernel(ctx);
+                    let _ = dequant_matmul_gguf_hc_collapse_q6_k_k256_tiled_fast_kernel(ctx);
+                } else if *scheme_id == 20 {
+                    let _ = dequant_matmul_gguf_hc_collapse_q8_0_k256_kernel(ctx);
+                }
+            }
+            Step::DequantGroupedSwiGluGguf { m, .. } => {
+                let _ = dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_strided_kernel(ctx);
+                if *m > 8 && *m <= 128 {
+                    let _ = moe_dedup_bucket_kernel(ctx);
+                    let _ = dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_dedup_kernel(ctx);
+                }
+            }
+            Step::DequantGroupedSwiGluRideQ8Gguf { m, .. } => {
+                if *m > 8 && *m <= 128 {
+                    let _ = moe_dedup_bucket_kernel(ctx);
+                    let _ =
+                        dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_ride_q8_dedup_kernel(ctx);
+                } else {
+                    let _ = dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_ride_q8_strided_kernel(
+                        ctx,
+                    );
+                }
+            }
+            Step::DequantGroupedMoeCombineGguf { .. } => {
+                let _ = dequant_grouped_matmul_gguf_routed_q4_k_k512_combine_kernel(ctx);
+            }
+            Step::DequantGroupedMoeCombineRideQ8Gguf { .. } => {
+                let _ =
+                    dequant_grouped_matmul_gguf_routed_q4_k_k512_combine_with_shared_q8_kernel(ctx);
+            }
+            Step::DequantGroupedMatmulRideQ8Gguf { .. } => {
+                let _ = moe_dedup_bucket_kernel(ctx);
+                let _ = dequant_grouped_matmul_gguf_routed_q4_k_k512_ride_q8_dedup_kernel(ctx);
+            }
+            Step::DequantLmHeadQ4ScreenArgmaxGguf { .. } => {
+                let _ = dequant_q6_k_to_q4_64_kernel(ctx);
+                let _ = dequant_matmul_gguf_lmhead_q4_64_screen_kernel(ctx);
+                let _ = dequant_matmul_gguf_lmhead_pick_top2_kernel(ctx);
+                let _ = dequant_matmul_gguf_lmhead_q6_k_verify_kernel(ctx);
+                let _ = dequant_matmul_gguf_lmhead_final_argmax_kernel(ctx);
+                let _ = argmax_block_kernel(ctx);
+            }
+            Step::DequantGroupedMatmulGguf {
+                m, k, n, scheme_id, ..
+            } => {
+                if *scheme_id == 0 && *k == 512 && *n >= 16 && *m > 8 && *m <= 128 {
+                    let _ = moe_dedup_bucket_kernel(ctx);
+                    let _ = dequant_grouped_matmul_gguf_routed_q4_k_k512_dedup_kernel(ctx);
+                }
+            }
+            Step::Qwen4MoeCombine {
+                top_k,
+                probs_stride,
+                sgate_stride,
+                ..
+            } => {
+                if *probs_stride != *top_k || *sgate_stride != 1 {
+                    let _ = qwen4_moe_combine_strided_kernel(ctx);
+                } else {
+                    let _ = qwen4_moe_combine_kernel(ctx);
+                }
+            }
+            Step::Qwen4HcCombineRmsNorm { .. } => {
+                let _ = qwen4_hc_combine_rms_norm_kernel(ctx);
+            }
+            Step::Qwen4HcCombineRmsNormMixQ8Gguf { .. } => {
+                let _ = dequant_matmul_gguf_hc_combine_rms_norm_mix_q8_0_kernel(ctx);
+            }
+            Step::Qwen4MoeRouter { .. } => {
+                let _ = qwen4_moe_router_kernel(ctx);
+            }
+            Step::Qwen4MoeRouterProj { .. } => {
+                let _ = qwen4_moe_router_proj_kernel(ctx);
+                let _ = qwen4_router_splitk_f32_kernel(ctx);
+                let _ = qwen4_router_reduce_topk_kernel(ctx);
+            }
+            Step::Qwen4SigmoidMul { .. } => {
+                let _ = qwen4_sigmoid_mul_kernel(ctx);
+            }
+            Step::Qwen4CarriedConv1d { .. } => {
+                let _ = qwen4_carried_conv1d_kernel(ctx);
+            }
+            Step::Qwen4CarriedConv1dRing { .. } => {
+                let _ = qwen4_carried_conv1d_ring_kernel(ctx);
+            }
+            Step::Qwen4GdnLazy { .. } => {
+                let _ = gated_delta_net_lazy_strided_kernel(ctx);
+            }
+            Step::Qwen4GdnPrep { .. } => {
+                let _ = qwen4_gdn_prep_kernel(ctx);
+            }
+            Step::Qwen4GdnGatedRmsNorm { .. } => {
+                let _ = qwen4_gdn_gated_rms_norm_kernel(ctx);
+            }
+            Step::Qwen4GdnGatedRmsNormMatmulQ8Gguf { .. } => {
+                let _ = dequant_matmul_gguf_gdn_gated_rms_norm_q8_0_kernel(ctx);
+            }
+            Step::Qwen4CarriedConv1dGdnPrep { .. } => {
+                let _ = qwen4_carried_conv1d_gdn_prep_kernel(ctx);
+            }
+            Step::Qwen4CarriedConv1dRingGdnPrep { .. } => {
+                let _ = qwen4_carried_conv1d_ring_gdn_prep_kernel(ctx);
+            }
+            Step::Qwen4GdnLazyFused3 { .. } => {
+                let _ = qwen4_gdn_lazy_fused3_kernel(ctx);
+            }
+            Step::Qwen4GdnFused3M1 { .. } => {
+                let _ = qwen4_gdn_fused3_m1_kernel(ctx);
+            }
+            Step::Qwen4PerHeadRmsRope { .. } => {
+                let _ = qwen4_per_head_rms_rope_kernel(ctx);
+            }
+            Step::DflashDynConv { .. } => {
+                let _ = dflash_dyn_conv_kernel(ctx);
+            }
+            Step::DflashSwiGluSplit { .. } => {
+                let _ = dflash_swiglu_split_kernel(ctx);
+            }
+            Step::DflashGqaAttnSplitK { .. } => {
+                let _ = dflash_gqa_attn_splitk_kernel(ctx);
+                let _ = dflash_gqa_attn_combine_kernel(ctx);
+            }
+            _ => {}
+        }
+    }
+}

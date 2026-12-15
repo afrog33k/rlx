@@ -10,7 +10,6 @@
 use crate::device::{VulkanDevice, vulkan_device};
 use ash::vk;
 use rlx_compile::memory::MemoryPlan;
-use rlx_ir::bytes::AlignedCast;
 use rlx_ir::{DType, Graph, NodeId, Op};
 use std::collections::{HashMap, HashSet};
 
@@ -58,30 +57,6 @@ pub(crate) fn bf16_packed_matmul_weights(graph: &Graph) -> HashSet<NodeId> {
         .collect()
 }
 
-/// I8/U8 params and inputs read only through `Cast`s (e.g.
-/// `LowerDynQuantMatMul`'s `Cast(w, F32)`). A cast is a lane copy on the
-/// f32-uniform arena, so these are stored like every other leaf — one f32
-/// lane per element, widened at upload — rather than as the packed codes
-/// quantized kernels read.
-pub(crate) fn lane_int_params(graph: &Graph) -> HashSet<NodeId> {
-    graph
-        .nodes()
-        .iter()
-        .filter(|n| {
-            matches!(n.op, Op::Param { .. } | Op::Input { .. })
-                && matches!(n.shape.dtype(), DType::I8 | DType::U8)
-                && {
-                    let users = graph.users(n.id);
-                    !users.is_empty()
-                        && users
-                            .iter()
-                            .all(|&u| matches!(graph.node(u).op, Op::Cast { .. }))
-                }
-        })
-        .map(|n| n.id)
-        .collect()
-}
-
 /// Packed byte width of a bf16 matmul weight: `ceil(ne/2)` u32 words. Word-
 /// aligned so the `matmul_bf16` kernel's `uint[]` reads stay in-slot.
 #[inline]
@@ -111,27 +86,12 @@ pub(crate) fn packed_bf16_bytes(ne: usize) -> usize {
 ///   (F32 / already-≥ne*4 params are untouched.)
 pub(crate) fn pack_i8_u8_slot_sizes(graph: &Graph, plan: &mut MemoryPlan) {
     let packed = bf16_packed_matmul_weights(graph);
-    let lane = lane_int_params(graph);
     for node in graph.nodes() {
         let ne = node.shape.num_elements().unwrap_or(0).max(1);
         match node.shape.dtype() {
-            // A lane-stored I8/U8 leaf is f32-wide like any other: params fall
-            // through to the param arm (ne*4); inputs are handled here.
-            DType::U8 | DType::I8 if !lane.contains(&node.id) => {
+            DType::U8 | DType::I8 => {
                 if let Some(slot) = plan.assignments.get_mut(&node.id) {
                     slot.size = ne.div_ceil(4) * 4;
-                }
-            }
-            _ if matches!(node.op, Op::Input { .. }) && lane.contains(&node.id) => {
-                let need = ne * 4;
-                let cur = plan.assignments.get(&node.id).map(|s| s.size);
-                if cur.is_some_and(|c| need > c) {
-                    let off = plan.arena_size.div_ceil(16) * 16;
-                    plan.arena_size = off + need;
-                    if let Some(slot) = plan.assignments.get_mut(&node.id) {
-                        slot.offset = off;
-                        slot.size = need;
-                    }
                 }
             }
             _ if matches!(node.op, Op::Param { .. }) => {
@@ -394,7 +354,6 @@ impl Arena {
         // 4.35 GiB whole-buffer bind for a big MoE checkpoint.
         let host_only = host_only_params(graph);
         let packed = bf16_packed_matmul_weights(graph);
-        let lane = lane_int_params(graph);
         let mut gpu_params: Vec<(NodeId, usize)> = Vec::new();
         let mut host_params: Vec<(NodeId, usize)> = Vec::new();
 
@@ -408,8 +367,7 @@ impl Arena {
             let ne = node.shape.num_elements().unwrap_or(0).max(1);
             if matches!(&node.op, Op::Param { .. }) {
                 let dt = node.shape.dtype();
-                let slot_bytes = if matches!(dt, DType::U8 | DType::I8) && !lane.contains(&node.id)
-                {
+                let slot_bytes = if matches!(dt, DType::U8 | DType::I8) {
                     ne * dt.size_bytes()
                 } else if packed.contains(&node.id) {
                     // Packed bf16 matmul weight (2 bytes/elem, word-padded).
@@ -926,9 +884,9 @@ impl Arena {
         let n = data.len().min(cap);
         unsafe {
             let dst = if w {
-                self.mapped_for_weight(true).add(off).aligned_cast::<f32>()
+                self.mapped_for_weight(true).add(off) as *mut f32
             } else {
-                self.act_ptr(off).aligned_cast::<f32>()
+                self.act_ptr(off) as *mut f32
             };
             std::ptr::copy_nonoverlapping(data.as_ptr(), dst, n);
         }
@@ -962,9 +920,9 @@ impl Arena {
         let mut out = vec![0.0f32; n];
         unsafe {
             let src = if w {
-                self.mapped_for_weight(true).add(off).aligned_cast::<f32>()
+                self.mapped_for_weight(true).add(off) as *const f32
             } else {
-                self.act_ptr(off).aligned_cast::<f32>()
+                self.act_ptr(off) as *const f32
             };
             std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n);
         }
@@ -1040,7 +998,7 @@ impl Arena {
                 let mut out = vec![0.0f32; n];
                 unsafe {
                     std::ptr::copy_nonoverlapping(
-                        st.mapped.add(r.dst_offset as usize).aligned_cast::<f32>(),
+                        st.mapped.add(r.dst_offset as usize) as *const f32,
                         out.as_mut_ptr(),
                         n,
                     );
@@ -1094,7 +1052,7 @@ impl Arena {
         });
         let mut out = vec![0.0f32; n];
         unsafe {
-            std::ptr::copy_nonoverlapping(st.mapped.aligned_cast::<f32>(), out.as_mut_ptr(), n);
+            std::ptr::copy_nonoverlapping(st.mapped as *const f32, out.as_mut_ptr(), n);
         }
         out
     }
@@ -1232,11 +1190,11 @@ impl Arena {
         if dw || sw {
             // Weight involved — use separate paths.
             unsafe {
-                let src_p = self.mapped_for_weight(sw).add(soff).aligned_cast::<f32>();
+                let src_p = self.mapped_for_weight(sw).add(soff) as *const f32;
                 let dst_p = if dw {
-                    self.mapped_for_weight(true).add(doff).aligned_cast::<f32>()
+                    self.mapped_for_weight(true).add(doff) as *mut f32
                 } else {
-                    self.act_ptr(doff).aligned_cast::<f32>()
+                    self.act_ptr(doff) as *mut f32
                 };
                 std::ptr::copy_nonoverlapping(src_p, dst_p, n);
             }
@@ -1270,13 +1228,11 @@ impl Arena {
         let bytes = n * 4;
         if dw || sw {
             unsafe {
-                let src_p = self.mapped_for_weight(sw).add(sbyte).aligned_cast::<f32>();
+                let src_p = self.mapped_for_weight(sw).add(sbyte) as *const f32;
                 let dst_p = if dw {
-                    self.mapped_for_weight(true)
-                        .add(dbyte)
-                        .aligned_cast::<f32>()
+                    self.mapped_for_weight(true).add(dbyte) as *mut f32
                 } else {
-                    self.act_ptr(dbyte).aligned_cast::<f32>()
+                    self.act_ptr(dbyte) as *mut f32
                 };
                 std::ptr::copy_nonoverlapping(src_p, dst_p, n);
             }
@@ -1295,17 +1251,14 @@ impl Arena {
                 return out;
             }
             unsafe {
-                let src = self
-                    .mapped_for_weight(true)
-                    .add(byte_off)
-                    .aligned_cast::<f32>();
+                let src = self.mapped_for_weight(true).add(byte_off) as *const f32;
                 std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n);
             }
         } else if byte_off + n * 4 > self.size {
             return out;
         } else {
             unsafe {
-                let src = self.act_ptr(byte_off).aligned_cast::<f32>();
+                let src = self.act_ptr(byte_off) as *const f32;
                 std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n);
             }
         }

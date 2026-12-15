@@ -7,8 +7,6 @@
 
 #![cfg(all(feature = "training", feature = "cpu"))]
 
-mod common;
-
 use std::collections::HashMap;
 
 use rlx_ir::infer::GraphExt;
@@ -169,7 +167,6 @@ fn chains() -> Vec<(&'static str, Vec<Piece>)> {
 
 #[test]
 fn chains_match_the_host_on_every_device() {
-    let _gpu = common::serialize_gpu();
     for (name, pieces) in chains() {
         let mut opt = Chain::new(0.02).then_all(pieces);
         let rule = FusedRule::Chain(ChainSpec::from(&opt));
@@ -188,7 +185,6 @@ fn chains_match_the_host_on_every_device() {
 /// result, an inactive one does not, and no two other chains agree.
 #[test]
 fn chain_cases_are_distinct() {
-    let _gpu = common::serialize_gpu();
     let results: Vec<_> = chains()
         .into_iter()
         .map(|(n, p)| (n, host(&mut Chain::new(0.02).then_all(p))))
@@ -203,7 +199,6 @@ fn chain_cases_are_distinct() {
 
 #[test]
 fn metal_and_mlx_keep_the_chain_on_the_device() {
-    let _gpu = common::serialize_gpu();
     for d in devices() {
         if matches!(d, Device::Metal | Device::Mlx) {
             let rule = FusedRule::Chain(ChainSpec::new(0.02).then_all(Piece::MUON));
@@ -217,7 +212,6 @@ fn metal_and_mlx_keep_the_chain_on_the_device() {
 
 #[test]
 fn groups_on_the_device_match_host_groups() {
-    let _gpu = common::serialize_gpu();
     let muon = Chain::new(0.02).then_all(Piece::MUON);
     let adam = Chain::new(0.05).then(Piece::ADAM).then(Piece::Decay(0.01));
     let rules = [&muon, &adam].map(|c| FusedRule::Chain(ChainSpec::from(c)));
@@ -244,7 +238,6 @@ fn groups_on_the_device_match_host_groups() {
 
 #[test]
 fn rate_freezing_and_resume() {
-    let _gpu = common::serialize_gpu();
     let rule = FusedRule::Chain(
         ChainSpec::new(0.02)
             .then(Piece::ClipNorm(0.5))
@@ -286,7 +279,6 @@ fn rate_freezing_and_resume() {
 
 #[test]
 fn a_zero_gradient_is_finite_everywhere() {
-    let _gpu = common::serialize_gpu();
     // x = 0 and t = b: every gradient is exactly zero.
     let pieces = [
         Piece::ClipNorm(0.5),
@@ -306,7 +298,6 @@ fn a_zero_gradient_is_finite_everywhere() {
 
 #[test]
 fn a_chain_with_too_much_state_is_refused() {
-    let _gpu = common::serialize_gpu();
     let spec = ChainSpec::new(0.1).then(Piece::Ema(0.9)).then(Piece::ADAM);
     assert_eq!(spec.buffers(), 3);
     let (forward, wrt) = regression();

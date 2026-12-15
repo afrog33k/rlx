@@ -67,7 +67,6 @@ use crate::mtl::{
     MTLResourceOptions, MTLSize, NSRange,
 };
 use objc::{msg_send, sel, sel_impl};
-use rlx_ir::bytes::AlignedCast;
 use std::sync::OnceLock;
 
 use crate::thunk::Thunk;
@@ -87,6 +86,11 @@ pub struct IcbKernels {
     pub fused_residual_ln: ComputePipelineState,
     pub narrow_lastax: ComputePipelineState,
     pub rope: ComputePipelineState,
+    pub gated_delta_net_sg: ComputePipelineState,
+    pub qwen4_gdn_lazy_fused3: ComputePipelineState,
+    pub qwen4_hc_collapse_q8_0: ComputePipelineState,
+    pub qwen4_hc_collapse_q6_k: ComputePipelineState,
+    pub qwen4_hc_combine_rms_norm_mix_q8_0: ComputePipelineState,
 }
 
 unsafe impl Send for IcbKernels {}
@@ -121,6 +125,11 @@ impl IcbKernels {
             fused_residual_ln: make("fused_residual_ln"),
             narrow_lastax: make("narrow_lastax"),
             rope: make("rope"),
+            gated_delta_net_sg: make("gated_delta_net_sg"),
+            qwen4_gdn_lazy_fused3: make("qwen4_gdn_lazy_fused3"),
+            qwen4_hc_collapse_q8_0: make("qwen4_hc_collapse_q8_0"),
+            qwen4_hc_collapse_q6_k: make("qwen4_hc_collapse_q6_k"),
+            qwen4_hc_combine_rms_norm_mix_q8_0: make("qwen4_hc_combine_rms_norm_mix_q8_0"),
         }
     }
 }
@@ -230,6 +239,10 @@ fn thunk_kind(t: &Thunk) -> &'static str {
         Thunk::Attention { .. } => "Attention",
         Thunk::Rope { .. } => "Rope",
         Thunk::FusedResidualLN { .. } => "FusedResidualLN",
+        Thunk::GatedDeltaNet { .. } => "GatedDeltaNet",
+        Thunk::Qwen4GdnLazyFused3 { .. } => "Qwen4GdnLazyFused3",
+        Thunk::Qwen4HcCollapse { .. } => "Qwen4HcCollapse",
+        Thunk::Qwen4HcCombineRmsNormMix { .. } => "Qwen4HcCombineRmsNormMix",
         _ => "Other",
     }
 }
@@ -241,7 +254,7 @@ fn thunk_kind(t: &Thunk) -> &'static str {
 /// Currently F32 only — IcbKernels holds f32 pipelines. f16 thunks return
 /// false so they take the per-op path where the dt-aware encoder picks
 /// the `_h` kernel variant. Adding f16 ICB pipelines is a follow-up.
-fn is_icb_compatible(t: &Thunk) -> bool {
+pub(crate) fn is_icb_compatible(t: &Thunk) -> bool {
     use crate::thunk::HalfFlag;
     let f32_dt = |dt: &HalfFlag| matches!(dt, HalfFlag::F32);
     let kind_ok = match t {
@@ -253,6 +266,28 @@ fn is_icb_compatible(t: &Thunk) -> bool {
         Thunk::FusedResidualLN { dt, .. } => f32_dt(dt),
         Thunk::Narrow { dt, .. } => f32_dt(dt),
         Thunk::Rope { dt, .. } => f32_dt(dt),
+        Thunk::GatedDeltaNet {
+            state_size, f16, ..
+        } => crate::qwen4_prep::gdn_supports_icb(*state_size as usize, *f16),
+        Thunk::Qwen4GdnLazyFused3 { args } => {
+            (args.seq as usize) <= crate::qwen4_prep::QWEN4_GDN_FUSED3_MAX_SEQ
+                && crate::qwen4_prep::Qwen4MetalKernelKind::GdnLazyFused3.is_apple8_safe()
+        }
+        Thunk::Qwen4HcCollapse {
+            m, k, scheme_id, ..
+        } => {
+            (*m as usize) <= crate::qwen4_prep::QWEN4_HC_COLLAPSE_MAX_M
+                && (*k as usize) == crate::qwen4_prep::QWEN4_HC_COLLAPSE_K
+                && matches!(*scheme_id, 2 | 20)
+                && crate::qwen4_prep::Qwen4MetalKernelKind::HcCollapseQ8_0.is_apple8_safe()
+        }
+        Thunk::Qwen4HcCombineRmsNormMix { args, .. } => {
+            args.hc == 4
+                && args.d == 2048
+                && args.n0 > 0
+                && args.n0 + args.n1 <= 512
+                && crate::qwen4_prep::Qwen4MetalKernelKind::HcCombineRmsNormMixQ8_0.is_apple8_safe()
+        }
         _ => false,
     };
     kind_ok && icb_offsets_ok(t)
@@ -284,8 +319,8 @@ fn icb_offsets_ok(t: &Thunk) -> bool {
 }
 
 /// Estimate how many bytes the constants buffer needs for `n` ICB commands.
-/// We give each command 64 B of slack — enough for up to 16 u32 args.
-const CONSTANTS_BYTES_PER_CMD: usize = 64;
+/// We give each command 128 B of slack — enough for packed Qwen4 args structs.
+const CONSTANTS_BYTES_PER_CMD: usize = 128;
 
 /// One ICB segment plus the index range in the original schedule it replaces.
 /// `start..end` is the half-open range of thunk indices the segment covers
@@ -474,7 +509,7 @@ fn encode_thunk_into_icb(
     // `cb_off`, return the byte offset of slot `i`.
     let write_u32s = |vals: &[u32]| unsafe {
         let p = constants_buf.contents() as *mut u8;
-        let dst = p.add(cb_off).aligned_cast::<u32>();
+        let dst = p.add(cb_off) as *mut u32;
         for (i, &v) in vals.iter().enumerate() {
             *dst.add(i) = v;
         }
@@ -488,7 +523,7 @@ fn encode_thunk_into_icb(
     // u32s go after them, addressed by explicit byte offset.
     let write_u64s = |vals: &[u64]| unsafe {
         let p = constants_buf.contents() as *mut u8;
-        let dst = p.add(cb_off).aligned_cast::<u64>();
+        let dst = p.add(cb_off) as *mut u64;
         for (i, &v) in vals.iter().enumerate() {
             *dst.add(i) = v;
         }
@@ -500,11 +535,11 @@ fn encode_thunk_into_icb(
     let write_u64_at = |byte: usize, v: u64| unsafe {
         debug_assert_eq!(byte % 8, 0, "ulong constant must be 8-byte aligned");
         let p = constants_buf.contents() as *mut u8;
-        *p.add(cb_off + byte).aligned_cast::<u64>() = v;
+        *(p.add(cb_off + byte) as *mut u64) = v;
     };
     let write_u32_at = |byte: usize, v: u32| unsafe {
         let p = constants_buf.contents() as *mut u8;
-        *p.add(cb_off + byte).aligned_cast::<u32>() = v;
+        *(p.add(cb_off + byte) as *mut u32) = v;
     };
     let cb_at = |byte: usize| -> u64 { (cb_off + byte) as u64 };
 
@@ -690,7 +725,7 @@ fn encode_thunk_into_icb(
             write_u32s(&[*h]);
             unsafe {
                 let p = constants_buf.contents() as *mut u8;
-                let f = p.add(cb_off + 4).aligned_cast::<f32>();
+                let f = p.add(cb_off + 4) as *mut f32;
                 *f = *eps;
             }
             cmd.set_compute_pipeline_state(&k.layer_norm);
@@ -737,7 +772,7 @@ fn encode_thunk_into_icb(
             write_u32s(&[*h]);
             unsafe {
                 let p = constants_buf.contents() as *mut u8;
-                let f = p.add(cb_off + 4).aligned_cast::<f32>();
+                let f = p.add(cb_off + 4) as *mut f32;
                 *f = *eps;
             }
             cmd.set_compute_pipeline_state(&k.fused_residual_ln);
@@ -864,6 +899,162 @@ fn encode_thunk_into_icb(
                 depth: 1,
             };
             cmd.concurrent_dispatch_threads(grid, tg);
+        }
+        Thunk::GatedDeltaNet {
+            q,
+            k: k_off,
+            v,
+            g,
+            beta,
+            state,
+            dst,
+            batch,
+            seq,
+            heads,
+            state_size,
+            gate_per_channel,
+            carry_state,
+            ..
+        } => {
+            let f32_idx = |byte_off: usize| -> u64 { (byte_off / 4) as u64 };
+            write_u64s(&[
+                f32_idx(*q),
+                f32_idx(*k_off),
+                f32_idx(*v),
+                f32_idx(*g),
+                f32_idx(*beta),
+                f32_idx(*state),
+                f32_idx(*dst),
+            ]);
+            write_u32_at(56, *batch);
+            write_u32_at(60, *seq);
+            write_u32_at(64, *heads);
+            write_u32_at(68, *state_size);
+            write_u32_at(72, u32::from(*carry_state));
+            write_u32_at(76, u32::from(*gate_per_channel));
+            cmd.set_compute_pipeline_state(&k.gated_delta_net_sg);
+            cmd.set_kernel_buffer(0, Some(&**arena), 0);
+            for slot in 0..7usize {
+                cmd.set_kernel_buffer(1 + slot as u64, Some(&**constants_buf), cb_u64(slot));
+            }
+            cmd.set_kernel_buffer(8, Some(&**constants_buf), cb_at(56));
+            cmd.set_kernel_buffer(9, Some(&**constants_buf), cb_at(72));
+            cmd.set_kernel_buffer(10, Some(&**constants_buf), cb_at(76));
+            let nsg = 4u64;
+            cmd.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: (*state_size as u64).div_ceil(nsg),
+                    height: *heads as u64,
+                    depth: *batch as u64,
+                },
+                MTLSize {
+                    width: 32,
+                    height: nsg,
+                    depth: 1,
+                },
+            );
+        }
+        Thunk::Qwen4GdnLazyFused3 { args } => {
+            unsafe {
+                let p = constants_buf.contents() as *mut u8;
+                std::ptr::write(
+                    p.add(cb_off) as *mut crate::qwen4_prep::Qwen4GdnFused3Args,
+                    *args,
+                );
+            }
+            cmd.set_compute_pipeline_state(&k.qwen4_gdn_lazy_fused3);
+            cmd.set_kernel_buffer(0, Some(&**arena), 0);
+            cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+            let tiles_per_head = if args.seq <= 4 { 2u64 } else { 1u64 };
+            cmd.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: args.nv as u64 * tiles_per_head,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 256,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        }
+        Thunk::Qwen4HcCollapse {
+            x,
+            w_q,
+            xn,
+            out,
+            m,
+            k: kk,
+            d,
+            hc,
+            scheme_id,
+        } => {
+            let args = crate::qwen4_prep::Qwen4HcCollapseArgs {
+                x_off: (*x / 4) as u64,
+                w_byte_off: crate::thunk::raw_off(*w_q) as u64,
+                xn_off: (*xn / 4) as u64,
+                out_off: (*out / 4) as u64,
+                m: *m,
+                k: *kk,
+                d: *d,
+                hc: *hc,
+            };
+            unsafe {
+                let p = constants_buf.contents() as *mut u8;
+                std::ptr::write(
+                    p.add(cb_off) as *mut crate::qwen4_prep::Qwen4HcCollapseArgs,
+                    args,
+                );
+            }
+            let pipe = if *scheme_id == 2 {
+                &k.qwen4_hc_collapse_q6_k
+            } else {
+                &k.qwen4_hc_collapse_q8_0
+            };
+            cmd.set_compute_pipeline_state(pipe);
+            cmd.set_kernel_buffer(0, Some(&**arena), 0);
+            cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+            cmd.set_kernel_buffer(2, Some(&**arena), 0);
+            cmd.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: (*d as u64).div_ceil(8),
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 256,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        }
+        Thunk::Qwen4HcCombineRmsNormMix { args, .. } => {
+            unsafe {
+                let p = constants_buf.contents() as *mut u8;
+                std::ptr::write(
+                    p.add(cb_off) as *mut crate::qwen4_prep::Qwen4HcCombineMixArgs,
+                    *args,
+                );
+            }
+            cmd.set_compute_pipeline_state(&k.qwen4_hc_combine_rms_norm_mix_q8_0);
+            cmd.set_kernel_buffer(0, Some(&**arena), 0);
+            cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+            cmd.set_kernel_buffer(2, Some(&**arena), 0);
+            cmd.set_kernel_buffer(3, Some(&**arena), 0);
+            let total_n = (args.n0 + args.n1) as u64;
+            cmd.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: total_n.div_ceil(4),
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 256,
+                    height: 1,
+                    depth: 1,
+                },
+            );
         }
         _ => {} // Caller filtered via is_icb_compatible.
     }

@@ -40,8 +40,22 @@ type FnAllGather =
 type FnCommDestroy = unsafe extern "C" fn(Comm) -> c_int;
 type FnGetErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
 
-/// `ncclFloat32`.
+/// `ncclDataType_t`: ncclFloat32.
 const FLOAT32: c_int = 7;
+/// `ncclDataType_t`: ncclFloat16.
+const FLOAT16: c_int = 6;
+/// `ncclDataType_t`: ncclBfloat16.
+const BFLOAT16: c_int = 9;
+
+/// The `ncclDataType_t` that carries `dtype` on the wire.
+fn nccl_dtype(dtype: rlx_ir::DType) -> c_int {
+    match dtype {
+        rlx_ir::DType::F32 => FLOAT32,
+        rlx_ir::DType::F16 => FLOAT16,
+        rlx_ir::DType::BF16 => BFLOAT16,
+        other => panic!("rlx-rocm: RCCL has no wire dtype for {other:?}"),
+    }
+}
 
 struct Rccl {
     _lib: libloading::Library,
@@ -162,10 +176,7 @@ fn lookup(attrs: &[u8]) -> Option<Arc<RcclComm>> {
     comms().read().unwrap().get(&gid).cloned()
 }
 
-/// Run `collective.all_reduce` / `collective.all_gather` on the device when
-/// the group has a communicator. Returns `false` when it has none (the
-/// caller uses the host path). Panics on an RCCL error: every rank must take
-/// the same path, so falling back on one rank alone would hang the others.
+/// [`try_collective_typed`] for f32 data: every existing caller's path.
 #[allow(clippy::too_many_arguments)]
 pub fn try_collective(
     ctx: &crate::device::RocmContext,
@@ -177,12 +188,44 @@ pub fn try_collective(
     out_len: usize,
     attrs: &[u8],
 ) -> bool {
+    try_collective_typed(
+        ctx,
+        base,
+        name,
+        in_off,
+        in_len,
+        out_off,
+        out_len,
+        attrs,
+        rlx_ir::DType::F32,
+    )
+}
+
+/// Run `collective.all_reduce` / `collective.all_gather` on the device when the group has a
+/// communicator, with the wire in `dtype` (f32, f16 or bf16: half the bytes of f32 for the two
+/// narrow dtypes). `in_len` and `out_len` are in dtype elements; arena offsets stay in f32
+/// elements, as the arena is addressed. Returns `false` when the group has no communicator (the
+/// caller uses the host path). Panics on an RCCL error: every rank must take the same path, so
+/// falling back on one rank alone would hang the others.
+#[allow(clippy::too_many_arguments)]
+pub fn try_collective_typed(
+    ctx: &crate::device::RocmContext,
+    base: HipDeviceptr,
+    name: &str,
+    in_off: usize,
+    in_len: usize,
+    out_off: usize,
+    out_len: usize,
+    attrs: &[u8],
+    dtype: rlx_ir::DType,
+) -> bool {
     let Some(comm) = lookup(attrs) else {
         return false;
     };
     let Ok(r) = rccl() else {
         return false;
     };
+    let dt = nccl_dtype(dtype);
     let at = |off: usize| (base + (off * 4) as u64) as *mut c_void;
     let stream = ctx.default_stream;
     let res = match name {
@@ -197,7 +240,7 @@ pub fn try_collective(
             check(
                 r,
                 unsafe {
-                    (r.all_reduce)(at(in_off), at(out_off), n, FLOAT32, op, comm.comm, stream)
+                    (r.all_reduce)(at(in_off), at(out_off), n, dt, op, comm.comm, stream)
                 },
                 "ncclAllReduce",
             )
@@ -209,15 +252,15 @@ pub fn try_collective(
                     comm.world
                 );
             }
-            // the send block may overlap the output: stage it
-            let staged = crate::hip::HipBuffer::<f32>::alloc_zeros(&ctx.runtime, in_len.max(1))
+            // the send block may overlap the output: stage it, in dtype-element bytes
+            let bytes = in_len * dtype.size_bytes();
+            let staged = crate::hip::HipBuffer::<u8>::alloc_zeros(&ctx.runtime, bytes.max(1))
                 .unwrap_or_else(|e| panic!("rlx-rocm: RCCL all_gather staging: {e:?}"));
             unsafe {
-                let _ = (ctx.runtime.hip_stream_sync)(stream);
                 let _ = (ctx.runtime.hip_memcpy_dtod)(
                     staged.ptr,
                     base + (in_off * 4) as u64,
-                    in_len * 4,
+                    bytes,
                 );
             }
             let res = check(
@@ -227,16 +270,13 @@ pub fn try_collective(
                         staged.ptr as *const c_void,
                         at(out_off),
                         in_len,
-                        FLOAT32,
+                        dt,
                         comm.comm,
                         stream,
                     )
                 },
                 "ncclAllGather",
             );
-            unsafe {
-                let _ = (ctx.runtime.hip_stream_sync)(stream);
-            }
             res
         }
         _ => return false,
@@ -245,8 +285,9 @@ pub fn try_collective(
         panic!("rlx-rocm: {e}");
     }
     CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    unsafe {
-        let _ = (ctx.runtime.hip_stream_sync)(stream);
-    }
+    // No `hipStreamSynchronize` here. RCCL is stream-ordered on `stream`, and every read of
+    // the arena goes through a blocking copy on the null stream, which waits for it. The
+    // sync used to cost 37 µs a call (Neon-4: 56 µs with it, 19 µs without), and it is
+    // illegal on a capturing stream.
     true
 }

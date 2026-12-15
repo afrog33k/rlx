@@ -4,7 +4,6 @@
 
 //! In-graph GPU path for `onnx.QMatMul` custom ops (Kitten / ORT QDQ matmul).
 
-use rlx_ir::bytes::AlignedCast;
 use std::collections::HashMap;
 
 use crate::mtl::{Buffer, ComputeCommandEncoderRef, MTLResourceOptions};
@@ -289,7 +288,7 @@ pub fn encode_onnx_qmatmul_f32_gpu(
     let (m, k, n) = (m.max(1), k.max(1), n.max(1));
 
     let act_dst = unsafe {
-        std::slice::from_raw_parts_mut(arena_ptr.add(act_scratch_off).aligned_cast::<f32>(), m * k)
+        std::slice::from_raw_parts_mut(arena_ptr.add(act_scratch_off) as *mut f32, m * k)
     };
     let az = act_zp as f32;
     for i in 0..m * k {
@@ -368,7 +367,7 @@ pub fn encode_onnx_qmatmul_baked_f32_gpu(
     let (m, k, n) = (m.max(1), k.max(1), n.max(1));
 
     let act_dst = unsafe {
-        std::slice::from_raw_parts_mut(arena_ptr.add(act_scratch_off).aligned_cast::<f32>(), m * k)
+        std::slice::from_raw_parts_mut(arena_ptr.add(act_scratch_off) as *mut f32, m * k)
     };
     let az = act_zp as f32;
     for i in 0..m * k {

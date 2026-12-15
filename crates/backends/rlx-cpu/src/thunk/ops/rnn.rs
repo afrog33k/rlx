@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
-use rlx_ir::bytes::AlignedCast;
 
 /// Execute a compiled scan body over `length` steps against a raw arena buffer
 /// `base`. `outer_init_off` / `outer_final_off` are byte offsets into that
@@ -142,6 +141,10 @@ pub(crate) fn compile_gated_delta_net(
         } else {
             0
         };
+        let out_elems = batch * seq * heads * *state_size;
+        let ckpt_elems = out_elems * *state_size;
+        let save_checkpoints =
+            *carry_state && node.shape.num_elements() == Some(out_elems + ckpt_elems);
         Thunk::GatedDeltaNet {
             q: node_offset(arena, node.inputs[0]),
             k: node_offset(arena, node.inputs[1]),
@@ -156,6 +159,7 @@ pub(crate) fn compile_gated_delta_net(
             state_size: *state_size as u32,
             gate_per_channel: *gate_per_channel,
             carry_state: *carry_state,
+            save_checkpoints,
         }
     }
 }
@@ -1313,16 +1317,16 @@ pub(crate) fn exec_scan_backward_xs(t: &Thunk, base: *mut u8) {
                     let up_off = *outer_upstream_off + t * cb;
                     match *carry_elem_size {
                         4 => {
-                            let up_ptr = base.add(up_off).aligned_cast::<f32>();
-                            let dc_ptr = dcarry.as_mut_ptr().aligned_cast::<f32>();
+                            let up_ptr = base.add(up_off) as *const f32;
+                            let dc_ptr = dcarry.as_mut_ptr() as *mut f32;
                             let n_elems = cb / 4;
                             for i in 0..n_elems {
                                 *dc_ptr.add(i) += *up_ptr.add(i);
                             }
                         }
                         8 => {
-                            let up_ptr = base.add(up_off).aligned_cast::<f64>();
-                            let dc_ptr = dcarry.as_mut_ptr().aligned_cast::<f64>();
+                            let up_ptr = base.add(up_off) as *const f64;
+                            let dc_ptr = dcarry.as_mut_ptr() as *mut f64;
                             let n_elems = cb / 8;
                             for i in 0..n_elems {
                                 *dc_ptr.add(i) += *up_ptr.add(i);
@@ -1408,12 +1412,13 @@ pub(crate) fn exec_gated_delta_net(t: &Thunk, base: *mut u8) {
         state_size,
         gate_per_channel,
         carry_state,
+        save_checkpoints,
     } = t
     else {
         unreachable!()
     };
     unsafe {
-        execute_gated_delta_net_f32(
+        execute_gated_delta_net_f32_with_ckpt(
             *q,
             *k,
             *v,
@@ -1427,6 +1432,7 @@ pub(crate) fn exec_gated_delta_net(t: &Thunk, base: *mut u8) {
             *state_size as usize,
             *gate_per_channel,
             *carry_state,
+            *save_checkpoints,
             base,
         );
     }
@@ -2331,6 +2337,45 @@ pub unsafe fn execute_gated_delta_net_f32(
     carry_state: bool,
     base: *mut u8,
 ) {
+    unsafe {
+        execute_gated_delta_net_f32_with_ckpt(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state,
+            dst,
+            batch,
+            seq,
+            heads,
+            state_size,
+            gate_per_channel,
+            carry_state,
+            false,
+            base,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn execute_gated_delta_net_f32_with_ckpt(
+    q: usize,
+    k: usize,
+    v: usize,
+    g: usize,
+    beta: usize,
+    state: usize,
+    dst: usize,
+    batch: usize,
+    seq: usize,
+    heads: usize,
+    state_size: usize,
+    gate_per_channel: bool,
+    carry_state: bool,
+    save_checkpoints: bool,
+    base: *mut u8,
+) {
     #[derive(Copy, Clone)]
     struct ArenaPtr(usize);
     unsafe impl Send for ArenaPtr {}
@@ -2375,6 +2420,7 @@ pub unsafe fn execute_gated_delta_net_f32(
         let hs_n = h * n;
 
         let run_head = |bi: usize, hi: usize, s_mat: &mut [f32], sk: &mut [f32]| {
+            let out_elems = b * s * hs_n;
             for ti in 0..s {
                 let qkv_step = bi * s * hs_n + ti * hs_n + hi * n;
                 let gb_step = bi * s * h + ti * h + hi;
@@ -2411,6 +2457,15 @@ pub unsafe fn execute_gated_delta_net_f32(
                         scale,
                     );
                 }
+                if save_checkpoints {
+                    let ckpt_elem = out_elems + ((bi * s + ti) * h + hi) * n * n;
+                    let ckpt_dst = sl_mut(
+                        dst + ckpt_elem * std::mem::size_of::<f32>(),
+                        arena.get(),
+                        n * n,
+                    );
+                    ckpt_dst.copy_from_slice(s_mat);
+                }
             }
         };
 
@@ -2437,13 +2492,19 @@ pub unsafe fn execute_gated_delta_net_f32(
                 let bi = bhi / h;
                 let hi = bhi % h;
                 let elem_off = bi * h * n * n + hi * n * n;
-                let s_mat = sl_mut(
-                    state_bytes + elem_off * std::mem::size_of::<f32>(),
-                    arena.get(),
-                    n * n,
-                );
+                let byte_off = state_bytes + elem_off * std::mem::size_of::<f32>();
                 let mut sk_buf = [0f32; crate::gdn::GDN_MAX_STATE];
-                run_head(bi, hi, s_mat, &mut sk_buf[..n]);
+                if save_checkpoints {
+                    let s_in = sl(byte_off, arena.get(), n * n);
+                    let mut local_state =
+                        [0f32; crate::gdn::GDN_MAX_STATE * crate::gdn::GDN_MAX_STATE];
+                    let s_mat = &mut local_state[..n * n];
+                    s_mat.copy_from_slice(s_in);
+                    run_head(bi, hi, s_mat, &mut sk_buf[..n]);
+                } else {
+                    let s_mat = sl_mut(byte_off, arena.get(), n * n);
+                    run_head(bi, hi, s_mat, &mut sk_buf[..n]);
+                }
             });
         } else {
             for bi in 0..b {
@@ -2720,10 +2781,8 @@ pub unsafe fn execute_gated_delta_net_backward_f32(
 
                 // Scatter back. Heads write disjoint slots, so the raw pointer
                 // is sound across the parallel range.
-                let packed = std::slice::from_raw_parts_mut(
-                    out_ptr.get().aligned_cast::<f32>(),
-                    layout.total_elems(),
-                );
+                let packed =
+                    std::slice::from_raw_parts_mut(out_ptr.get() as *mut f32, layout.total_elems());
                 for ti in 0..s {
                     let dstv = bi * s * hs_n + ti * hs_n + hi * n;
                     let srcv = ti * n;

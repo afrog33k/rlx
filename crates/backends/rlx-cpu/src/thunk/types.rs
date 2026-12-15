@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::thunk::*;
-use rlx_ir::bytes::AlignedCast;
 
 /// Instrumentation: count of `FusedNomicLayer` thunks emitted by the full-layer
 /// fusion in this process. The fusion is otherwise invisible through the
@@ -53,10 +52,10 @@ impl LaneKind {
         unsafe {
             let p = base.add(off);
             match self {
-                LaneKind::F32 => *p.aligned_cast::<f32>().add(idx),
-                LaneKind::F16 => half::f16::from_bits(*p.aligned_cast::<u16>().add(idx)).to_f32(),
-                LaneKind::Bf16 => half::bf16::from_bits(*p.aligned_cast::<u16>().add(idx)).to_f32(),
-                LaneKind::F64 => *p.aligned_cast::<f64>().add(idx) as f32,
+                LaneKind::F32 => *(p as *const f32).add(idx),
+                LaneKind::F16 => half::f16::from_bits(*(p as *const u16).add(idx)).to_f32(),
+                LaneKind::Bf16 => half::bf16::from_bits(*(p as *const u16).add(idx)).to_f32(),
+                LaneKind::F64 => *(p as *const f64).add(idx) as f32,
             }
         }
     }
@@ -70,14 +69,10 @@ impl LaneKind {
         unsafe {
             let p = base.add(off);
             match self {
-                LaneKind::F32 => *p.aligned_cast::<f32>().add(idx) = v,
-                LaneKind::F16 => {
-                    *p.aligned_cast::<u16>().add(idx) = half::f16::from_f32(v).to_bits()
-                }
-                LaneKind::Bf16 => {
-                    *p.aligned_cast::<u16>().add(idx) = half::bf16::from_f32(v).to_bits()
-                }
-                LaneKind::F64 => *p.aligned_cast::<f64>().add(idx) = v as f64,
+                LaneKind::F32 => *(p as *mut f32).add(idx) = v,
+                LaneKind::F16 => *(p as *mut u16).add(idx) = half::f16::from_f32(v).to_bits(),
+                LaneKind::Bf16 => *(p as *mut u16).add(idx) = half::bf16::from_f32(v).to_bits(),
+                LaneKind::F64 => *(p as *mut f64).add(idx) = v as f64,
             }
         }
     }
@@ -1326,6 +1321,8 @@ pub enum Thunk {
         /// When true, resume from / write back the external `state` (decode).
         /// An explicit flag — NOT `state != 0`, since offset 0 is a valid slot.
         carry_state: bool,
+        /// When true, `state` is read-only and `dst` holds `[out, checkpoints]`.
+        save_checkpoints: bool,
     },
 
     /// Multi-layer (optionally bidirectional, optional carry) LSTM with
@@ -2335,19 +2332,6 @@ pub enum Thunk {
         mult: f32,
     },
 
-    /// `Op::DynQuantMatMul`: f32 `x [m, k]`, i8 `w [n, k]`, f32 `ws [n]` (and
-    /// f32 `bias [n]` when `bias` is `Some`) → f32 `out [m, n]`.
-    DynQuantMatMul {
-        x: usize,
-        w: usize,
-        ws: usize,
-        bias: Option<usize>,
-        out: usize,
-        m: u32,
-        k: u32,
-        n: u32,
-    },
-
     /// Real INT8 conv2d, NCHW layout. Same loop shape as `Thunk::Conv2D`
     /// but with i8 reads, i32 accumulation, and per-output requantize
     /// to i8. Bias is i32 in the accumulator scale.
@@ -3312,19 +3296,10 @@ pub(crate) fn thunk_read_offsets(t: &Thunk) -> Vec<usize> {
         }
         Thunk::Attention { q, k, v, mask, .. } => vec![*q, *k, *v, *mask],
         Thunk::AttentionBackward {
-            q,
-            k,
-            v,
-            dy,
-            mask,
-            mask_kind,
-            ..
+            q, k, v, dy, mask, ..
         } => {
             let mut v = vec![*q, *k, *v, *dy];
-            if matches!(
-                mask_kind,
-                rlx_ir::op::MaskKind::Custom | rlx_ir::op::MaskKind::Bias
-            ) {
+            if *mask != 0 {
                 v.push(*mask);
             }
             v

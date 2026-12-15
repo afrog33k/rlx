@@ -30,27 +30,21 @@ __device__ __forceinline__ float ln_block_sum(float v, float* s,
 // with: `more than one instance of overloaded function "norm" has "C"
 // linkage`. Mirror the rename in `kernels/mod.rs` and the HIP-CPU
 // launcher in `cpp/cpu_dispatch.cpp`.
-extern "C" __global__ void rlx_norm(
+__device__ __forceinline__ void rlx_norm_row_impl(
     float* arena,
-    unsigned int outer,
+    unsigned int in_base,
+    unsigned int out_base,
     unsigned int inner,
-    unsigned int in_off,
-    unsigned int out_off,
     unsigned int gamma_off,
     unsigned int beta_off,
     unsigned int eps_bits,
-    unsigned int op
+    unsigned int op,
+    unsigned int tid,
+    unsigned int bsz,
+    float* s
 ) {
-    unsigned int row = blockIdx.x;
-    if (row >= outer) return;
-    unsigned int tid = threadIdx.x;
-    unsigned int bsz = blockDim.x;
-    unsigned int in_base  = in_off  + row * inner;
-    unsigned int out_base = out_off + row * inner;
     float n_inv = 1.0f / (float)inner;
     float eps = __int_as_float((int)eps_bits);
-
-    __shared__ float s[LN_BLOCK];
 
     if (op == 0) {
         // LayerNorm: TWO-PASS var = mean((x−mean)²). The one-pass E[x²]−mean²
@@ -102,4 +96,68 @@ extern "C" __global__ void rlx_norm(
             arena[out_base + i] = arena[in_base + i] * inv_rms * g + b;
         }
     }
+}
+
+extern "C" __global__ void rlx_norm(
+    float* arena,
+    unsigned int outer,
+    unsigned int inner,
+    unsigned int in_off,
+    unsigned int out_off,
+    unsigned int gamma_off,
+    unsigned int beta_off,
+    unsigned int eps_bits,
+    unsigned int op
+) {
+    unsigned int row = blockIdx.x;
+    if (row >= outer) return;
+    __shared__ float s[LN_BLOCK];
+    rlx_norm_row_impl(
+        arena,
+        in_off + row * inner,
+        out_off + row * inner,
+        inner,
+        gamma_off,
+        beta_off,
+        eps_bits,
+        op,
+        threadIdx.x,
+        blockDim.x,
+        s
+    );
+}
+
+// Strided input view over a packed row (`group_rows` contiguous `inner`-wide rows
+// per `group_stride` slice); writes contiguous `[outer, inner]` output.
+extern "C" __global__ void rlx_norm_strided(
+    float* arena,
+    unsigned int outer,
+    unsigned int inner,
+    unsigned int group_rows,
+    unsigned int group_stride,
+    unsigned int in_off,
+    unsigned int out_off,
+    unsigned int gamma_off,
+    unsigned int beta_off,
+    unsigned int eps_bits,
+    unsigned int op
+) {
+    unsigned int row = blockIdx.x;
+    if (row >= outer) return;
+    unsigned int g_idx = row / group_rows;
+    unsigned int r_in_g = row - g_idx * group_rows;
+    __shared__ float s[LN_BLOCK];
+    rlx_norm_row_impl(
+        arena,
+        in_off + g_idx * group_stride + r_in_g * inner,
+        out_off + row * inner,
+        inner,
+        gamma_off,
+        beta_off,
+        eps_bits,
+        op,
+        threadIdx.x,
+        blockDim.x,
+        s
+    );
 }

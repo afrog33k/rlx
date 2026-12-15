@@ -23,7 +23,6 @@ mod activation;
 mod attention;
 mod binary;
 mod cast_quant;
-mod composite;
 mod control;
 mod conv_pool;
 mod gather_scatter;
@@ -38,7 +37,6 @@ use activation::*;
 use attention::*;
 use binary::*;
 use cast_quant::*;
-use composite::*;
 use control::*;
 use conv_pool::*;
 use gather_scatter::*;
@@ -1843,10 +1841,6 @@ fn lower_node(
         "Floor" => lower_round_dir(m, ctx, node, false)?,
         "LeakyRelu" => lower_leaky_relu(m, ctx, node)?,
         "Elu" => lower_elu(m, ctx, node)?,
-        "Selu" => lower_selu(m, ctx, node)?,
-        "Sum" => lower_sum(m, ctx, node)?,
-        "LogSoftmax" => lower_log_softmax(m, ctx, node)?,
-        "GridSample" => lower_grid_sample(m, ctx, node)?,
         "PRelu" => lower_prelu(m, ctx, node)?,
         "Reciprocal" => lower_reciprocal(m, ctx, node)?,
         "Softplus" => lower_softplus(m, ctx, node)?,
@@ -2485,18 +2479,19 @@ fn eval_static_shape_vector_uncached(
             )
         }
         "Range" if node.inputs.len() >= 3 => {
-            // Each bound is a constant or foldable shape arithmetic (ALIKED's
-            // `Range(0, Cast(Shape(x)[3]), 1)`). An unresolvable bound makes
-            // the whole Range unknown — defaulting it (limit 0) folded the
-            // range to `[start]` and a later `Range[-1:]` to `0` instead of W-1.
-            let scalar = |i: usize| -> Option<i64> {
-                crate::tensor_data::i64_tensor(&ctx.i64_params, &ctx.params, &node.inputs[i])
-                    .or_else(|| eval_static_shape_vector(ctx, m, &node.inputs[i], depth + 1))
+            let start =
+                crate::tensor_data::i64_tensor(&ctx.i64_params, &ctx.params, &node.inputs[0])
                     .and_then(|v| v.first().copied())
-            };
-            let start = scalar(0)?;
-            let limit = scalar(1)?;
-            let delta = scalar(2)?.max(1);
+                    .unwrap_or(0);
+            let limit =
+                crate::tensor_data::i64_tensor(&ctx.i64_params, &ctx.params, &node.inputs[1])
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(0);
+            let delta =
+                crate::tensor_data::i64_tensor(&ctx.i64_params, &ctx.params, &node.inputs[2])
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(1)
+                    .max(1);
             if limit <= start {
                 return Some(vec![start]);
             }
@@ -3003,12 +2998,7 @@ fn eval_i64_shaped_uncached(
             let out_shape: Vec<usize> = idx.iter().map(|v| v.len()).collect();
             let in_strides = row_major_strides(&shape);
             let out_strides = row_major_strides(&out_shape);
-            // An empty selection has no elements: `numel` floors at 1 (for
-            // scalars), which would turn `Shape(x)[0:0]` into `[0]` — and a
-            // Reshape target `Concat(Shape(x)[0:0], [-1])` into `[0, -1]`, i.e.
-            // "keep dim 0" instead of "flatten" (ALIKED's meshgrid offsets).
-            let n_out: usize = out_shape.iter().product();
-            let mut out = vec![0i64; n_out];
+            let mut out = vec![0i64; numel(&out_shape)];
             for (oi, slot) in out.iter_mut().enumerate() {
                 let mut rem = oi;
                 let mut in_off = 0usize;
@@ -3924,32 +3914,6 @@ fn lstm_y_shape(x: &Shape, hidden_size: usize, bidirectional: bool) -> Shape {
     Shape::new(&[1, dirs, 1, hidden_size], x.dtype())
 }
 
-/// Small f32 constant folded through `Identity`, `Cast` and `Concat` of
-/// constants (e.g. Resize `scales = Concat([1, 1], [2, 2])`).
-fn eval_f32_const(ctx: &LowerCtx<'_>, name: &str, depth: usize) -> Option<Vec<f32>> {
-    if depth > 16 {
-        return None;
-    }
-    if let Some(v) = ctx.params.get(name) {
-        return Some(v.clone());
-    }
-    if let Some(v) = ctx.i64_params.get(name) {
-        return Some(v.iter().map(|&x| x as f32).collect());
-    }
-    let node = bundle_node_for_output_ctx(ctx, name)?;
-    match node.op.as_str() {
-        "Identity" | "Cast" => eval_f32_const(ctx, node.inputs.first()?, depth + 1),
-        "Concat" => {
-            let mut out = Vec::new();
-            for input in node.inputs.iter().filter(|s| !s.is_empty()) {
-                out.extend(eval_f32_const(ctx, input, depth + 1)?);
-            }
-            Some(out)
-        }
-        _ => None,
-    }
-}
-
 fn resize_output_shape(
     m: &HirMut<'_>,
     ctx: &LowerCtx<'_>,
@@ -3957,22 +3921,6 @@ fn resize_output_shape(
     x0: HirNodeId,
 ) -> Result<Shape> {
     let in_s = m.shape(x0);
-    // `sizes` (input 3) given directly or as foldable shape arithmetic
-    // (e.g. ALIKED's `Concat(Shape(x)[:2], target_hw)`) fixes the output.
-    if let Some(sizes_name) = node.inputs.get(3).filter(|s| !s.is_empty()) {
-        let sizes = ctx
-            .i64_params
-            .get(sizes_name.as_str())
-            .cloned()
-            .or_else(|| eval_i64_shaped(ctx, m, sizes_name, 0).map(|(v, _)| v));
-        if let Some(sizes) = sizes
-            && sizes.len() == in_s.rank()
-            && sizes.iter().all(|&d| d > 0)
-        {
-            let dims: Vec<usize> = sizes.iter().map(|&d| d as usize).collect();
-            return Ok(Shape::new(&dims, in_s.dtype()));
-        }
-    }
     let scales_name = node
         .inputs
         .get(2)
@@ -3984,8 +3932,12 @@ fn resize_output_shape(
     let Some(name) = scales_name else {
         return Err(anyhow!("resize: no scales input"));
     };
-    let scales = eval_f32_const(ctx, name, 0);
-    let Some(scales) = scales.filter(|s| !s.is_empty()) else {
+    let scales = ctx.params.get(name).cloned().or_else(|| {
+        ctx.i64_params
+            .get(name)
+            .map(|v| v.iter().map(|&x| x as f32).collect())
+    });
+    let Some(scales) = scales else {
         return Err(anyhow!("resize: scales not a readable constant"));
     };
     let rank = in_s.rank();

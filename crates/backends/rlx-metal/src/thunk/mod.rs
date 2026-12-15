@@ -1322,6 +1322,28 @@ pub enum Thunk {
         gate_per_channel: bool,
         carry_state: bool,
     },
+    /// Qwen4 3-into-1 fused Conv1d + GDN prep + GatedDeltaNet (`<= 24.2 KiB` TG SMEM, ICB-safe).
+    Qwen4GdnLazyFused3 {
+        args: crate::qwen4_prep::Qwen4GdnFused3Args,
+    },
+    /// Qwen4 hyper-connection collapse (`DequantMatMul + Sigmoid + Mul + Mean`, `<= 8 KiB` TG SMEM).
+    Qwen4HcCollapse {
+        x: usize,
+        w_q: usize,
+        xn: usize,
+        out: usize,
+        m: u32,
+        k: u32,
+        d: u32,
+        hc: u32,
+        scheme_id: u32,
+    },
+    /// Qwen4 hyper-connection combine + grouped RMSNorm + Q8_0 low-rank mix (`32 KiB` TG SMEM).
+    Qwen4HcCombineRmsNormMix {
+        args: crate::qwen4_prep::Qwen4HcCombineMixArgs,
+        w0_q: usize,
+        w1_q: usize,
+    },
 
     GatedDeltaNet {
         q: usize,
@@ -1341,6 +1363,28 @@ pub enum Thunk {
         /// Resume from / write back the external `state` (decode). Explicit flag,
         /// not `state != 0` — arena offset 0 is a valid state slot.
         carry_state: bool,
+    },
+    /// Qwen4 3-into-1 fused Conv1d + GDN prep + GatedDeltaNet (`<= 24.2 KiB` TG SMEM, ICB-safe).
+    Qwen4GdnLazyFused3 {
+        args: crate::qwen4_prep::Qwen4GdnFused3Args,
+    },
+    /// Qwen4 hyper-connection collapse (`DequantMatMul + Sigmoid + Mul + Mean`, `<= 8 KiB` TG SMEM).
+    Qwen4HcCollapse {
+        x: usize,
+        w_q: usize,
+        xn: usize,
+        out: usize,
+        m: u32,
+        k: u32,
+        d: u32,
+        hc: u32,
+        scheme_id: u32,
+    },
+    /// Qwen4 hyper-connection combine + grouped RMSNorm + Q8_0 low-rank mix (`32 KiB` TG SMEM).
+    Qwen4HcCombineRmsNormMix {
+        args: crate::qwen4_prep::Qwen4HcCombineMixArgs,
+        w0_q: usize,
+        w1_q: usize,
     },
     /// Mamba selective scan. Native MSL kernel (`selective_scan`) for f32
     /// with `state_size ≤ 128`; host fallback otherwise.
@@ -2202,15 +2246,6 @@ pub enum Thunk {
         k: u32,
         metric: u32,
     },
-    /// `Op::Custom("umap.knn")` (k ≤ 64): per-row top-k of a square distance
-    /// matrix on the GPU, in place of the host callback that reads the whole
-    /// `[n, n]` matrix on the CPU.
-    UmapKnn {
-        pairwise: usize,
-        out: usize,
-        n: u32,
-        k: u32,
-    },
     /// General `Op::Scan` run as a host fallback: the compiled body loops on
     /// the CPU against the unified-memory arena (same sync pattern as `Fft1d`).
     /// Enables recurrences without a native Metal scan kernel — e.g. the IIR
@@ -2640,7 +2675,6 @@ pub fn thunk_name(t: &Thunk) -> &'static str {
         Thunk::Fft1d { .. } => "fft1d",
         Thunk::Fft1dQ { .. } => "fft1d_q",
         Thunk::VqAssign { .. } => "vq_assign",
-        Thunk::UmapKnn { .. } => "umap_knn",
         Thunk::ScanHost { .. } => "scan_host",
         Thunk::HostOp { .. } => "host_op",
         Thunk::GatherElements { .. } => "gather_elements",
@@ -2651,6 +2685,9 @@ pub fn thunk_name(t: &Thunk) -> &'static str {
         Thunk::RngNormal { .. } => "rng_normal",
         Thunk::RngUniform { .. } => "rng_uniform",
         Thunk::GatedDeltaNet { .. } => "gated_delta_net",
+        Thunk::Qwen4GdnLazyFused3 { .. } => "qwen4_gdn_lazy_fused3",
+        Thunk::Qwen4HcCollapse { .. } => "qwen4_hc_collapse",
+        Thunk::Qwen4HcCombineRmsNormMix { .. } => "qwen4_hc_combine_rms_norm_mix",
         Thunk::GatedDeltaNetBackward { .. } => "gated_delta_net_backward",
         Thunk::SelectiveScan { .. } => "selective_scan",
         Thunk::Sample { .. } => "sample",
@@ -2782,6 +2819,9 @@ impl Thunk {
             // `batch`/`m` from the thunk (not seq-axis scale); marking
             // safe lets bucketed decode bypass whole-graph MPSGraph.
             Thunk::GatedDeltaNet { .. }
+            | Thunk::Qwen4GdnLazyFused3 { .. }
+            | Thunk::Qwen4HcCollapse { .. }
+            | Thunk::Qwen4HcCombineRmsNormMix { .. }
             | Thunk::SelectiveScan { .. }
             | Thunk::Sample { .. }
             | Thunk::Reverse { .. }
@@ -2826,6 +2866,11 @@ impl Thunk {
             }
             _ => false,
         }
+    }
+
+    /// True when this thunk can be recorded into a Metal Indirect Command Buffer.
+    pub fn supports_icb(&self) -> bool {
+        crate::icb::is_icb_compatible(self)
     }
 }
 

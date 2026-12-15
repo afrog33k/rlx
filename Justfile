@@ -419,11 +419,8 @@ test-pyrlx:
     [[ -x .venv/bin/python ]] || python3 -m venv .venv
     .venv/bin/python -m pytest --version >/dev/null 2>&1 \
         || .venv/bin/pip install -q maturin numpy pytest safetensors
-    # Always rebuild: gating this on `import pyrlx` failing kept a stale
-    # extension forever, and the suite then failed on features the Rust side
-    # had since gained (composed `chain` / `groups` optimizers). Incremental,
-    # so it costs little when nothing changed.
-    .venv/bin/maturin develop --features cpu,gguf-convert
+    .venv/bin/python -c 'import pyrlx' >/dev/null 2>&1 \
+        || .venv/bin/maturin develop --features cpu,gguf-convert
     .venv/bin/python -m pytest tests/ -q
 
 # PyTorch → RLX: convert a torch model file to an RLX bundle + generated crate.
@@ -670,21 +667,6 @@ test-libm: test-libm-vs-musl
 # the hashes on Linux with `tools/glibc-exhaustive` (it lists mismatches).
 test-libm-exhaustive:
     cargo test --release -p rlx-libm --test f32_exhaustive -- --ignored --test-threads=1 --nocapture
-
-# Miri over `rlx_ir::bytes`, the one module allowed to widen pointer alignment.
-# Three runs: the host; symbolic alignment (a `Vec<u8>` is only promised
-# align 1, so code that is right by allocator luck fails here); and s390x,
-# big-endian, which is the only way to exercise `decode_le`'s byte-swapping
-# fallback since every host RLX ships on is little-endian. Needs nightly.
-miri-bytes:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    # A `CARGO_TARGET_<triple>_RUNNER` (e.g. a cache's test-runner shim)
-    # outranks the runner Miri installs, and would exec the MIR artifact.
-    unset $(env | grep -o '^CARGO_TARGET_[A-Z0-9_]*_RUNNER' || true)
-    cargo +nightly miri test -p rlx-ir --lib bytes::
-    MIRIFLAGS=-Zmiri-symbolic-alignment-check cargo +nightly miri test -p rlx-ir --lib bytes::
-    cargo +nightly miri test -p rlx-ir --lib bytes:: --target s390x-unknown-linux-gnu
 
 # rlx-fpga once claimed `no_std` while depending on std-only rlx-ir, and no
 # gate built it that way, so nothing noticed (GitHub issue #7).

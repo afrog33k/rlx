@@ -515,11 +515,8 @@ fn run_gguf_gemv_rows_on(device: Device, scheme: QuantScheme, k: usize, n: usize
     let all = run_gguf_gemv_x(device, scheme, k, n, &x);
     for r in 0..m {
         let one = run_gguf_gemv_x(device, scheme, k, n, &x[r * k..(r + 1) * k]);
-        assert_eq!(
-            &all[r * n..(r + 1) * n],
-            one.as_slice(),
-            "{scheme:?} m={m} row {r} differs from the row alone"
-        );
+        let label = format!("{scheme:?}_{device:?}_m{m}_k{k}_n{n}_r{r}");
+        rlx_ir::exact_probe::assert_zero_ulp(&label, one.as_slice(), &all[r * n..(r + 1) * n]);
     }
 }
 
@@ -542,6 +539,10 @@ fn gguf_gemv_cases(device: Device, name: &str) {
         run_gguf_gemv_on(device, scheme, 1024, 10);
         run_gguf_gemv_rows_on(device, scheme, 1024, 10, 2);
         run_gguf_gemv_rows_on(device, scheme, 256, 9, 3);
+        if device == Device::Rocm {
+            run_gguf_gemv_rows_on(device, scheme, 256, 32, 8);
+            run_gguf_gemv_rows_on(device, scheme, 512, 32, 16);
+        }
     }
 }
 

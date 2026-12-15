@@ -92,6 +92,7 @@ impl std::error::Error for HipError {}
 type FnHipInit = unsafe extern "C" fn(c_uint) -> HipError;
 type FnHipGetDeviceCount = unsafe extern "C" fn(*mut c_int) -> HipError;
 type FnHipDeviceGet = unsafe extern "C" fn(*mut HipDevice, c_int) -> HipError;
+type FnHipSetDevice = unsafe extern "C" fn(c_int) -> HipError;
 type FnHipCtxCreate = unsafe extern "C" fn(*mut HipCtx, c_uint, HipDevice) -> HipError;
 type FnHipCtxDestroy = unsafe extern "C" fn(HipCtx) -> HipError;
 type FnHipMemAlloc = unsafe extern "C" fn(*mut HipDeviceptr, c_size_t) -> HipError;
@@ -102,6 +103,8 @@ type FnHipHostFree = unsafe extern "C" fn(*mut c_void) -> HipError;
 type FnHipMemcpyHtoD = unsafe extern "C" fn(HipDeviceptr, *const c_void, c_size_t) -> HipError;
 type FnHipMemcpyDtoH = unsafe extern "C" fn(*mut c_void, HipDeviceptr, c_size_t) -> HipError;
 type FnHipMemcpyDtoD = unsafe extern "C" fn(HipDeviceptr, HipDeviceptr, c_size_t) -> HipError;
+type FnHipMemcpyDtoDAsync =
+    unsafe extern "C" fn(HipDeviceptr, HipDeviceptr, c_size_t, HipStream) -> HipError;
 type FnHipModuleLoadData = unsafe extern "C" fn(*mut HipModule, *const c_void) -> HipError;
 type FnHipModuleGetFn =
     unsafe extern "C" fn(*mut HipFunction, HipModule, *const c_char) -> HipError;
@@ -139,8 +142,90 @@ type FnHipGraphInstantiate = unsafe extern "C" fn(
 type FnHipGraphLaunch = unsafe extern "C" fn(HipGraphExec, HipStream) -> HipError;
 type FnHipGraphDestroy = unsafe extern "C" fn(HipGraph) -> HipError;
 type FnHipGraphExecDestroy = unsafe extern "C" fn(HipGraphExec) -> HipError;
+type FnHipGraphGetNodes =
+    unsafe extern "C" fn(HipGraph, *mut *mut c_void, *mut usize) -> HipError;
+type FnHipStreamIsCapturing = unsafe extern "C" fn(HipStream, *mut c_int) -> HipError;
+
+#[repr(C)]
+pub struct HipGraphInstantiateParams {
+    pub err_node: *mut c_void,
+    pub flags: u64,
+    pub result: i32,
+    pub upload_stream: HipStream,
+}
+type FnHipGraphInstantiateWithParams = unsafe extern "C" fn(
+    *mut HipGraphExec,
+    HipGraph,
+    *mut HipGraphInstantiateParams,
+) -> HipError;
+type FnHipGraphUpload = unsafe extern "C" fn(HipGraphExec, HipStream) -> HipError;
+type FnHipStreamQuery = unsafe extern "C" fn(HipStream) -> HipError;
+
+// HIP Virtual Memory Management (`hipMem*` VMM, ROCm 7.2) for `crate::vmem`.
+pub type HipMemGenericAllocationHandle = *mut c_void;
+pub const HIP_MEM_LOCATION_TYPE_DEVICE: c_int = 1;
+pub const HIP_MEM_ALLOCATION_TYPE_PINNED: u32 = 1;
+pub const HIP_MEM_HANDLE_TYPE_NONE: u32 = 0;
+pub const HIP_MEM_ALLOCATION_GRANULARITY_RECOMMENDED: u32 = 1;
+pub const HIP_MEM_ACCESS_FLAGS_PROT_READWRITE: u32 = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HipMemLocation {
+    pub type_: c_int,
+    pub id: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HipMemAllocationProp {
+    pub type_: u32,
+    pub requested_handle_type: u32,
+    pub location: HipMemLocation,
+    pub win32_handle_metadata: *mut c_void,
+    pub alloc_flags_compression_type: u8,
+    pub alloc_flags_gpu_direct_rdma_capable: u8,
+    pub alloc_flags_usage: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HipMemAccessDesc {
+    pub location: HipMemLocation,
+    pub flags: u32,
+}
+
+type FnHipMemAddressReserve = unsafe extern "C" fn(
+    *mut HipDeviceptr,
+    c_size_t,
+    c_size_t,
+    *mut c_void,
+    u64,
+) -> HipError;
+type FnHipMemAddressFree = unsafe extern "C" fn(HipDeviceptr, c_size_t) -> HipError;
+type FnHipMemCreate = unsafe extern "C" fn(
+    *mut HipMemGenericAllocationHandle,
+    c_size_t,
+    *const HipMemAllocationProp,
+    u64,
+) -> HipError;
+type FnHipMemRelease = unsafe extern "C" fn(HipMemGenericAllocationHandle) -> HipError;
+type FnHipMemMap = unsafe extern "C" fn(
+    HipDeviceptr,
+    c_size_t,
+    c_size_t,
+    HipMemGenericAllocationHandle,
+    u64,
+) -> HipError;
+type FnHipMemUnmap = unsafe extern "C" fn(HipDeviceptr, c_size_t) -> HipError;
+type FnHipMemSetAccess =
+    unsafe extern "C" fn(HipDeviceptr, c_size_t, *const HipMemAccessDesc, c_size_t) -> HipError;
+type FnHipMemGetAllocationGranularity =
+    unsafe extern "C" fn(*mut c_size_t, *const HipMemAllocationProp, u32) -> HipError;
 type FnHipGetDevice = unsafe extern "C" fn(*mut c_int) -> HipError;
 type FnHipGetDevicePropertiesR0600 = unsafe extern "C" fn(*mut c_void, c_int) -> HipError;
+type FnHipDeviceGetPCIBusId = unsafe extern "C" fn(*mut c_char, c_int, c_int) -> HipError;
+type FnHipMemGetInfo = unsafe extern "C" fn(*mut c_size_t, *mut c_size_t) -> HipError;
 
 type FnHiprtcCreate = unsafe extern "C" fn(
     *mut HiprtcProgram,
@@ -172,6 +257,7 @@ pub struct HipRuntime {
     pub hip_init: FnHipInit,
     pub hip_get_device_count: FnHipGetDeviceCount,
     pub hip_device_get: FnHipDeviceGet,
+    pub hip_set_device: Option<FnHipSetDevice>,
     pub hip_ctx_create: FnHipCtxCreate,
     pub hip_ctx_destroy: FnHipCtxDestroy,
     pub hip_mem_alloc: FnHipMemAlloc,
@@ -183,6 +269,7 @@ pub struct HipRuntime {
     pub hip_memcpy_htod: FnHipMemcpyHtoD,
     pub hip_memcpy_dtoh: FnHipMemcpyDtoH,
     pub hip_memcpy_dtod: FnHipMemcpyDtoD,
+    pub hip_memcpy_dtod_async: Option<FnHipMemcpyDtoDAsync>,
     pub hip_module_load_data: FnHipModuleLoadData,
     pub hip_module_get_fn: FnHipModuleGetFn,
     pub hip_module_unload: FnHipModuleUnload,
@@ -201,8 +288,23 @@ pub struct HipRuntime {
     pub hip_graph_launch: FnHipGraphLaunch,
     pub hip_graph_destroy: FnHipGraphDestroy,
     pub hip_graph_exec_destroy: FnHipGraphExecDestroy,
+    pub hip_graph_get_nodes: FnHipGraphGetNodes,
+    pub hip_stream_is_capturing: FnHipStreamIsCapturing,
+    pub hip_graph_instantiate_with_params: FnHipGraphInstantiateWithParams,
+    pub hip_graph_upload: FnHipGraphUpload,
+    pub hip_stream_query: FnHipStreamQuery,
+    pub hip_mem_address_reserve: Option<FnHipMemAddressReserve>,
+    pub hip_mem_address_free: Option<FnHipMemAddressFree>,
+    pub hip_mem_create: Option<FnHipMemCreate>,
+    pub hip_mem_release: Option<FnHipMemRelease>,
+    pub hip_mem_map: Option<FnHipMemMap>,
+    pub hip_mem_unmap: Option<FnHipMemUnmap>,
+    pub hip_mem_set_access: Option<FnHipMemSetAccess>,
+    pub hip_mem_get_allocation_granularity: Option<FnHipMemGetAllocationGranularity>,
     pub hip_get_device: Option<FnHipGetDevice>,
     pub hip_get_device_properties_r0600: Option<FnHipGetDevicePropertiesR0600>,
+    pub hip_device_get_pci_bus_id: Option<FnHipDeviceGetPCIBusId>,
+    pub hip_mem_get_info: Option<FnHipMemGetInfo>,
 
     // hipRTC
     pub hiprtc_create: FnHiprtcCreate,
@@ -252,6 +354,7 @@ impl HipRuntime {
                 hip_init: sym!(hip, b"hipInit", FnHipInit),
                 hip_get_device_count: sym!(hip, b"hipGetDeviceCount", FnHipGetDeviceCount),
                 hip_device_get: sym!(hip, b"hipDeviceGet", FnHipDeviceGet),
+                hip_set_device: sym_opt!(hip, b"hipSetDevice", FnHipSetDevice),
                 hip_ctx_create: sym!(hip, b"hipCtxCreate", FnHipCtxCreate),
                 hip_ctx_destroy: sym!(hip, b"hipCtxDestroy", FnHipCtxDestroy),
                 hip_mem_alloc: sym!(hip, b"hipMalloc", FnHipMemAlloc),
@@ -262,6 +365,7 @@ impl HipRuntime {
                 hip_memcpy_htod: sym!(hip, b"hipMemcpyHtoD", FnHipMemcpyHtoD),
                 hip_memcpy_dtoh: sym!(hip, b"hipMemcpyDtoH", FnHipMemcpyDtoH),
                 hip_memcpy_dtod: sym!(hip, b"hipMemcpyDtoD", FnHipMemcpyDtoD),
+                hip_memcpy_dtod_async: sym_opt!(hip, b"hipMemcpyDtoDAsync", FnHipMemcpyDtoDAsync),
                 hip_module_load_data: sym!(hip, b"hipModuleLoadData", FnHipModuleLoadData),
                 hip_module_get_fn: sym!(hip, b"hipModuleGetFunction", FnHipModuleGetFn),
                 hip_module_unload: sym!(hip, b"hipModuleUnload", FnHipModuleUnload),
@@ -284,12 +388,43 @@ impl HipRuntime {
                 hip_graph_launch: sym!(hip, b"hipGraphLaunch", FnHipGraphLaunch),
                 hip_graph_destroy: sym!(hip, b"hipGraphDestroy", FnHipGraphDestroy),
                 hip_graph_exec_destroy: sym!(hip, b"hipGraphExecDestroy", FnHipGraphExecDestroy),
+                hip_graph_get_nodes: sym!(hip, b"hipGraphGetNodes", FnHipGraphGetNodes),
+                hip_stream_is_capturing: sym!(hip, b"hipStreamIsCapturing", FnHipStreamIsCapturing),
+                hip_graph_instantiate_with_params: sym!(
+                    hip,
+                    b"hipGraphInstantiateWithParams",
+                    FnHipGraphInstantiateWithParams
+                ),
+                hip_graph_upload: sym!(hip, b"hipGraphUpload", FnHipGraphUpload),
+                hip_stream_query: sym!(hip, b"hipStreamQuery", FnHipStreamQuery),
+                hip_mem_address_reserve: sym_opt!(
+                    hip,
+                    b"hipMemAddressReserve",
+                    FnHipMemAddressReserve
+                ),
+                hip_mem_address_free: sym_opt!(hip, b"hipMemAddressFree", FnHipMemAddressFree),
+                hip_mem_create: sym_opt!(hip, b"hipMemCreate", FnHipMemCreate),
+                hip_mem_release: sym_opt!(hip, b"hipMemRelease", FnHipMemRelease),
+                hip_mem_map: sym_opt!(hip, b"hipMemMap", FnHipMemMap),
+                hip_mem_unmap: sym_opt!(hip, b"hipMemUnmap", FnHipMemUnmap),
+                hip_mem_set_access: sym_opt!(hip, b"hipMemSetAccess", FnHipMemSetAccess),
+                hip_mem_get_allocation_granularity: sym_opt!(
+                    hip,
+                    b"hipMemGetAllocationGranularity",
+                    FnHipMemGetAllocationGranularity
+                ),
                 hip_get_device: sym_opt!(hip, b"hipGetDevice", FnHipGetDevice),
                 hip_get_device_properties_r0600: sym_opt!(
                     hip,
                     b"hipGetDevicePropertiesR0600",
                     FnHipGetDevicePropertiesR0600
                 ),
+                hip_device_get_pci_bus_id: sym_opt!(
+                    hip,
+                    b"hipDeviceGetPCIBusId",
+                    FnHipDeviceGetPCIBusId
+                ),
+                hip_mem_get_info: sym_opt!(hip, b"hipMemGetInfo", FnHipMemGetInfo),
 
                 hiprtc_create: sym!(hiprtc, b"hiprtcCreateProgram", FnHiprtcCreate),
                 hiprtc_compile: sym!(hiprtc, b"hiprtcCompileProgram", FnHiprtcCompile),
@@ -342,6 +477,29 @@ impl HipRuntime {
             }
             parse_gcn_arch_name(&buf.0[1160..1160 + 256])
         }
+    }
+
+    /// Query the lowercase PCI bus ID string (`"0000:c4:00.0"`) for `ordinal`.
+    pub fn device_pci_bus_id(&self, ordinal: i32) -> Option<String> {
+        let f = self.hip_device_get_pci_bus_id?;
+        let mut buf = [0u8; 64];
+        let rc = unsafe { f(buf.as_mut_ptr() as *mut c_char, buf.len() as c_int, ordinal) };
+        if rc.ok().is_err() {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let raw = std::str::from_utf8(&buf[..end]).ok()?;
+        let norm = rlx_ir::vram_sysfs::normalize_pci_bdf(raw);
+        (!norm.is_empty()).then_some(norm)
+    }
+
+    /// Query `(free_bytes, total_bytes)` from `hipMemGetInfo`.
+    pub fn mem_get_info(&self) -> Option<(usize, usize)> {
+        let f = self.hip_mem_get_info?;
+        let mut free: c_size_t = 0;
+        let mut total: c_size_t = 0;
+        let rc = unsafe { f(&mut free, &mut total) };
+        rc.ok().ok().map(|()| (free, total))
     }
 
     /// Compile a kernel source string to a `.hsaco` binary blob.
@@ -647,6 +805,17 @@ impl<T> HipBuffer<T> {
         Ok(buf)
     }
 
+    /// Wrap an externally managed VMM pointer as a `HipBuffer<T>`.
+    /// Caller must prevent `Drop` from calling `hipFree` (e.g. `ManuallyDrop` + `forget`).
+    pub unsafe fn from_raw_vmem(rt: Arc<HipRuntime>, ptr: HipDeviceptr, len: usize) -> Self {
+        Self {
+            rt,
+            ptr,
+            len,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
     pub fn copy_from_host(&mut self, src: &[T]) -> Result<(), HipError> {
         let bytes = std::mem::size_of_val(src);
         unsafe { (self.rt.hip_memcpy_htod)(self.ptr, src.as_ptr() as *const c_void, bytes).ok() }
@@ -661,8 +830,6 @@ impl<T> HipBuffer<T> {
 impl<T> Drop for HipBuffer<T> {
     fn drop(&mut self) {
         if self.ptr != 0 {
-            // A free is device work like any other (see `device_lock`).
-            let _device = crate::device::device_lock();
             unsafe {
                 let _ = (self.rt.hip_mem_free)(self.ptr);
             }

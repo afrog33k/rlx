@@ -19,6 +19,7 @@
 
 pub mod arena;
 pub mod backend;
+pub mod strided_view;
 pub mod supported_ops;
 pub mod tuning;
 pub use supported_ops::SUPPORTED_OPS;
@@ -49,6 +50,9 @@ pub mod im2col_host {
     pub use super::host_ops::run_im2col;
 }
 pub mod hc_sinkhorn_gate;
+pub mod fused_ops_hook;
+pub mod gqa_attn_hook;
+pub mod kreg_hook;
 pub mod kernels;
 pub mod launch;
 pub mod rocm_gpu_kernels;
@@ -79,6 +83,8 @@ pub mod mamba2_host {
 pub mod fp8_native;
 pub mod mamba2_gpu;
 pub mod miopen;
+pub mod concat_fold;
+pub mod vmem;
 mod numa_guard;
 #[cfg(feature = "rccl")]
 pub mod rccl;

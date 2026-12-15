@@ -20,7 +20,6 @@
 //!    C-major) but the firmware flattens the NHWC pool output
 //!    `[h, w, c]` H-major. Permute the FC input axis to match.
 
-use rlx_ir::bytes::AlignedCast;
 use rlx_ir::op::*;
 use rlx_ir::*;
 
@@ -348,7 +347,7 @@ fn run_calibration(
         let img_off = cal.arena().byte_offset(xn);
         let buf = cal.arena_mut().raw_buf_mut();
         unsafe {
-            let p = buf.as_mut_ptr().add(img_off).aligned_cast::<f32>();
+            let p = buf.as_mut_ptr().add(img_off) as *mut f32;
             for i in 0..b {
                 let src = dataset.train.image(bi * b + i);
                 for j in 0..PIXELS {
@@ -684,7 +683,7 @@ fn compute_fc_out_scale(
     let img_off = cal.arena().byte_offset(xn);
     let buf = cal.arena_mut().raw_buf_mut();
     unsafe {
-        let p = buf.as_mut_ptr().add(img_off).aligned_cast::<f32>();
+        let p = buf.as_mut_ptr().add(img_off) as *mut f32;
         for i in 0..b {
             let src = dataset.train.image(i);
             for j in 0..PIXELS {

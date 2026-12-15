@@ -1,7 +1,3 @@
-# RLX — versatile ML compiler + runtime.
-# Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
-# SPDX-License-Identifier: MIT OR Apache-2.0
-
 """Writes numpy_reference.txt: NumPy / SciPy results for rlx-zlinalg's tests.
 
 usage: python gen_numpy_reference.py  (needs numpy and scipy)

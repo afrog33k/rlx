@@ -536,7 +536,19 @@ kernel_cache!(
     rlx_gpu_kernels::unary_cuda_src(),
     "unary"
 );
+kernel_cache!(
+    UNARY_STRIDED,
+    unary_strided_kernel,
+    rlx_gpu_kernels::unary_cuda_src(),
+    "unary_strided"
+);
 kernel_cache!(COPY, copy_kernel, COPY_CU, "copy");
+kernel_cache!(
+    COPY_KV_SLOTS,
+    copy_kv_slots_kernel,
+    COPY_CU,
+    "copy_kv_slots"
+);
 kernel_cache!(
     MATMUL,
     matmul_kernel,
@@ -561,6 +573,12 @@ kernel_cache!(
     GEMV_SPLITK_CU,
     "gemv_splitk"
 );
+kernel_cache!(
+    GEMV_M1_F32,
+    gemv_m1_f32_kernel,
+    GEMV_SPLITK_CU,
+    "gemv_m1_f32"
+);
 kernel_cache!(COMPARE, compare_kernel, COMPARE_CU, "compare");
 kernel_cache!(WHEREK, where_kernel, WHERE_CU, "where_select");
 kernel_cache!(FMA, fma_kernel, FMA_CU, "fma_elem");
@@ -574,6 +592,12 @@ kernel_cache!(
     "argreduce_row"
 );
 kernel_cache!(SOFTMAX, softmax_kernel, SOFTMAX_CU, "softmax");
+kernel_cache!(
+    SOFTMAX_STRIDED,
+    softmax_strided_kernel,
+    SOFTMAX_CU,
+    "softmax_strided"
+);
 kernel_cache!(
     SOFTMAX_ROWS,
     softmax_rows_kernel,
@@ -617,6 +641,12 @@ kernel_cache!(
     "softmax_cross_entropy_backward"
 );
 kernel_cache!(LAYERNORM, layernorm_kernel, LAYERNORM_CU, "rlx_norm");
+kernel_cache!(
+    LAYERNORM_STRIDED,
+    layernorm_strided_kernel,
+    LAYERNORM_CU,
+    "rlx_norm_strided"
+);
 // The shared gated delta-net recurrence (CUDA's): one block per
 // (batch, head), one thread per state row.
 kernel_cache!(
@@ -624,6 +654,48 @@ kernel_cache!(
     gated_delta_net_kernel,
     GATED_DELTA_NET_CU,
     "gated_delta_net"
+);
+kernel_cache!(
+    GATED_DELTA_NET_STRIDED,
+    gated_delta_net_strided_kernel,
+    GATED_DELTA_NET_CU,
+    "gated_delta_net_strided"
+);
+kernel_cache!(
+    GATED_DELTA_NET_CKPT,
+    gated_delta_net_ckpt_kernel,
+    GATED_DELTA_NET_CU,
+    "gated_delta_net_ckpt"
+);
+kernel_cache!(
+    GATED_DELTA_NET_CKPT_STRIDED,
+    gated_delta_net_ckpt_strided_kernel,
+    GATED_DELTA_NET_CU,
+    "gated_delta_net_ckpt_strided"
+);
+kernel_cache!(
+    GATED_DELTA_NET_LAZY_STRIDED,
+    gated_delta_net_lazy_strided_kernel,
+    GATED_DELTA_NET_CU,
+    "gated_delta_net_lazy_strided"
+);
+kernel_cache!(
+    QWEN4_GDN_LAZY_FUSED3,
+    qwen4_gdn_lazy_fused3_kernel,
+    GATED_DELTA_NET_CU,
+    "qwen4_gdn_lazy_fused3"
+);
+kernel_cache!(
+    QWEN4_GDN_FUSED3_M1,
+    qwen4_gdn_fused3_m1_kernel,
+    GATED_DELTA_NET_CU,
+    "qwen4_gdn_fused3_m1"
+);
+kernel_cache!(
+    QWEN4_GDN_LAZY_FUSED3_5L,
+    qwen4_gdn_lazy_fused3_5l_kernel,
+    GATED_DELTA_NET_CU,
+    "qwen4_gdn_lazy_fused3_5l"
 );
 kernel_cache!(
     LAYER_NORM_BWD_INPUT,
@@ -765,6 +837,7 @@ kernel_cache!(
 kernel_cache!(NARROW, narrow_kernel, NARROW_CU, "narrow");
 kernel_cache!(KV_APPEND, kv_append_kernel, KV_APPEND_CU, "kv_append");
 kernel_cache!(CONCAT, concat_kernel, CONCAT_CU, "concat");
+kernel_cache!(CONCAT_GROUP, concat_group_kernel, CONCAT_CU, "concat_group");
 kernel_cache!(TRANSPOSE, transpose_kernel, TRANSPOSE_CU, "transpose");
 kernel_cache!(EXPAND, expand_kernel, EXPAND_CU, "expand");
 kernel_cache!(ATTENTION, attention_kernel, ATTENTION_CU, "attention");
@@ -788,22 +861,59 @@ kernel_cache!(
     "attention_warp_split"
 );
 kernel_cache!(
+    ATTENTION_WARP_GQA,
+    attention_warp_gqa_kernel,
+    ATTENTION_WARP_CU,
+    "attention_warp_gqa"
+);
+kernel_cache!(
+    ATTENTION_WARP_SPLIT_GQA,
+    attention_warp_split_gqa_kernel,
+    ATTENTION_WARP_CU,
+    "attention_warp_split_gqa"
+);
+kernel_cache!(
+    DFLASH_GQA_ATTN_SPLITK,
+    dflash_gqa_attn_splitk_kernel,
+    ATTENTION_WARP_CU,
+    "dflash_gqa_attn_splitk"
+);
+kernel_cache!(
+    DFLASH_GQA_ATTN_COMBINE,
+    dflash_gqa_attn_combine_kernel,
+    ATTENTION_WARP_CU,
+    "dflash_gqa_attn_combine"
+);
+kernel_cache!(
+    DFLASH_GQA_ATTN_SPLITK_LDS,
+    dflash_gqa_attn_splitk_lds_kernel,
+    ATTENTION_WARP_CU,
+    "dflash_gqa_attn_splitk_lds"
+);
+kernel_cache!(
     ATTENTION_BWD,
     attention_bwd_kernel,
     ATTENTION_BWD_CU,
     "attention_bwd"
 );
 kernel_cache!(ARGMAX, argmax_kernel, ARGMAX_CU, "argmax");
-kernel_cache!(
-    UMAP_KNN_TOPK,
-    umap_knn_topk_kernel,
-    UMAP_KNN_TOPK_CU,
-    "umap_knn_topk"
-);
+kernel_cache!(ARGMAX_BLOCK, argmax_block_kernel, ARGMAX_CU, "argmax_block");
 kernel_cache!(ROPE, rope_kernel, ROPE_CU, "rope");
 kernel_cache!(CUMSUM, cumsum_kernel, CUMSUM_CU, "cumsum");
 kernel_cache!(CUM_SCAN, cum_scan_kernel, CUM_SCAN_CU, "cum_scan");
 kernel_cache!(TOPK, topk_kernel, TOPK_CU, "topk");
+kernel_cache!(
+    TOPK_SPLIT_PART1,
+    topk_split_part1_kernel,
+    TOPK_CU,
+    "topk_split_part1"
+);
+kernel_cache!(
+    TOPK_SPLIT_PART2,
+    topk_split_part2_kernel,
+    TOPK_CU,
+    "topk_split_part2"
+);
 kernel_cache!(
     GROUPED_MATMUL,
     grouped_matmul_kernel,
@@ -889,6 +999,36 @@ kernel_cache!(
     DEQUANT_GGUF_CU,
     "dequant_gguf"
 );
+kernel_cache!(
+    DEQUANT_GGUF_F32_TO_F16,
+    dequant_gguf_f32_to_f16_kernel,
+    DEQUANT_GGUF_CU,
+    "dequant_gguf_f32_to_f16"
+);
+kernel_cache!(
+    DEQUANT_GGUF_INDEXED,
+    dequant_gguf_indexed_kernel,
+    DEQUANT_GGUF_CU,
+    "dequant_gguf_indexed"
+);
+kernel_cache!(
+    NVFP4_GGUF_GROUPED_K2304,
+    nvfp4_gguf_grouped_gemv_k2304_kernel,
+    rlx_gpu_kernels::rocm::NVFP4_GGUF_GROUPED_CU,
+    "nvfp4_gguf_grouped_gemv_k2304"
+);
+kernel_cache!(
+    NVFP4_GGUF_GROUPED_K1152,
+    nvfp4_gguf_grouped_gemv_k1152_kernel,
+    rlx_gpu_kernels::rocm::NVFP4_GGUF_GROUPED_CU,
+    "nvfp4_gguf_grouped_gemv_k1152"
+);
+kernel_cache!(
+    MATMUL_BT,
+    matmul_bt_kernel,
+    rlx_gpu_kernels::MATMUL_BT_CU,
+    "matmul_bt"
+);
 // Fused Q4_K GEMV (m == 1) from the SHARED gpu-kernels source rlx-cuda already
 // uses. Without it every ROCm decode step dequantized each weight into f32
 // scratch and ran a gemm — for Muse-Glimmer-30B that is ~111 GB of scratch
@@ -913,6 +1053,607 @@ kernel_cache!(
     dequant_matmul_gguf_gemv_rows_kernel,
     DEQUANT_MATMUL_GGUF_CU,
     "dequant_matmul_gguf_gemv_rows"
+);
+// Capture-safe routed MoE GGUF GEMV.
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_ROUTED,
+    dequant_grouped_matmul_gguf_routed_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_grouped_matmul_gguf_routed"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_ROUTED_STRIDED,
+    dequant_grouped_matmul_gguf_routed_strided_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_grouped_matmul_gguf_routed_strided"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GEMV_Q8_0,
+    dequant_matmul_gguf_gemv_q8_0_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gemv_q8_0"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GEMV_Q6_K,
+    dequant_matmul_gguf_gemv_q6_k_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gemv_q6_k"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GEMV_Q4_K,
+    dequant_matmul_gguf_gemv_q4_k_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gemv_q4_k"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GEMV_IQ4_XS,
+    dequant_matmul_gguf_gemv_iq4_xs_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gemv_iq4_xs"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GEMV_Q5_K,
+    dequant_matmul_gguf_gemv_q5_k_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gemv_q5_k"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GEMV_Q8_0_COL,
+    dequant_matmul_gguf_gemv_q8_0_col_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gemv_q8_0_col"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GEMV_Q8_0_SPLITK,
+    dequant_matmul_gguf_gemv_q8_0_splitk_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gemv_q8_0_splitk"
+);
+kernel_cache!(
+    DEQUANT_GROUPED_MATMUL_GGUF_ROUTED_IQ4_XS,
+    dequant_grouped_matmul_gguf_routed_iq4_xs_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_grouped_matmul_gguf_routed_iq4_xs"
+);
+kernel_cache!(
+    DEQUANT_GROUPED_MATMUL_GGUF_ROUTED_Q4_K,
+    dequant_grouped_matmul_gguf_routed_q4_k_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_grouped_matmul_gguf_routed_q4_k"
+);
+kernel_cache!(
+    DEQUANT_GROUPED_MATMUL_GGUF_ROUTED_Q8_0,
+    dequant_grouped_matmul_gguf_routed_q8_0_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_grouped_matmul_gguf_routed_q8_0"
+);
+kernel_cache!(
+    DEQUANT_GROUPED_MATMUL_GGUF_ROUTED_Q6_K,
+    dequant_grouped_matmul_gguf_routed_q6_k_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_grouped_matmul_gguf_routed_q6_k"
+);
+kernel_cache!(
+    DEQUANT_GROUPED_MATMUL_GGUF_ROUTED_IQ4_XS_STRIDED,
+    dequant_grouped_matmul_gguf_routed_iq4_xs_strided_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_grouped_matmul_gguf_routed_iq4_xs_strided"
+);
+kernel_cache!(
+    DEQUANT_GROUPED_MATMUL_GGUF_ROUTED_Q4_K_STRIDED,
+    dequant_grouped_matmul_gguf_routed_q4_k_strided_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_grouped_matmul_gguf_routed_q4_k_strided"
+);
+kernel_cache!(
+    DEQUANT_GROUPED_MATMUL_GGUF_ROUTED_Q8_0_STRIDED,
+    dequant_grouped_matmul_gguf_routed_q8_0_strided_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_grouped_matmul_gguf_routed_q8_0_strided"
+);
+kernel_cache!(
+    DEQUANT_GROUPED_MATMUL_GGUF_ROUTED_Q6_K_STRIDED,
+    dequant_grouped_matmul_gguf_routed_q6_k_strided_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_grouped_matmul_gguf_routed_q6_k_strided"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GEMV_ROWS_Q8_0,
+    dequant_matmul_gguf_gemv_rows_q8_0_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gemv_rows_q8_0"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GEMV_ROWS_Q6_K,
+    dequant_matmul_gguf_gemv_rows_q6_k_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gemv_rows_q6_k"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GEMV_ROWS_Q6_K_K256,
+    dequant_matmul_gguf_gemv_rows_q6_k_k256_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gemv_rows_q6_k_k256"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GEMV_ROWS_Q4_K,
+    dequant_matmul_gguf_gemv_rows_q4_k_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gemv_rows_q4_k"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GEMV_ROWS_IQ4_XS,
+    dequant_matmul_gguf_gemv_rows_iq4_xs_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gemv_rows_iq4_xs"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GEMV_ROWS_Q5_K,
+    dequant_matmul_gguf_gemv_rows_q5_k_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gemv_rows_q5_k"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GEMV_ROWS_Q8_0_COL,
+    dequant_matmul_gguf_gemv_rows_q8_0_col_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gemv_rows_q8_0_col"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GEMV_ROWS_Q8_0_SPLITK,
+    dequant_matmul_gguf_gemv_rows_q8_0_splitk_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gemv_rows_q8_0_splitk"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_SPLITK_REDUCE,
+    dequant_matmul_gguf_splitk_reduce_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_splitk_reduce"
+);
+kernel_cache!(
+    DEQUANT_GROUPED_MATMUL_GGUF_ROUTED_IQ4_XS_SWIGLU_STRIDED,
+    dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_strided_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_strided"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_Q8_0_COL_MULTI,
+    dequant_matmul_gguf_q8_0_col_multi_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_q8_0_col_multi"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_Q8_0_COL_SWIGLU,
+    dequant_matmul_gguf_q8_0_col_swiglu_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_q8_0_col_swiglu"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_Q8_0_MULTI,
+    dequant_matmul_gguf_q8_0_multi_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_q8_0_multi"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_Q5_K_MULTI,
+    dequant_matmul_gguf_q5_k_multi_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_q5_k_multi"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_Q5_K_MULTI_TILED,
+    dequant_matmul_gguf_q5_k_multi_tiled_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_q5_k_multi_tiled"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_Q5_K_MULTI_TILED_FAST,
+    dequant_matmul_gguf_q5_k_multi_tiled_fast_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_q5_k_multi_tiled_fast"
+);
+kernel_cache!(
+    DEQUANT_GROUPED_MATMUL_GGUF_ROUTED_Q4_K_K512_STRIDED,
+    dequant_grouped_matmul_gguf_routed_q4_k_k512_strided_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_grouped_matmul_gguf_routed_q4_k_k512_strided"
+);
+kernel_cache!(
+    DEQUANT_GROUPED_MATMUL_GGUF_ROUTED_Q4_K_K512_COMBINE,
+    dequant_grouped_matmul_gguf_routed_q4_k_k512_combine_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_grouped_matmul_gguf_routed_q4_k_k512_combine"
+);
+kernel_cache!(
+    MOE_DEDUP_BUCKET,
+    moe_dedup_bucket_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "moe_dedup_bucket"
+);
+kernel_cache!(
+    DEQUANT_GROUPED_MATMUL_GGUF_ROUTED_IQ4_XS_SWIGLU_DEDUP,
+    dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_dedup_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_dedup"
+);
+kernel_cache!(
+    DEQUANT_GROUPED_MATMUL_GGUF_ROUTED_Q4_K_K512_DEDUP,
+    dequant_grouped_matmul_gguf_routed_q4_k_k512_dedup_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_grouped_matmul_gguf_routed_q4_k_k512_dedup"
+);
+kernel_cache!(
+    DEQUANT_GROUPED_MATMUL_GGUF_ROUTED_IQ4_XS_SWIGLU_RIDE_Q8_STRIDED,
+    dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_ride_q8_strided_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_ride_q8_strided"
+);
+kernel_cache!(
+    DEQUANT_GROUPED_MATMUL_GGUF_ROUTED_IQ4_XS_SWIGLU_RIDE_Q8_DEDUP,
+    dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_ride_q8_dedup_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_ride_q8_dedup"
+);
+kernel_cache!(
+    DEQUANT_GROUPED_MATMUL_GGUF_ROUTED_Q4_K_K512_COMBINE_WITH_SHARED_Q8,
+    dequant_grouped_matmul_gguf_routed_q4_k_k512_combine_with_shared_q8_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_grouped_matmul_gguf_routed_q4_k_k512_combine_with_shared_q8"
+);
+kernel_cache!(
+    DEQUANT_GROUPED_MATMUL_GGUF_ROUTED_Q4_K_K512_RIDE_Q8_DEDUP,
+    dequant_grouped_matmul_gguf_routed_q4_k_k512_ride_q8_dedup_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_grouped_matmul_gguf_routed_q4_k_k512_ride_q8_dedup"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GEMV_ROWS_Q6_K_WMMA_GFX12,
+    dequant_matmul_gguf_gemv_rows_q6_k_wmma_gfx12_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gemv_rows_q6_k_wmma_gfx12"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_HC_COMBINE_RMS_NORM_MIX_Q8_0,
+    dequant_matmul_gguf_hc_combine_rms_norm_mix_q8_0_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_hc_combine_rms_norm_mix_q8_0"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GDN_GATED_RMS_NORM_Q8_0,
+    dequant_matmul_gguf_gdn_gated_rms_norm_q8_0_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gdn_gated_rms_norm_q8_0"
+);
+kernel_cache!(
+    QWEN4_CARRIED_CONV1D_GDN_PREP,
+    qwen4_carried_conv1d_gdn_prep_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_carried_conv1d_gdn_prep"
+);
+kernel_cache!(
+    QWEN4_CARRIED_CONV1D_RING_GDN_PREP,
+    qwen4_carried_conv1d_ring_gdn_prep_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_carried_conv1d_ring_gdn_prep"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GEMV_ROWS_Q8_0_TILED,
+    dequant_matmul_gguf_gemv_rows_q8_0_tiled_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gemv_rows_q8_0_tiled"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_GEMV_ROWS_Q6_K_TILED,
+    dequant_matmul_gguf_gemv_rows_q6_k_tiled_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_gemv_rows_q6_k_tiled"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_HC_COLLAPSE_Q6_K_K256,
+    dequant_matmul_gguf_hc_collapse_q6_k_k256_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_hc_collapse_q6_k_k256"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_HC_COLLAPSE_Q6_K_K256_TILED_FAST,
+    dequant_matmul_gguf_hc_collapse_q6_k_k256_tiled_fast_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_hc_collapse_q6_k_k256_tiled_fast"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_HC_COLLAPSE_Q8_0_K256,
+    dequant_matmul_gguf_hc_collapse_q8_0_k256_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_hc_collapse_q8_0_k256"
+);
+kernel_cache!(
+    DEQUANT_Q6_K_TO_Q4_64,
+    dequant_q6_k_to_q4_64_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_q6_k_to_q4_64"
+);
+kernel_cache!(
+    DEQUANT_Q6_K_TO_Q4_64_WITH_NORMS,
+    dequant_q6_k_to_q4_64_with_norms_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_q6_k_to_q4_64_with_norms"
+);
+kernel_cache!(
+    DEQUANT_LMHEAD_FINALIZE_ROW_NORMS,
+    dequant_lmhead_finalize_row_norms_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_lmhead_finalize_row_norms"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_LMHEAD_Q4_64_SCREEN,
+    dequant_matmul_gguf_lmhead_q4_64_screen_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_lmhead_q4_64_screen"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_LMHEAD_X_NORMS,
+    dequant_matmul_gguf_lmhead_x_norms_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_lmhead_x_norms"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_LMHEAD_CERT_BOUNDS_P1,
+    dequant_matmul_gguf_lmhead_cert_bounds_p1_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_lmhead_cert_bounds_p1"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_LMHEAD_CERT_BOUNDS_P2,
+    dequant_matmul_gguf_lmhead_cert_bounds_p2_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_lmhead_cert_bounds_p2"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_LMHEAD_CERT_FILTER,
+    dequant_matmul_gguf_lmhead_cert_filter_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_lmhead_cert_filter"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_LMHEAD_PICK_TOP2,
+    dequant_matmul_gguf_lmhead_pick_top2_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_lmhead_pick_top2"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_LMHEAD_Q6_K_VERIFY,
+    dequant_matmul_gguf_lmhead_q6_k_verify_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_lmhead_q6_k_verify"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_LMHEAD_Q6_K_VERIFY_CERT,
+    dequant_matmul_gguf_lmhead_q6_k_verify_cert_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_lmhead_q6_k_verify_cert"
+);
+kernel_cache!(
+    DEQUANT_MATMUL_GGUF_LMHEAD_FINAL_ARGMAX,
+    dequant_matmul_gguf_lmhead_final_argmax_kernel,
+    DEQUANT_MATMUL_GGUF_CU,
+    "dequant_matmul_gguf_lmhead_final_argmax"
+);
+kernel_cache!(
+    RLX_CAUSAL_CONV_RESIDUAL,
+    rlx_causal_conv_residual_kernel,
+    FUSED_INKLING2_CU,
+    "rlx_causal_conv_residual"
+);
+kernel_cache!(
+    RLX_L2_ROW_CLIP,
+    rlx_l2_row_clip_kernel,
+    FUSED_INKLING2_CU,
+    "rlx_l2_row_clip"
+);
+kernel_cache!(
+    RLX_SOFTCAP_SWIGLU,
+    rlx_softcap_swiglu_kernel,
+    FUSED_INKLING2_CU,
+    "rlx_softcap_swiglu"
+);
+kernel_cache!(
+    RLX_TANH_GATE_BLEND,
+    rlx_tanh_gate_blend_kernel,
+    FUSED_INKLING2_CU,
+    "rlx_tanh_gate_blend"
+);
+kernel_cache!(
+    LLADA2_GROUP_LIMITED_GATE,
+    llada2_group_limited_gate_kernel,
+    LLADA2_GATE_CU,
+    "llada2_group_limited_gate"
+);
+kernel_cache!(
+    QWEN4_HC_GROUPED_RMS_NORM,
+    qwen4_hc_grouped_rms_norm_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_hc_grouped_rms_norm"
+);
+kernel_cache!(
+    QWEN4_HC_LO_SILU,
+    qwen4_hc_lo_silu_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_hc_lo_silu"
+);
+kernel_cache!(
+    QWEN4_HC_MIX_COLLAPSE,
+    qwen4_hc_mix_collapse_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_hc_mix_collapse"
+);
+kernel_cache!(
+    QWEN4_HC_COMBINE,
+    qwen4_hc_combine_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_hc_combine"
+);
+kernel_cache!(
+    QWEN4_SWIGLU2,
+    qwen4_swiglu2_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_swiglu2"
+);
+kernel_cache!(
+    QWEN4_MOE_COMBINE,
+    qwen4_moe_combine_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_moe_combine"
+);
+kernel_cache!(
+    QWEN4_MOE_COMBINE_STRIDED,
+    qwen4_moe_combine_strided_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_moe_combine_strided"
+);
+kernel_cache!(
+    QWEN4_HC_COMBINE_RMS_NORM,
+    qwen4_hc_combine_rms_norm_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_hc_combine_rms_norm"
+);
+kernel_cache!(
+    QWEN4_MOE_ROUTER,
+    qwen4_moe_router_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_moe_router"
+);
+kernel_cache!(
+    QWEN4_MOE_ROUTER_PROJ,
+    qwen4_moe_router_proj_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_moe_router_proj"
+);
+kernel_cache!(
+    QWEN4_ROUTER_SPLITK_F32,
+    qwen4_router_splitk_f32_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_router_splitk_f32"
+);
+kernel_cache!(
+    QWEN4_ROUTER_REDUCE_TOPK,
+    qwen4_router_reduce_topk_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_router_reduce_topk"
+);
+kernel_cache!(
+    QWEN4_SIGMOID_MUL,
+    qwen4_sigmoid_mul_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_sigmoid_mul"
+);
+kernel_cache!(
+    QWEN4_CARRIED_CONV1D,
+    qwen4_carried_conv1d_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_carried_conv1d"
+);
+kernel_cache!(
+    QWEN4_CARRIED_CONV1D_RING,
+    qwen4_carried_conv1d_ring_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_carried_conv1d_ring"
+);
+kernel_cache!(
+    QWEN4_GDN_PREP,
+    qwen4_gdn_prep_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_gdn_prep"
+);
+kernel_cache!(
+    QWEN4_GDN_GATED_RMS_NORM,
+    qwen4_gdn_gated_rms_norm_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_gdn_gated_rms_norm"
+);
+kernel_cache!(
+    QWEN4_PER_HEAD_RMS_ROPE,
+    qwen4_per_head_rms_rope_kernel,
+    QWEN4_FUSED_CU,
+    "qwen4_per_head_rms_rope"
+);
+kernel_cache!(
+    QWEN4_QSA_POOL_BLOCKS,
+    qwen4_qsa_pool_blocks_kernel,
+    QWEN4_QSA_LONGCTX_CU,
+    "qwen4_qsa_pool_blocks"
+);
+kernel_cache!(
+    QWEN4_QSA_SCORE_BLOCKS,
+    qwen4_qsa_score_blocks_kernel,
+    QWEN4_QSA_LONGCTX_CU,
+    "qwen4_qsa_score_blocks"
+);
+kernel_cache!(
+    QWEN4_QSA_SELECT_TOPK,
+    qwen4_qsa_select_topk_kernel,
+    QWEN4_QSA_LONGCTX_CU,
+    "qwen4_qsa_select_topk"
+);
+kernel_cache!(
+    QWEN4_QSA_COMMIT_TAIL,
+    qwen4_qsa_commit_tail_kernel,
+    QWEN4_QSA_LONGCTX_CU,
+    "qwen4_qsa_commit_tail"
+);
+kernel_cache!(
+    QWEN4_KV_QUANTIZE_Q8,
+    qwen4_kv_quantize_q8_kernel,
+    QWEN4_QSA_LONGCTX_CU,
+    "qwen4_kv_quantize_q8"
+);
+kernel_cache!(
+    QWEN4_KV_ATTEND_Q8_WARP,
+    qwen4_kv_attend_q8_warp_kernel,
+    QWEN4_QSA_LONGCTX_CU,
+    "qwen4_kv_attend_q8_warp"
+);
+kernel_cache!(
+    QWEN4_KV_ATTEND_Q8_WARP_TAIL,
+    qwen4_kv_attend_q8_warp_tail_kernel,
+    QWEN4_QSA_LONGCTX_CU,
+    "qwen4_kv_attend_q8_warp_tail"
+);
+kernel_cache!(
+    QWEN4_KV_ATTEND_Q8_SPLIT,
+    qwen4_kv_attend_q8_split_kernel,
+    QWEN4_QSA_LONGCTX_CU,
+    "qwen4_kv_attend_q8_split"
+);
+kernel_cache!(
+    QWEN4_KV_ATTEND_Q8_WMMA_QUAD_F16,
+    qwen4_kv_attend_q8_wmma_quad_f16_kernel,
+    QWEN4_QSA_LONGCTX_CU,
+    "qwen4_kv_attend_q8_wmma_quad_f16"
+);
+kernel_cache!(
+    QWEN4_DFLASH_DYN_CONV,
+    dflash_dyn_conv_kernel,
+    QWEN4_FUSED_CU,
+    "dflash_dyn_conv"
+);
+kernel_cache!(
+    QWEN4_DFLASH_SWIGLU_SPLIT,
+    dflash_swiglu_split_kernel,
+    QWEN4_FUSED_CU,
+    "dflash_swiglu_split"
+);
+kernel_cache!(
+    MATMUL_F32_SKINNY_SPLITK,
+    matmul_f32_skinny_splitk_kernel,
+    QWEN4_FUSED_CU,
+    "matmul_f32_skinny_splitk"
+);
+kernel_cache!(
+    MATMUL_F32_SKINNY_REDUCE,
+    matmul_f32_skinny_reduce_kernel,
+    QWEN4_FUSED_CU,
+    "matmul_f32_skinny_reduce"
 );
 kernel_cache!(SAMPLE, sample_kernel, SAMPLE_CU, "sample");
 // On-device Philox4×32-10 RNG (shared `rng_philox.cu`, bit-matched to
@@ -1200,6 +1941,7 @@ pub fn prewarm_all(ctx: &Arc<RocmContext>) {
     let _ = fused_binary_unary_kernel(ctx);
     let _ = unary_kernel(ctx);
     let _ = copy_kernel(ctx);
+    let _ = copy_kv_slots_kernel(ctx);
     let _ = matmul_kernel(ctx);
     let _ = matmul_epilogue_kernel(ctx);
     let _ = compare_kernel(ctx);
@@ -1233,13 +1975,85 @@ pub fn prewarm_all(ctx: &Arc<RocmContext>) {
     let _ = attention_row_kernel(ctx);
     let _ = attention_warp_kernel(ctx);
     let _ = attention_warp_split_kernel(ctx);
+    let _ = attention_warp_gqa_kernel(ctx);
+    let _ = attention_warp_split_gqa_kernel(ctx);
+    let _ = dflash_gqa_attn_splitk_kernel(ctx);
+    let _ = dflash_gqa_attn_splitk_lds_kernel(ctx);
+    let _ = dflash_gqa_attn_combine_kernel(ctx);
+    let _ = qwen4_hc_grouped_rms_norm_kernel(ctx);
+    let _ = qwen4_hc_lo_silu_kernel(ctx);
+    let _ = qwen4_hc_mix_collapse_kernel(ctx);
+    let _ = qwen4_hc_combine_kernel(ctx);
+    let _ = qwen4_swiglu2_kernel(ctx);
+    let _ = qwen4_moe_combine_kernel(ctx);
+    let _ = qwen4_moe_combine_strided_kernel(ctx);
+    let _ = qwen4_hc_combine_rms_norm_kernel(ctx);
+    let _ = qwen4_moe_router_kernel(ctx);
+    let _ = qwen4_moe_router_proj_kernel(ctx);
+    let _ = qwen4_router_splitk_f32_kernel(ctx);
+    let _ = qwen4_router_reduce_topk_kernel(ctx);
+    let _ = qwen4_sigmoid_mul_kernel(ctx);
+    let _ = qwen4_carried_conv1d_kernel(ctx);
+    let _ = qwen4_carried_conv1d_ring_kernel(ctx);
+    let _ = gated_delta_net_lazy_strided_kernel(ctx);
+    let _ = qwen4_gdn_lazy_fused3_kernel(ctx);
+    let _ = qwen4_gdn_fused3_m1_kernel(ctx);
+    let _ = qwen4_gdn_lazy_fused3_5l_kernel(ctx);
+    let _ = qwen4_gdn_prep_kernel(ctx);
+    let _ = qwen4_gdn_gated_rms_norm_kernel(ctx);
+    let _ = qwen4_per_head_rms_rope_kernel(ctx);
+    let _ = dflash_dyn_conv_kernel(ctx);
+    let _ = dflash_swiglu_split_kernel(ctx);
+    let _ = matmul_f32_skinny_splitk_kernel(ctx);
+    let _ = matmul_f32_skinny_reduce_kernel(ctx);
+    let _ = dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_strided_kernel(ctx);
+    let _ = dequant_matmul_gguf_q8_0_col_multi_kernel(ctx);
+    let _ = dequant_matmul_gguf_q8_0_col_swiglu_kernel(ctx);
+    let _ = dequant_matmul_gguf_q8_0_multi_kernel(ctx);
+    let _ = dequant_matmul_gguf_q5_k_multi_kernel(ctx);
+    let _ = dequant_matmul_gguf_q5_k_multi_tiled_kernel(ctx);
+    let _ = dequant_matmul_gguf_q5_k_multi_tiled_fast_kernel(ctx);
+    let _ = dequant_grouped_matmul_gguf_routed_q4_k_k512_strided_kernel(ctx);
+    let _ = dequant_grouped_matmul_gguf_routed_q4_k_k512_combine_kernel(ctx);
+    let _ = moe_dedup_bucket_kernel(ctx);
+    let _ = dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_dedup_kernel(ctx);
+    let _ = dequant_grouped_matmul_gguf_routed_q4_k_k512_dedup_kernel(ctx);
+    let _ = dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_ride_q8_strided_kernel(ctx);
+    let _ = dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_ride_q8_dedup_kernel(ctx);
+    let _ = dequant_grouped_matmul_gguf_routed_q4_k_k512_combine_with_shared_q8_kernel(ctx);
+    let _ = dequant_grouped_matmul_gguf_routed_q4_k_k512_ride_q8_dedup_kernel(ctx);
+    let _ = dequant_matmul_gguf_gemv_rows_q6_k_wmma_gfx12_kernel(ctx);
+    let _ = dequant_matmul_gguf_hc_combine_rms_norm_mix_q8_0_kernel(ctx);
+    let _ = dequant_matmul_gguf_gdn_gated_rms_norm_q8_0_kernel(ctx);
+    let _ = qwen4_carried_conv1d_gdn_prep_kernel(ctx);
+    let _ = qwen4_carried_conv1d_ring_gdn_prep_kernel(ctx);
+    let _ = dequant_matmul_gguf_gemv_rows_q8_0_tiled_kernel(ctx);
+    let _ = dequant_matmul_gguf_gemv_rows_q6_k_tiled_kernel(ctx);
+    let _ = dequant_matmul_gguf_hc_collapse_q6_k_k256_kernel(ctx);
+    let _ = dequant_matmul_gguf_hc_collapse_q6_k_k256_tiled_fast_kernel(ctx);
+    let _ = dequant_matmul_gguf_hc_collapse_q8_0_k256_kernel(ctx);
+    let _ = dequant_q6_k_to_q4_64_kernel(ctx);
+    let _ = dequant_q6_k_to_q4_64_with_norms_kernel(ctx);
+    let _ = dequant_lmhead_finalize_row_norms_kernel(ctx);
+    let _ = dequant_matmul_gguf_lmhead_q4_64_screen_kernel(ctx);
+    let _ = dequant_matmul_gguf_lmhead_x_norms_kernel(ctx);
+    let _ = dequant_matmul_gguf_lmhead_cert_bounds_p1_kernel(ctx);
+    let _ = dequant_matmul_gguf_lmhead_cert_bounds_p2_kernel(ctx);
+    let _ = dequant_matmul_gguf_lmhead_cert_filter_kernel(ctx);
+    let _ = dequant_matmul_gguf_lmhead_pick_top2_kernel(ctx);
+    let _ = dequant_matmul_gguf_lmhead_q6_k_verify_kernel(ctx);
+    let _ = dequant_matmul_gguf_lmhead_q6_k_verify_cert_kernel(ctx);
+    let _ = dequant_matmul_gguf_lmhead_final_argmax_kernel(ctx);
     let _ = kv_append_kernel(ctx);
     let _ = attention_bwd_kernel(ctx);
     let _ = argmax_kernel(ctx);
+    let _ = argmax_block_kernel(ctx);
     let _ = rope_kernel(ctx);
     let _ = cumsum_kernel(ctx);
     let _ = cum_scan_kernel(ctx);
     let _ = topk_kernel(ctx);
+    let _ = topk_split_part1_kernel(ctx);
+    let _ = topk_split_part2_kernel(ctx);
     let _ = grouped_matmul_kernel(ctx);
     let _ = scatter_add_zero_kernel(ctx);
     let _ = scatter_add_acc_kernel(ctx);
@@ -1251,6 +2065,7 @@ pub fn prewarm_all(ctx: &Arc<RocmContext>) {
     let _ = dequant_matmul_kernel(ctx);
     let _ = dequant_matmul_mlx_kernel(ctx);
     let _ = dequant_gguf_kernel(ctx);
+    let _ = dequant_gguf_f32_to_f16_kernel(ctx);
     let _ = sample_kernel(ctx);
     let _ = selective_scan_kernel(ctx);
     let _ = gru_kernel(ctx);

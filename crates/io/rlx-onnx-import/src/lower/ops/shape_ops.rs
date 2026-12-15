@@ -404,13 +404,7 @@ pub(super) fn lower_gather_elements(
         ctx.passthrough_stub(m, node)?;
         return Ok(true);
     }
-    // Output has the index tensor's dims but the DATA's dtype (declaring the
-    // i64 index dtype made f32 gathers read back as integer garbage).
-    let gathered = m.add_node(
-        Op::GatherElements { axis },
-        vec![data, idx],
-        is.clone().with_dtype(ds.dtype()),
-    );
+    let gathered = m.add_node(Op::GatherElements { axis }, vec![data, idx], is.clone());
     let out = if orig_out_dims.len() != is.rank() {
         m.reshape_(gathered, orig_out_dims)
     } else {
@@ -729,27 +723,12 @@ pub(super) fn lower_slice(
     // slices (e.g. over `z_p`) are not statically evaluable and fall through.
     if let Some((data, shp)) = eval_i64_shaped(ctx, m, &node.outputs[0], 0) {
         if data.len() <= 1 << 16 && shp.iter().product::<usize>() == data.len() {
-            // Keep the sliced tensor's dtype: a float `Range` slice (ALIKED's
-            // `Range(0., W)[-1:]`) folded to an i64 constant fed i64 bits into a
-            // float division downstream.
-            let src_dt = ctx
-                .env
-                .get(node.inputs[0].as_str())
-                .map(|&id| m.shape(id).dtype());
-            let (bytes, dt): (Vec<u8>, DType) = if src_dt == Some(DType::F32) {
-                (
-                    data.iter()
-                        .flat_map(|&v| (v as f32).to_le_bytes())
-                        .collect(),
-                    DType::F32,
-                )
-            } else {
-                (
-                    data.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                    DType::I64,
-                )
-            };
-            let id = m.add_node(Op::Constant { data: bytes }, vec![], Shape::new(&shp, dt));
+            let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let id = m.add_node(
+                Op::Constant { data: bytes },
+                vec![],
+                Shape::new(&shp, DType::I64),
+            );
             ctx.env.insert(node.outputs[0].clone(), id);
             return Ok(true);
         }

@@ -99,16 +99,7 @@ pub(super) fn lower_reduce(
             // only surfaces once the node is inlined out of a subgraph (e.g. a
             // While cond) and reaches the shape verifier.
             let xr_dt = m.shape(xr).dtype();
-            // A static input fixes the reduced shape; the declared meta can be a
-            // mis-resolved symbolic shape (ALIKED: `[1,K,25]` max → meta `[128]`).
-            let xs = m.shape(xr).clone();
-            let out_s = if xs.is_static() {
-                rlx_ir::shape::reduce_shape(&xs, &axes, keep)
-                    .unwrap_or_else(|_| output_shape(ctx, node, m, xr))
-                    .with_dtype(xr_dt)
-            } else {
-                output_shape(ctx, node, m, xr).with_dtype(xr_dt)
-            };
+            let out_s = output_shape(ctx, node, m, xr).with_dtype(xr_dt);
             m.add_node(
                 Op::Reduce {
                     op: rop,
@@ -308,40 +299,14 @@ pub(super) fn lower_topk(
     // 1024). Indices are i64 (ONNX TopK output[1]); the Op::TopK kernel writes
     // per-row argmax indices.
     let idx_shape = {
-        // TopK preserves the input rank. A declared meta of another rank (ALIKED's
-        // resolved to rank 1 for a `[1, H*W]` score row) is unusable — fall back
-        // to the input's own dims.
-        let meta = output_shape(ctx, node, m, x);
-        let base = if meta.rank() == m.shape(x).rank() {
-            meta
-        } else {
-            m.shape(x).clone()
-        };
+        let base = output_shape(ctx, node, m, x);
         let mut dims: Vec<Dim> = (0..base.rank()).map(|d| base.dim(d)).collect();
         if axis < dims.len() {
             dims[axis] = Dim::Static(k);
         }
         Shape::from_dims(&dims, DType::I64)
     };
-    // `Op::TopK` selects along the LAST axis. For any other axis (LightGlue's
-    // column-wise `max(1)` of the assignment matrix) move `axis` last, select,
-    // and move the indices back — a swap permutation is its own inverse.
-    let in_rank = m.shape(x).rank();
-    let indices = if in_rank >= 2 && axis + 1 < in_rank {
-        let mut perm: Vec<usize> = (0..in_rank).collect();
-        perm.swap(axis, in_rank - 1);
-        let xt = m.transpose_(x, perm.clone());
-        let mut tdims: Vec<Dim> = (0..in_rank).map(|d| idx_shape.dim(perm[d])).collect();
-        tdims[in_rank - 1] = Dim::Static(k);
-        let idx_t = m.add_node(
-            Op::TopK { k },
-            vec![xt],
-            Shape::from_dims(&tdims, DType::I64),
-        );
-        m.transpose_(idx_t, perm)
-    } else {
-        m.add_node(Op::TopK { k }, vec![x], idx_shape)
-    };
+    let indices = m.add_node(Op::TopK { k }, vec![x], idx_shape);
     if node.outputs.len() >= 2 && !node.outputs[1].is_empty() {
         ctx.env.insert(node.outputs[1].clone(), indices);
     }

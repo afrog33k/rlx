@@ -5671,14 +5671,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rlx-knn"
-version = "0.2.20"
-dependencies = [
- "rayon",
- "rlx-cpu",
-]
-
-[[package]]
 name = "rlx-lbm"
 version = "0.2.20"
 dependencies = [
@@ -5868,10 +5860,8 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "ort",
- "protobuf",
  "rlx-ir",
  "rlx-onnx-import",
- "rlx-onnx-proto",
  "rlx-runtime",
  "serde_json",
 ]
@@ -6096,7 +6086,6 @@ dependencies = [
  "rlx-gpu-dispatch",
  "rlx-hwprofile",
  "rlx-ir",
- "rlx-knn",
  "rlx-linalg",
  "rlx-macros",
  "rlx-metal",
@@ -6201,7 +6190,6 @@ version = "0.2.20"
 dependencies = [
  "anyhow",
  "minijinja",
- "rayon",
  "rlx-gguf",
  "rlx-ir",
  "rlx-runtime",
@@ -6268,7 +6256,6 @@ dependencies = [
  "rlx-driver",
  "rlx-gguf",
  "rlx-ir",
- "rlx-knn",
  "rlx-metal",
  "rlx-mlx",
  "rlx-optim",

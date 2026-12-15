@@ -13,26 +13,16 @@
 
 #define SM_BLOCK 256
 
-extern "C" __global__ void softmax(
+__device__ __forceinline__ void softmax_block_impl(
     float* arena,
-    unsigned int num_rows,
     unsigned int axis_len,
     unsigned int stride,
-    unsigned int in_off,
-    unsigned int out_off
+    unsigned int in_base,
+    unsigned int out_base,
+    unsigned int tid,
+    unsigned int bsz,
+    float* s
 ) {
-    unsigned int row = blockIdx.x;
-    if (row >= num_rows) return;
-    unsigned int tid = threadIdx.x;
-    unsigned int bsz = blockDim.x;
-    unsigned int o = row / stride;
-    unsigned int sidx = row % stride;
-    unsigned int base = o * axis_len * stride + sidx;
-    unsigned int in_base  = in_off  + base;
-    unsigned int out_base = out_off + base;
-
-    __shared__ float s[SM_BLOCK];
-
     // Phase 1: row max.
     float local_max = -3.4e38f;
     for (unsigned int j = tid; j < axis_len; j += bsz) {
@@ -69,6 +59,58 @@ extern "C" __global__ void softmax(
     for (unsigned int j = tid; j < axis_len; j += bsz) {
         arena[out_base + j * stride] = arena[out_base + j * stride] * inv_sum;
     }
+}
+
+extern "C" __global__ void softmax(
+    float* arena,
+    unsigned int num_rows,
+    unsigned int axis_len,
+    unsigned int stride,
+    unsigned int in_off,
+    unsigned int out_off
+) {
+    unsigned int row = blockIdx.x;
+    if (row >= num_rows) return;
+    unsigned int o = row / stride;
+    unsigned int sidx = row % stride;
+    unsigned int base = o * axis_len * stride + sidx;
+    __shared__ float s[SM_BLOCK];
+    softmax_block_impl(
+        arena,
+        axis_len,
+        stride,
+        in_off + base,
+        out_off + base,
+        threadIdx.x,
+        blockDim.x,
+        s
+    );
+}
+
+// Last-axis (`stride == 1`) softmax over rows spaced `in_row_stride` apart;
+// writes contiguous `[num_rows, axis_len]` output.
+extern "C" __global__ void softmax_strided(
+    float* arena,
+    unsigned int num_rows,
+    unsigned int axis_len,
+    unsigned int stride,
+    unsigned int in_row_stride,
+    unsigned int in_off,
+    unsigned int out_off
+) {
+    unsigned int row = blockIdx.x;
+    if (row >= num_rows) return;
+    __shared__ float s[SM_BLOCK];
+    softmax_block_impl(
+        arena,
+        axis_len,
+        stride,
+        in_off + row * in_row_stride,
+        out_off + row * axis_len,
+        threadIdx.x,
+        blockDim.x,
+        s
+    );
 }
 
 // Thread-per-vector softmax for short axes (the hosts check axis_len <=

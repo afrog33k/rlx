@@ -36,7 +36,7 @@ use crate::op::{Op, OpKind};
 use crate::prelude::*;
 
 /// Number of [`OpKind`] variants.
-pub const N_KINDS: usize = 191;
+pub const N_KINDS: usize = 190;
 
 /// Static properties of an op, independent of its operands or attributes.
 ///
@@ -256,7 +256,6 @@ impl OpKind {
         OpKind::SplineActivationBackwardCoeff,
         OpKind::QMatMul,
         OpKind::QConv2d,
-        OpKind::DynQuantMatMul,
         OpKind::ScaledMatMul,
         OpKind::ScaledQuantize,
         OpKind::ScaledQuantScale,
@@ -356,7 +355,6 @@ impl OpKind {
             | SynthMatMul
             | QMatMul
             | QConv2d
-            | DynQuantMatMul
             | ScaledMatMul
             | FusedMatMulResidual => OpCaps::BLAS.union(OpCaps::FUSION_BOUNDARY),
             ResizeNearest2x => OpCaps::TRANSFORM,

@@ -12,7 +12,6 @@
 
 use rlx_cpu::arena::Arena;
 use rlx_cpu::thunk::{Thunk, compile_thunks, execute_thunks};
-use rlx_ir::bytes::AlignedCast;
 use rlx_ir::infer::GraphExt;
 use rlx_ir::op::{MaskKind, RopeStyle};
 use rlx_ir::{DType, Graph, Op, Shape};
@@ -107,11 +106,7 @@ fn run(g: &Graph, threshold: &str, want_fused: bool) -> Vec<f32> {
         };
         let off = arena.byte_offset(node.id);
         unsafe {
-            let p = arena
-                .raw_buf_mut()
-                .as_mut_ptr()
-                .add(off)
-                .aligned_cast::<f32>();
+            let p = arena.raw_buf_mut().as_mut_ptr().add(off) as *mut f32;
             for (i, &val) in data.iter().enumerate() {
                 *p.add(i) = val;
             }
@@ -120,7 +115,7 @@ fn run(g: &Graph, threshold: &str, want_fused: bool) -> Vec<f32> {
     execute_thunks(&sched, arena.raw_buf_mut());
     let off = arena.byte_offset(g.outputs[0]);
     unsafe {
-        let p = arena.raw_buf().as_ptr().add(off).aligned_cast::<f32>();
+        let p = arena.raw_buf().as_ptr().add(off) as *const f32;
         (0..S * D).map(|i| *p.add(i)).collect()
     }
 }

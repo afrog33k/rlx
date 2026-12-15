@@ -425,7 +425,7 @@ fn wgpu_prefer_structure_host(arena: &crate::buffer::Arena) -> bool {
 /// Debug: `RLX_WGPU_STAGE_SKIP=a-b,c` keeps those node ids off the staging
 /// stripe (they host).
 fn stage_skipped(id: usize) -> bool {
-    let Some(s) = rlx_ir::env::var("RLX_WGPU_STAGE_SKIP") else {
+    let Ok(s) = std::env::var("RLX_WGPU_STAGE_SKIP") else {
         return false;
     };
     s.split(',').any(|p| match p.split_once('-') {
@@ -4091,21 +4091,7 @@ fn compile_static_with(
                     bind_groups.push(bg);
                     continue;
                 }
-                // An I8 / U8 param sits in the arena as raw bytes (packed for the
-                // quantized kernels, see `set_param_bytes`), not one f32 per
-                // element: unpack it. Reading it as f32s gave garbage.
-                let packed_bytes = matches!(graph.node(in_id).op, Op::Param { .. })
-                    && matches!(src_dt, rlx_ir::DType::I8 | rlx_ir::DType::U8)
-                    && dst_dt.is_float()
-                    && !dst_dt.is_complex();
-                let (mode, lo, hi) = if packed_bytes {
-                    let m = if src_dt == rlx_ir::DType::I8 {
-                        3u32
-                    } else {
-                        4u32
-                    };
-                    (m, 0.0f32, 0.0f32)
-                } else if dst_dt == rlx_ir::DType::Bool {
+                let (mode, lo, hi) = if dst_dt == rlx_ir::DType::Bool {
                     (2u32, 0.0f32, 0.0f32)
                 } else if dst_dt.is_int() && src_dt.is_float() {
                     let (lo, hi) = int_range_f32(dst_dt);

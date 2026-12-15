@@ -127,6 +127,35 @@ impl ExecutableGraph for CudaExecutableWrapper {
         self.inner.feed_kv_row(src_row, dst_row, row_elems);
         true
     }
+    fn feed_kv_slots(
+        &mut self,
+        slots5: &[[u32; 5]],
+        pos: usize,
+        n_tokens: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.inner.feed_kv_slots(slots5, pos, n_tokens, row_elems)
+    }
+    fn copy_output_to_handle(
+        &mut self,
+        input_name: &str,
+        output_index: usize,
+        src_elem: usize,
+        dst_elem: usize,
+        elem_len: usize,
+    ) -> bool {
+        self.inner
+            .copy_output_to_handle(input_name, output_index, src_elem, dst_elem, elem_len)
+    }
+    fn copy_gpu_handles_from(&mut self, src: &dyn ExecutableGraph, names: &[&str]) -> bool {
+        let Some(dst_exe) = self.cuda_executable_for_kv_seed() else {
+            return false;
+        };
+        let Some(src_exe) = src.cuda_executable_for_kv_seed_ref() else {
+            return false;
+        };
+        dst_exe.copy_gpu_handles_from(src_exe, names)
+    }
     fn read_output_row(&self, out_idx: usize, row: usize, row_inner: usize) -> Option<Vec<f32>> {
         self.inner.read_output_row(out_idx, row, row_inner)
     }

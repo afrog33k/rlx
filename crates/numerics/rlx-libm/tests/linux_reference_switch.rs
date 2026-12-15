@@ -1,7 +1,3 @@
-// RLX — versatile ML compiler + runtime.
-// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
-// SPDX-License-Identifier: MIT OR Apache-2.0
-
 //! `platform::use_linux_reference` must reach `reference::*` on Apple with the
 //! `libm` feature: before it, the system libm; after it, the glibc ports — the
 //! arm wasm always takes. Its own test binary, because the switch is
@@ -11,14 +7,7 @@
 //! computing Apple's `logf` on 55 of 12288 probe inputs: `reference` chose its
 //! arm at compile time only, so the switch never reached it.)
 
-// Not with `export-glibc`: the ports then *are* the process's `logf` / `expf` /
-// `sinf`, so `f32::ln` and friends agree with them everywhere and there is no
-// "before" to tell apart from "after".
-#[cfg(all(
-    target_vendor = "apple",
-    feature = "libm",
-    not(feature = "export-glibc")
-))]
+#[cfg(all(target_vendor = "apple", feature = "libm"))]
 #[test]
 fn use_linux_reference_switches_reference_to_the_ports() {
     use rlx_libm::{platform, reference};

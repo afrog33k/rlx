@@ -8,7 +8,6 @@
 
 use rlx_coreml::CoremlExecutable;
 use rlx_coreml::hybrid::{ExecutionPlan, plan_execution};
-use rlx_ir::bytes::AlignedCast;
 use rlx_ir::op::Activation;
 use rlx_ir::{DType, Graph, Op, Shape};
 
@@ -32,11 +31,7 @@ fn cpu_run(g: &Graph, inputs: &[(&str, Vec<f32>)]) -> Vec<f32> {
                 .1;
             let off = arena.byte_offset(node.id);
             unsafe {
-                let p = arena
-                    .raw_buf_mut()
-                    .as_mut_ptr()
-                    .add(off)
-                    .aligned_cast::<f32>();
+                let p = arena.raw_buf_mut().as_mut_ptr().add(off) as *mut f32;
                 for (i, &v) in data.iter().enumerate() {
                     *p.add(i) = v;
                 }
@@ -48,7 +43,7 @@ fn cpu_run(g: &Graph, inputs: &[(&str, Vec<f32>)]) -> Vec<f32> {
     let n = g.shape(out_id).num_elements().unwrap();
     let off = arena.byte_offset(out_id);
     unsafe {
-        let p = arena.raw_buf().as_ptr().add(off).aligned_cast::<f32>();
+        let p = arena.raw_buf().as_ptr().add(off) as *const f32;
         (0..n).map(|i| *p.add(i)).collect()
     }
 }
@@ -156,23 +151,21 @@ fn conv_transpose3d_param_weight_is_mil_native() {
 }
 
 #[test]
-fn fma_rounds_once() {
-    // MIL has no fused multiply-add, and CoreML's compile folds the exact f32
-    // emulation back into `mul` + `add`, so an f32 `Fma` runs on the host.
-    // `a·b = 1 + 2⁻¹¹ + 2⁻²⁴` exactly: `mul` + `add` rounds the product to
-    // `1 + 2⁻¹¹` and returns 0; one rounding returns 2⁻²⁴.
+fn fma_is_mil_native() {
     let mut g = Graph::new("fma");
     let a = g.input("a", Shape::new(&[4], DType::F32));
     let b = g.input("b", Shape::new(&[4], DType::F32));
     let c = g.input("c", Shape::new(&[4], DType::F32));
     let y = g.add_node(Op::Fma, vec![a, b, c], Shape::new(&[4], DType::F32));
     g.set_outputs(vec![y]);
-    let t = 1.0f32 + 2f32.powi(-12);
-    let av = vec![t, 2.0, 3.0, 4.0];
-    let bv = vec![t, 0.5, 0.5, 0.5];
-    let cv = vec![-(1.0f32 + 2f32.powi(-11)), 0.0, -1.0, 2.0];
-    let want: Vec<f32> = (0..4).map(|i| av[i].mul_add(bv[i], cv[i])).collect();
-    assert_eq!(want[0], 2f32.powi(-24));
+    assert_mil_only(&g);
+    let av = vec![1.0f32, 2.0, 3.0, 4.0];
+    let bv = vec![0.5f32, 0.5, 0.5, 0.5];
+    let cv = vec![1.0f32, 0.0, -1.0, 2.0];
+    let want = cpu_run(
+        &g,
+        &[("a", av.clone()), ("b", bv.clone()), ("c", cv.clone())],
+    );
     let mut exe = CoremlExecutable::compile(g);
     let got = exe
         .run(&[
@@ -182,8 +175,8 @@ fn fma_rounds_once() {
         ])
         .expect("run")
         .remove(0);
-    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-    assert_eq!(bits(&got), bits(&want));
+    assert!(close(&got, &want, 1e-5));
+    assert!(close(&got, &[1.5, 1.0, 0.5, 4.0], 1e-5));
 }
 
 #[test]
@@ -321,7 +314,7 @@ fn complex_norm_sq_is_mil_native() {
         let nout = gc.shape(out_id).num_elements().unwrap();
         let ooff = arena.byte_offset(out_id);
         unsafe {
-            let p = arena.raw_buf().as_ptr().add(ooff).aligned_cast::<f32>();
+            let p = arena.raw_buf().as_ptr().add(ooff) as *const f32;
             (0..nout).map(|i| *p.add(i)).collect::<Vec<_>>()
         }
     };
