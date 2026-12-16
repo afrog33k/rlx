@@ -1732,6 +1732,7 @@ fn is_shareable_gguf_weight(graph: &rlx_ir::Graph, param: &rlx_ir::Node) -> bool
                     | Q::GgufQ5K
                     | Q::GgufQ3K
                     | Q::GgufIQ4NL
+                    | Q::GgufIQ4XS
                     | Q::GgufQ2_0G64
                     | Q::GgufIQ2XXS
                     | Q::GgufIQ2XS

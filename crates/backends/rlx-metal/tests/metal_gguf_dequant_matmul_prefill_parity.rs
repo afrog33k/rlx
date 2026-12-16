@@ -1130,3 +1130,89 @@ fn grouped_moe_prefill_matches_cpu() {
         );
     }
 }
+
+/// Verifies `iq4_xs_mv_routed_f32` (`m = 1, 8, 64`) and
+/// `iq4_xs_mm_grouped_f32_sg` (`RLX_METAL_MOE_GEMM=1`, `m = 128`) against CPU
+/// `DequantGroupedMatMul` for `GgufIQ4XS`, including out-of-range expert ids.
+#[test]
+fn iq4_xs_grouped_moe_routed_and_prefill_match_cpu() {
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    let experts = 8usize;
+    let k = 512usize;
+    let n = 128usize;
+    let w_row: Vec<f32> = (0..experts * k * n)
+        .map(|i| ((i as f32) * 0.013).sin() * 0.5)
+        .collect();
+    let mut packed = Vec::new();
+    for e in 0..experts {
+        let slab = &w_row[e * k * n..(e + 1) * k * n];
+        packed.extend(rlx_gguf::quantize(slab, rlx_gguf::GgmlType::IQ4XS).expect("quantize iq4_xs"));
+    }
+
+    for (m, gemm_flag) in [(1usize, "0"), (8usize, "0"), (64usize, "0"), (128usize, "1")] {
+        let _moe = rlx_ir::env::scoped("RLX_METAL_MOE_GEMM", gemm_flag);
+        let x: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.017).sin()).collect();
+        let idx: Vec<f32> = (0..m)
+            .map(|r| if m > 1 && r + 1 == m { (experts + 3) as f32 } else { (r % experts) as f32 })
+            .collect();
+
+        let mut g = Graph::new("iq4_xs_grouped_moe");
+        let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+        let w = g.param("w", Shape::new(&[packed.len()], DType::U8));
+        let e_in = g.input("e", Shape::new(&[m], DType::F32));
+        let y = g.add_node(
+            Op::DequantGroupedMatMul {
+                scheme: QuantScheme::GgufIQ4XS,
+            },
+            vec![x_in, w, e_in],
+            Shape::new(&[m, n], DType::F32),
+        );
+        g.set_outputs(vec![y]);
+
+        let valid_rows = if m > 1 { m - 1 } else { m };
+        let mut c_metal = Session::new(Device::Metal).compile(g.clone());
+        c_metal.set_param_typed("w", &packed, DType::U8);
+        let metal = c_metal
+            .run(&[("x", x.as_slice()), ("e", idx.as_slice())])
+            .remove(0);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param_typed("w", &packed, DType::U8);
+        let idx_cpu: Vec<f32> = idx.iter().map(|&v| if (v as usize) >= experts { 0.0 } else { v }).collect();
+        let cpu = c_cpu
+            .run(&[("x", x.as_slice()), ("e", idx_cpu.as_slice())])
+            .remove(0);
+
+        assert_eq!(metal.len(), m * n);
+        let max_abs = cpu[..valid_rows * n]
+            .iter()
+            .zip(&metal[..valid_rows * n])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let cmax = cpu[..valid_rows * n]
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "iq4_xs_grouped_moe m={m} k={k} n={n} gemm={gemm_flag}: max_abs={max_abs:.6e} cpu_max={cmax:.4}"
+        );
+        assert!(
+            max_abs < 1e-3 * (1.0 + cmax),
+            "iq4_xs_grouped_moe m={m} gemm={gemm_flag} max_abs={max_abs} (cpu_max {cmax})"
+        );
+        if m > 1 {
+            let tail_max = metal[(m - 1) * n..m * n]
+                .iter()
+                .map(|v| v.abs())
+                .fold(0.0f32, f32::max);
+            assert!(tail_max == 0.0, "out-of-range expert row non-zero: {tail_max}");
+        }
+    }
+}

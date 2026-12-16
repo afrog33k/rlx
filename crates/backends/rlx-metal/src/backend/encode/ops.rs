@@ -6520,6 +6520,9 @@ pub(crate) fn grouped_mv_routed_ok(scheme: rlx_ir::quant::QuantScheme, k_dim: us
     }
     match scheme {
         rlx_ir::quant::QuantScheme::GgufQ8_0 => k_dim.is_multiple_of(32),
+        rlx_ir::quant::QuantScheme::GgufIQ4XS => {
+            k_dim.is_multiple_of(256) && !rlx_ir::env::flag("RLX_METAL_IQ4XS_FUSED_DISABLE")
+        }
         rlx_ir::quant::QuantScheme::GgufNVFP4 => {
             k_dim.is_multiple_of(64) && !rlx_ir::env::flag("RLX_METAL_NVFP4_MV_DISABLE")
         }
@@ -6573,6 +6576,7 @@ pub(crate) fn encode_grouped_mv_routed(
     use rlx_ir::quant::QuantScheme as Q;
     let pipeline = match scheme {
         Q::GgufQ8_0 => &k.q8_0_mv_routed_f32,
+        Q::GgufIQ4XS => &k.iq4_xs_mv_routed_f32,
         Q::GgufNVFP4 => &k.nvfp4_mv_routed_f32,
         Q::GgufQ5K => &k.q5k_mv_routed_f32,
         Q::GgufQ3K => &k.q3k_mv_routed_f32,
@@ -6607,10 +6611,10 @@ pub(crate) fn encode_grouped_mv_routed(
     enc.set_bytes(7, 8, &idx_u as *const u64 as *const _);
     enc.set_bytes(8, 8, &slab as *const u64 as *const _);
     enc.set_bytes(9, 4, &e_u as *const u32 as *const _);
-    // Q8_0's routed kernel is simdgroup-cooperative: one 128-thread group per
-    // (8-column band, row), so it is launched by threadgroup. Every other
-    // routed scheme still runs one thread per output element.
-    if matches!(scheme, Q::GgufQ8_0) {
+    // Q8_0 / IQ4_XS routed kernels are simdgroup-cooperative: one 128-thread
+    // group per (8-column band, row), so they are launched by threadgroup.
+    // Every other routed scheme still runs one thread per output element.
+    if matches!(scheme, Q::GgufQ8_0 | Q::GgufIQ4XS) {
         enc.dispatch_thread_groups(
             crate::mtl::MTLSize {
                 width: (n as u64).div_ceil(8),
@@ -11895,6 +11899,7 @@ pub fn moe_grouped_gemm_ok(
     match scheme {
         Q::GgufQ8_0 => k_dim.is_multiple_of(32),
         Q::GgufNVFP4 => k_dim.is_multiple_of(64),
+        Q::GgufIQ4XS => k_dim.is_multiple_of(256),
         _ => false,
     }
 }
@@ -11978,6 +11983,7 @@ pub(crate) fn encode_moe_grouped_mm(
     let pipe = match scheme {
         Q::GgufQ8_0 => &k.q8_0_mm_grouped_f32_sg,
         Q::GgufNVFP4 => &k.nvfp4_mm_grouped_f32_sg,
+        Q::GgufIQ4XS => &k.iq4_xs_mm_grouped_f32_sg,
         _ => unreachable!("grouped MoE GEMM scheme guard"),
     };
     enc.set_compute_pipeline_state(pipe);

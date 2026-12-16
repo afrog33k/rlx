@@ -15630,6 +15630,7 @@ pub struct Kernels {
     /// Routed MoE GEMVs (expert per row read on the GPU).
     pub q8_0_mv_routed_f32: ComputePipelineState,
     pub nvfp4_mv_routed_f32: ComputePipelineState,
+    pub iq4_xs_mv_routed_f32: ComputePipelineState,
     /// Simdgroup IQ4_XS GEMV (m == 1).
     pub iq4_xs_mv_f32_sg: ComputePipelineState,
     /// BF16 `[n, k]` decode GEMV, weight at buffer 6 (arena or weight buffer).
@@ -15725,6 +15726,7 @@ pub struct Kernels {
     pub moe_route_scatter_u32: ComputePipelineState,
     pub q8_0_mm_grouped_f32_sg: ComputePipelineState,
     pub nvfp4_mm_grouped_f32_sg: ComputePipelineState,
+    pub iq4_xs_mm_grouped_f32_sg: ComputePipelineState,
     /// Simdgroup-cooperative `Fp8E4m3B128` decode GEMV (HF fp8 blocks).
     pub fp8b128_mv_f32_sg: ComputePipelineState,
     /// Simdgroup-cooperative Q4_0 / Q4_1 (32 threads → 4 rows) and Q3_K (one
@@ -16473,6 +16475,7 @@ impl Kernels {
             moe_route_scatter_u32: pipeline("moe_route_scatter_u32"),
             q8_0_mm_grouped_f32_sg: pipeline("q8_0_mm_grouped_f32_sg"),
             nvfp4_mm_grouped_f32_sg: pipeline("nvfp4_mm_grouped_f32_sg"),
+            iq4_xs_mm_grouped_f32_sg: pipeline("iq4_xs_mm_grouped_f32_sg"),
             fp8b128_mv_f32_sg: pipeline("fp8b128_mv_f32_sg"),
             q4_0_mv_f32_sg: pipeline("q4_0_mv_f32_sg"),
             q4_1_mv_f32_sg: pipeline("q4_1_mv_f32_sg"),
@@ -16494,6 +16497,7 @@ impl Kernels {
             nvfp4_mv_f32: pipeline("nvfp4_mv_f32"),
             q8_0_mv_routed_f32: pipeline("q8_0_mv_routed_f32"),
             nvfp4_mv_routed_f32: pipeline("nvfp4_mv_routed_f32"),
+            iq4_xs_mv_routed_f32: pipeline("iq4_xs_mv_routed_f32"),
             iq4_xs_mv_f32_sg: pipeline("iq4_xs_mv_f32_sg"),
             bf16_mv_f32_sg: pipeline("bf16_mv_f32_sg"),
             gather_elements_b32: pipeline("gather_elements_b32"),
