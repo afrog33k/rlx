@@ -132,7 +132,7 @@ fn source(g: &Graph, members: &[NodeId], externals: &[NodeId]) -> String {
     let out = static_dims(&g.node(sink).shape).expect("static");
     let mut s = String::from(
         "#include <metal_stdlib>\nusing namespace metal;\n\
-         kernel void fused(device float* a [[buffer(0)]], constant uint* off [[buffer(1)]],\n\
+         kernel void fused(device float* a [[buffer(0)]], constant ulong* off [[buffer(1)]],\n\
          constant uint& n [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n\
          if (gid >= n) return;\nuint q = gid;\n",
     );
@@ -314,9 +314,7 @@ impl MetalGpuKernel for FusedKernel {
 
     fn encode(&self, d: &MetalGpuDispatch) -> Result<(), String> {
         let p = pipeline(d.attrs)?;
-        let word = |bytes: usize| {
-            u32::try_from(bytes / 4).map_err(|_| "arena offset past u32 words".to_string())
-        };
+        let word = |bytes: usize| -> Result<u64, String> { Ok((bytes / 4) as u64) };
         let mut off = Vec::with_capacity(d.inputs.len() + 1);
         for (o, _, _) in d.inputs {
             off.push(word(*o)?);
@@ -326,7 +324,7 @@ impl MetalGpuKernel for FusedKernel {
         d.encoder.set_compute_pipeline_state(&p);
         d.encoder.set_buffer(0, Some(d.arena), 0);
         d.encoder
-            .set_bytes(1, (off.len() * 4) as u64, off.as_ptr() as *const _);
+            .set_bytes(1, (off.len() * 8) as u64, off.as_ptr() as *const _);
         d.encoder.set_bytes(2, 4, &len as *const u32 as *const _);
         let w = p.thread_execution_width().max(1);
         d.encoder.dispatch_threads(
