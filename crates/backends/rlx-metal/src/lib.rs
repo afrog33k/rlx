@@ -50,6 +50,8 @@ pub mod mps_blas;
 #[cfg(rlx_metal_host)]
 mod fused_ew;
 #[cfg(rlx_metal_host)]
+mod pure_ir_match;
+#[cfg(rlx_metal_host)]
 pub mod mps_graph;
 
 #[cfg(rlx_metal_host)]
@@ -140,6 +142,12 @@ pub mod thunk;
 
 #[cfg(rlx_metal_host)]
 pub mod backend;
+
+/// Whether the routed NVFP4 MoE GEMV takes the coalesced verify kernel for `m`
+/// rows. Public because the parity tests must launch the same kernel the thunk
+/// path records; see `backend::encode::ops::nvfp4_routed_coalesced`.
+#[cfg(rlx_metal_host)]
+pub use backend::encode::ops::{nvfp4_routed_binned, nvfp4_routed_coalesced, nvfp4_routed_worklist};
 
 #[cfg(rlx_metal_host)]
 pub mod attention_bwd_gpu;

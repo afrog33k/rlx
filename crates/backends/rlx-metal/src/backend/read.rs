@@ -61,13 +61,36 @@ impl MetalExecutable {
     }
 
     pub fn read_gpu_handle(&self, name: &str) -> Option<Vec<f32>> {
+        if let Some(ref cb) = self.pending_copy_cb {
+            cb.wait_until_completed();
+        }
+        for cb in &self.pending_cmd_bufs {
+            cb.wait_until_completed();
+        }
         if let Some(&out_idx) = self.gpu_handle_feeds.get(name) {
             if out_idx < self.graph.outputs.len() {
                 return Some(self.read_graph_output_f32(out_idx));
             }
         }
-        if self.gpu_handle_resident.contains(name) {
-            if let Some(&id) = self.input_ids.get(name) {
+        if let Some(&id) = self.input_ids.get(name) {
+            if let Some(&shared_off) = self.shared_input_offsets.get(&id)
+                && let Some(ref sb) = self.shared_input_buffer
+            {
+                let elems = self.graph.node(id).shape.num_elements().unwrap_or(0);
+                let mut out = vec![0.0f32; elems];
+                if elems > 0 {
+                    // SAFETY: `shared_off` was allocated for `elems` f32s in `sb`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            (sb.contents() as *const u8).add(shared_off) as *const f32,
+                            out.as_mut_ptr(),
+                            elems,
+                        );
+                    }
+                }
+                return Some(out);
+            }
+            if self.gpu_handle_resident.contains(name) && self.arena.has_buffer(id) {
                 return Some(self.arena.read_as_f32(id));
             }
         }

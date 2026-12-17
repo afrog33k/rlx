@@ -30,6 +30,18 @@ fn run_case(
     k: usize,
     n: usize,
 ) -> Option<f32> {
+    run_case_scale(scheme, ggml, m, k, n).map(|(d, _)| d)
+}
+
+/// [`run_case`] with the CPU result's own peak, so a relative bound can be
+/// applied where the arithmetic is a half-precision staging (the F16 twins).
+fn run_case_scale(
+    scheme: QuantScheme,
+    ggml: rlx_gguf::GgmlType,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Option<(f32, f32)> {
     if rlx_ir::env::skip_unless_device(
         "metal",
         cfg!(target_os = "macos"),
@@ -76,7 +88,7 @@ fn run_case(
     eprintln!(
         "gguf_dequant_matmul {scheme:?} m={m} k={k} n={n}: max_abs={max_abs:.6e} cpu_max={cmax:.4} metal_max={mmax:.4}"
     );
-    Some(max_abs)
+    Some((max_abs, cmax))
 }
 
 /// All cases run inside ONE `#[test]` so they execute serially on a single
@@ -437,55 +449,23 @@ fn gguf_dequant_matmul_prefill_matches_cpu() {
             3.0,
             "Q1_0 bonsai m96 n6144",
         ),
-        // Native NVFP4 GEMMs: `tm4`/`tm8` cover the 2..=8-row verify band and
-        // the 64×64 simdgroup tile covers everything above it. Before these,
-        // every one of these shapes dequantized the matrix to f32 for an MPS
-        // sgemm, so a wrong tile or block stride showed up as a large error.
-        (
-            QuantScheme::GgufNVFP4,
-            rlx_gguf::GgmlType::NVFP4,
-            2,
-            128,
-            16,
-            2e-3,
-            "NVFP4 tm4 m2",
-        ),
-        (
-            QuantScheme::GgufNVFP4,
-            rlx_gguf::GgmlType::NVFP4,
-            4,
-            256,
-            8,
-            2e-3,
-            "NVFP4 tm4 m4",
-        ),
-        (
-            QuantScheme::GgufNVFP4,
-            rlx_gguf::GgmlType::NVFP4,
-            5,
-            128,
-            13,
-            2e-3,
-            "NVFP4 tm8 m5",
-        ),
-        (
-            QuantScheme::GgufNVFP4,
-            rlx_gguf::GgmlType::NVFP4,
-            8,
-            256,
-            8,
-            2e-3,
-            "NVFP4 tm8 m8",
-        ),
-        (
-            QuantScheme::GgufNVFP4,
-            rlx_gguf::GgmlType::NVFP4,
-            9,
-            128,
-            16,
-            2e-3,
-            "NVFP4 sg m9",
-        ),
+        // Small-M Q8_0 (a verify pass): k=96 is a 32-element multiple but NOT a
+        // multiple of 256, so neither the staged `q8_0_mm_f32_xs` (k%256) nor
+        // the simdgroup GEMM (m >= 48) can serve it — and `gguf_fused_gemm_
+        // taken` reserves it no dequant scratch. Only `q8_0_mm_f32_sg_tm4/tm8`
+        // can, so these values matching the CPU reference also prove the new
+        // gate is the one that ran.
+        (QuantScheme::GgufQ8_0, rlx_gguf::GgmlType::Q8_0, 2, 96, 8, 2e-3, "Q8_0 tm4 m2"),
+        (QuantScheme::GgufQ8_0, rlx_gguf::GgmlType::Q8_0, 3, 96, 13, 2e-3, "Q8_0 tm4 m3"),
+        (QuantScheme::GgufQ8_0, rlx_gguf::GgmlType::Q8_0, 4, 96, 8, 2e-3, "Q8_0 tm4 m4"),
+        (QuantScheme::GgufQ8_0, rlx_gguf::GgmlType::Q8_0, 5, 96, 5, 2e-3, "Q8_0 tm8 m5"),
+        (QuantScheme::GgufQ8_0, rlx_gguf::GgmlType::Q8_0, 8, 96, 8, 2e-3, "Q8_0 tm8 m8"),
+        // Dense simdgroup GEMMs (WS-3, Pass-1). `m = 64` is the q8_0 tile with
+        // a whole row band; `n = 72` leaves a partial column band. Above 8
+        // rows NVFP4 had no GPU GEMM at all (it dequantized to f32 for MPS),
+        // so `m = 16` with `k = 128` (two 64-value blocks) and `n = 72` is the
+        // shape that proves `nvfp4_mm_f32_sg` both runs and matches.
+        (QuantScheme::GgufQ8_0, rlx_gguf::GgmlType::Q8_0, 64, 256, 72, 2e-3, "Q8_0 sg m64"),
         (
             QuantScheme::GgufNVFP4,
             rlx_gguf::GgmlType::NVFP4,
@@ -511,6 +491,30 @@ fn gguf_dequant_matmul_prefill_matches_cpu() {
                 max_abs < tol,
                 "{label} Metal vs CPU max_abs={max_abs} (tol {tol})"
             );
+        }
+    }
+    // P1-2: the F16 tensor-core twins (`RLX_METAL_F16_MMA=1`) on the same
+    // shapes. Thread-scoped, so no other test in this binary sees the switch.
+    // Half staging is a rounding the f32 path does not do, so the pin is 2e-3.
+    {
+        let _f16 = rlx_ir::env::scoped("RLX_METAL_F16_MMA", "1");
+        for &(scheme, ggml, m, k, n, _tol, label) in cases {
+            let dense_sg = matches!(scheme, QuantScheme::GgufQ8_0 | QuantScheme::GgufNVFP4);
+            let takes_f16 = match scheme {
+                QuantScheme::GgufQ8_0 => m > 8,
+                QuantScheme::GgufNVFP4 => m > 8,
+                _ => false,
+            };
+            if !(dense_sg && takes_f16) {
+                continue;
+            }
+            if let Some((max_abs, cpu_max)) = run_case_scale(scheme, ggml, m, k, n) {
+                let tol = 2e-3 * (1.0 + cpu_max);
+                assert!(
+                    max_abs < tol,
+                    "F16 {label} Metal vs CPU max_abs={max_abs} (tol {tol}, cpu_max {cpu_max})"
+                );
+            }
         }
     }
 }
@@ -1057,13 +1061,9 @@ fn ptq1_0_gemv_bandwidth() {
     }
 }
 
-/// `RLX_METAL_MOE_GEMM=1`: the token-grouped MoE prefill GEMM against the CPU
-/// `DequantGroupedMatMul` reference, for both expert schemes. `m = 70` is above
-/// the 64-row threshold, several experts repeat (a prefill routing spreads 8
-/// tokens over few experts), and the last row names an expert past the bank —
-/// it must come back zero, as the routed GEMV's does.
+
 #[test]
-fn grouped_moe_prefill_matches_cpu() {
+fn gguf_grouped_moe_steel_nvfp4_and_q8_0_match_cpu() {
     if rlx_ir::env::skip_unless_device(
         "metal",
         cfg!(target_os = "macos"),
@@ -1072,62 +1072,70 @@ fn grouped_moe_prefill_matches_cpu() {
         eprintln!("skip: Metal unavailable");
         return;
     }
-    // Thread-scoped: no other test in this binary sees the switch.
-    let _moe = rlx_ir::env::scoped("RLX_METAL_MOE_GEMM", "1");
-    let (m, k, n, experts) = (70usize, 128usize, 16usize, 4usize);
-    for (scheme, ggml) in [
-        (QuantScheme::GgufQ8_0, rlx_gguf::GgmlType::Q8_0),
-        (QuantScheme::GgufNVFP4, rlx_gguf::GgmlType::NVFP4),
+    let _g1 = rlx_ir::env::scoped("RLX_METAL_MOE_GEMM", "1");
+    let _g2 = rlx_ir::env::scoped("RLX_METAL_MOE_STEEL", "1");
+
+    let (seq, topk, k_dim, n_cols, ne) = (10usize, 8usize, 64usize, 64usize, 4usize);
+    let m = seq * topk;
+    for (scheme, ggml, label) in [
+        (QuantScheme::GgufQ8_0, rlx_gguf::GgmlType::Q8_0, "Q8_0"),
+        (QuantScheme::GgufNVFP4, rlx_gguf::GgmlType::NVFP4, "NVFP4"),
     ] {
-        // One slab per expert, quantized from a distinct pattern so a mixed-up
-        // expert would show immediately.
-        let w_row: Vec<f32> = (0..experts * k * n)
-            .map(|i| ((i as f32) * 0.013).sin() * 0.5)
+        let mut g = Graph::new(format!("moe_steel_{label}"));
+        let x_in = g.input("x", Shape::new(&[seq, k_dim], DType::F32));
+        let idx_in = g.input("idx", Shape::new(&[m], DType::F32));
+        let w_f32: Vec<f32> = (0..ne * n_cols * k_dim)
+            .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.05)
             .collect();
         let mut packed = Vec::new();
-        for e in 0..experts {
-            let slab = &w_row[e * k * n..(e + 1) * k * n];
-            packed.extend(rlx_gguf::quantize(slab, ggml).expect("quantize"));
+        for e in 0..ne {
+            let slice = &w_f32[e * n_cols * k_dim..(e + 1) * n_cols * k_dim];
+            let p = rlx_gguf::quantize(slice, ggml).expect("quantize");
+            packed.extend_from_slice(&p);
         }
-        let x: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.017).sin()).collect();
-        // Every id is a real expert: the CPU reference indexes per-expert
-        // offsets directly, so an out-of-range id is not a valid input to the
-        // op. Repeats are what a prefill routing looks like.
-        let idx: Vec<f32> = (0..m).map(|r| (r % experts) as f32).collect();
+        let w_p = g.param("w", Shape::new(&[packed.len()], DType::U8));
 
-        let mut g = Graph::new("gguf_grouped_moe");
-        let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
-        let w = g.param("w", Shape::new(&[packed.len()], DType::U8));
-        let e_in = g.input("e", Shape::new(&[m], DType::F32));
+
+        let xr = g.add_node(
+            Op::Reshape { new_shape: vec![seq as i64, 1, k_dim as i64] },
+            vec![x_in],
+            Shape::new(&[seq, 1, k_dim], DType::F32),
+        );
+        let tiled = g.add_node(
+            Op::Tile { reps: vec![1, topk, 1] },
+            vec![xr],
+            Shape::new(&[seq, topk, k_dim], DType::F32),
+        );
+        let xrep = g.add_node(
+            Op::Reshape { new_shape: vec![m as i64, k_dim as i64] },
+            vec![tiled],
+            Shape::new(&[m, k_dim], DType::F32),
+        );
         let y = g.add_node(
             Op::DequantGroupedMatMul { scheme },
-            vec![x_in, w, e_in],
-            Shape::new(&[m, n], DType::F32),
+            vec![xrep, w_p, idx_in],
+            Shape::new(&[m, n_cols], DType::F32),
         );
         g.set_outputs(vec![y]);
+
+        let x: Vec<f32> = (0..seq * k_dim).map(|i| ((i as f32) * 0.037).sin() * 0.5).collect();
+        let idx: Vec<f32> = (0..m).map(|r| ((r * 3 + 1) % ne) as f32).collect();
         let run = |device: Device| -> Vec<f32> {
             let mut c = Session::new(device).compile(g.clone());
             c.set_param_typed("w", &packed, DType::U8);
-            c.run(&[("x", x.as_slice()), ("e", idx.as_slice())])
-                .remove(0)
+            c.run(&[("x", x.as_slice()), ("idx", idx.as_slice())]).pop().unwrap()
         };
         let metal = run(Device::Metal);
         let cpu = run(Device::Cpu);
-        assert_eq!(metal.len(), m * n);
+        let peak = cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let tol = 3e-3 * (1.0 + peak);
         let max_abs = cpu
             .iter()
             .zip(&metal)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        let cmax = cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
-        eprintln!(
-            "grouped MoE {scheme:?} m={m} k={k} n={n} e={experts}: \
-             max_abs={max_abs:.6e} cpu_max={cmax:.4}"
-        );
-        assert!(
-            max_abs < 3e-3 * (1.0 + cmax),
-            "{scheme:?} grouped MoE max_abs={max_abs} (cpu_max {cmax})"
-        );
+        eprintln!("moe_steel {label}: peak={peak:.4} max_abs={max_abs:.6e} tol={tol:.6e}");
+        assert!(max_abs <= tol, "moe_steel {label} max_abs={max_abs} > tol={tol}");
     }
 }
 

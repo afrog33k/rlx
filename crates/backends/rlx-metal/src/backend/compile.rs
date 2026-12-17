@@ -16,6 +16,45 @@ use std::collections::HashMap;
 
 use super::*;
 
+/// Backing for the externalized weight buffer (`RLX_METAL_WEIGHT_ALLOC`).
+///
+/// `Native` is one contiguous `StorageModeShared` `MTLBuffer` with no eager
+/// zero-fill; `Vm` is a page-aligned `mach_vm_allocate` region wrapped no-copy
+/// (no `SharedPages`); `Shared` adds the per-weight shared pages so another
+/// executable under the same scope maps them instead of loading a copy;
+/// `Auto` takes `Shared` under an active sharing scope and `Native` otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WeightAllocMode {
+    Auto,
+    Native,
+    Vm,
+    Shared,
+}
+
+fn parse_weight_alloc_mode(raw: Option<&str>) -> WeightAllocMode {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) if s.eq_ignore_ascii_case("native") => WeightAllocMode::Native,
+        Some(s) if s.eq_ignore_ascii_case("vm") => WeightAllocMode::Vm,
+        Some(s) if s.eq_ignore_ascii_case("shared") => WeightAllocMode::Shared,
+        _ => WeightAllocMode::Auto,
+    }
+}
+
+impl WeightAllocMode {
+    /// The backing this mode actually takes, given whether a sharing scope is
+    /// active (`Shared` outside a scope still gets the VM region, unshared).
+    fn resolved(self, has_scope: bool) -> &'static str {
+        match self {
+            WeightAllocMode::Native => "native",
+            WeightAllocMode::Vm => "vm-region",
+            WeightAllocMode::Shared if has_scope => "shared",
+            WeightAllocMode::Shared => "vm-region",
+            WeightAllocMode::Auto if has_scope => "shared",
+            WeightAllocMode::Auto => "native",
+        }
+    }
+}
+
 impl MetalExecutable {
     /// Compile at the requested precision.
     pub fn compile_with_precision(graph: Graph, precision: MetalPrecision) -> Self {
@@ -228,7 +267,7 @@ impl MetalExecutable {
         }
         let fused = {
             use rlx_opt::pass::Pass;
-            rlx_opt::rlx_compile::dce::DeadCodeElimination.run(crate::fused_ew::fuse(fused))
+            rlx_opt::rlx_compile::dce::DeadCodeElimination.run(crate::fused_ew::fuse(crate::pure_ir_match::fuse(fused)))
         };
         // Per-node (qkv, attn) BYTE offsets for the surviving native FAB nodes,
         // relative to the FAB scratch base (resolved against the arena below).
@@ -268,11 +307,10 @@ impl MetalExecutable {
         // 4 GiB MPS cliff) saved almost nothing and drifted the ODE.
         // A GatherElements the GPU kernel takes is no host read (Inkling-2-Mini's
         // prefill arena: 5.4 GB pinned for two of them, 1.2 GB unpinned).
-        let has_host_indexing = fused.nodes().iter().any(|n| match &n.op {
-            Op::GatherElements { .. } => !crate::thunk::gather_elements_on_gpu(&fused, n),
-            Op::ScatterNd { .. } | Op::ScatterElements { .. } | Op::GatherNd { .. } => true,
-            _ => false,
-        });
+        let has_host_indexing = graph_has_host_indexing(&fused);
+        if rlx_ir::env::flag("RLX_METAL_PLAN_TRACE") {
+            eprintln!("[rlx-metal] plan: host_indexing={has_host_indexing}");
+        }
         // The DequantMatMul activation-input liveness extension (memory.rs,
         // task #50) guards ONLY the deferred-host dequant flush. When EVERY
         // dequant matmul runs on-GPU (GPU dequant enabled + every scheme has a
@@ -285,7 +323,22 @@ impl MetalExecutable {
         let dequant_host_fallback = crate::runtime_config().dequant_gpu_disable
             || fused.nodes().iter().any(|n| match &n.op {
                 Op::DequantMatMul { scheme, .. } => {
-                    !crate::backend::has_metal_dequant_kernel(*scheme)
+                    let k_dim = n
+                        .inputs
+                        .first()
+                        .and_then(|&id| {
+                            let s = &fused.node(id).shape;
+                            s.dims().last().map(|d| d.unwrap_static())
+                        })
+                        .unwrap_or(0);
+                    let direct_gpu = matches!(
+                        *scheme,
+                        rlx_ir::quant::QuantScheme::GgufBF16 if k_dim % 8 == 0
+                    ) || matches!(
+                        *scheme,
+                        rlx_ir::quant::QuantScheme::GgufNVFP4 if k_dim % 64 == 0
+                    );
+                    !crate::backend::has_metal_dequant_kernel(*scheme) && !direct_gpu
                 }
                 // A bank the routed GEMV reads never reaches the host path.
                 Op::DequantGroupedMatMul { scheme, .. } => {
@@ -296,6 +349,74 @@ impl MetalExecutable {
                 }
                 _ => false,
             });
+        let shared_handles = crate::op_registry::active_shared_input_handles();
+        let mut matched_shared_inputs: HashMap<rlx_ir::NodeId, (String, crate::op_registry::SharedInputHandle)> =
+            HashMap::new();
+        let mut shared_input_buffer: Option<crate::mtl::Buffer> = None;
+        if !shared_handles.is_empty() {
+            let view_aliases = memory::collect_view_aliases(&fused);
+            let mut readers_by_root: HashMap<rlx_ir::NodeId, Vec<&rlx_ir::Node>> = HashMap::new();
+            for c in fused.nodes() {
+                for &inp in &c.inputs {
+                    let root = view_aliases.get(&inp).map(|(r, _)| *r).unwrap_or(inp);
+                    readers_by_root.entry(root).or_default().push(c);
+                }
+            }
+            for node in fused.nodes() {
+                let Op::Input { name } = &node.op else {
+                    continue;
+                };
+                let Some(h) = shared_handles.get(name) else {
+                    continue;
+                };
+                let ne = node.shape.num_elements().unwrap_or(0);
+                if ne == 0 || ne > h.elems {
+                    continue;
+                }
+                let ok_consumers = readers_by_root
+                    .get(&node.id)
+                    .is_some_and(|rs| {
+                        !rs.is_empty()
+                            && rs.iter().all(|c| {
+                                matches!(
+                                    &c.op,
+                                    Op::Custom { name: cname, .. }
+                                        if cname == "rlx.metal.rel_bias_gqa"
+                                ) || matches!(
+                                    &c.op,
+                                    Op::MatMul | Op::Narrow { .. } | Op::Reshape { .. }
+                                )
+                            })
+                    });
+                if !ok_consumers {
+                    continue;
+                }
+                let buf_ok = match &shared_input_buffer {
+                    Some(prev) => std::ptr::eq(prev.as_ptr(), h.buffer.as_ptr()),
+                    None => {
+                        shared_input_buffer = Some(h.buffer.clone());
+                        true
+                    }
+                };
+                if buf_ok {
+                    matched_shared_inputs.insert(node.id, (name.clone(), h.clone()));
+                }
+            }
+            if matched_shared_inputs.is_empty() {
+                shared_input_buffer = None;
+            } else if verbose {
+                eprintln!(
+                    "[rlx-metal] shared GPU input handles: {} matched ({:?})",
+                    matched_shared_inputs.len(),
+                    matched_shared_inputs
+                        .values()
+                        .map(|(n, _)| n.as_str())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        let externalize_inputs = !matched_shared_inputs.is_empty();
+
         let mut plan = memory::plan_memory_with_options_policy(
             &fused,
             128,
@@ -309,6 +430,7 @@ impl MetalExecutable {
                 // and 17-19% of full scale wrong at 192^3.
                 fold_conv3d_epilogue: true,
                 hold_decode_mlp_operands: true,
+                allocate_inputs: !externalize_inputs,
                 // CPU-fallback thunks (conv/maxpool backward) read arena buffers
                 // AFTER the whole command buffer completes — including later GPU
                 // ops that reused those slots. Slot reuse is unsafe in that mix;
@@ -353,7 +475,31 @@ impl MetalExecutable {
         /// may have their packed weights externalized; anything else silently
         /// reads the wrong memory. Extend as encoders grow a `w_buffer` arg.
         fn metal_encoder_binds_weight_buffer(scheme: rlx_ir::quant::QuantScheme) -> bool {
-            matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ1_0)
+            use rlx_ir::quant::QuantScheme as Q;
+            matches!(
+                scheme,
+                Q::GgufQ1_0
+                    | Q::GgufQ8_0
+                    | Q::GgufNVFP4
+                    | Q::GgufMXFP4
+                    | Q::GgufBF16
+                    | Q::GgufQ2K
+                    | Q::GgufQ3K
+                    | Q::GgufQ4K
+                    | Q::GgufQ5K
+                    | Q::GgufQ6K
+                    | Q::GgufQ4_0
+                    | Q::GgufQ4_1
+                    | Q::GgufIQ4NL
+                    | Q::GgufIQ4XS
+                    | Q::GgufIQ3XXS
+                    | Q::GgufIQ3S
+                    | Q::GgufIQ2XXS
+                    | Q::GgufIQ2XS
+                    | Q::GgufIQ2S
+                    | Q::GgufIQ1S
+                    | Q::GgufIQ1M
+            )
         }
         let mut weight_layout: Vec<(rlx_ir::NodeId, usize, usize, rlx_ir::DType)> = Vec::new();
         let force_pin = rlx_ir::env::flag("RLX_METAL_FORCE_PIN_OUTPUT_ANCESTORS");
@@ -391,6 +537,7 @@ impl MetalExecutable {
                     // 192^3 and `RLX_METAL_FOLD_AUDIT=1` reported 83 conflicts.
                     fold_conv3d_epilogue: true,
                     hold_decode_mlp_operands: true,
+                    allocate_inputs: !externalize_inputs,
                     pin_output_ancestors: false,
                     arena_no_reuse: rlx_ir::env::flag("RLX_ARENA_NO_REUSE"),
                     dequant_host_fallback,
@@ -509,6 +656,7 @@ impl MetalExecutable {
                     fold_conv3d_epilogue: true,
                     hold_decode_mlp_operands: true,
                     allocate_params: false,
+                    allocate_inputs: !externalize_inputs,
                     pin_output_ancestors: pin_act,
                     arena_no_reuse: rlx_ir::env::flag("RLX_ARENA_NO_REUSE"),
                     dequant_host_fallback,
@@ -609,6 +757,7 @@ impl MetalExecutable {
                         // `is_quant` note above for what happens otherwise.
                         let tag_aware =
                             matches!(c.op, Op::MatMul | Op::DotGeneral { .. } | Op::Gather { .. })
+                                || matches!(&c.op, Op::Custom { name, .. } if crate::pure_ir_match::is_tag_aware_op(name))
                                 || folded_t(c)
                                 || fp8_weight
                                 || gguf_weight
@@ -699,10 +848,13 @@ impl MetalExecutable {
             // own copy of every weight (a backward graph next to its forward).
             let act_ok = act_plan.arena_size < MPS_BIND_CLIFF
                 || (sharing_weights() && plan.arena_size >= MPS_BIND_CLIFF);
-            if act_ok
-                && (weight_padded < MPS_BIND_CLIFF || sharing_weights())
-                && !external.is_empty()
-            {
+            // Every externalized quant scheme now binds `w_buffer` directly
+            // (`bind_gguf_weight` / `resolve_off`), and `weights_past_cliff`
+            // keeps MPSGraph off when `weight_cursor >= 4 GiB`. Allowing
+            // `weight_padded >= 4 GiB` lets `share_weights_from()` share one
+            // packed weight buffer across prefill and decode executables,
+            // keeping the activation arena well below the 4 GiB cliff.
+            if act_ok && !external.is_empty() {
                 if verbose {
                     eprintln!(
                         "[rlx-metal] split weights: act arena {:.2} GB, weight buf {:.2} GB \
@@ -726,6 +878,51 @@ impl MetalExecutable {
             }
         }
         let mut tail = plan.arena_size;
+        let mut shared_input_offs: HashMap<rlx_ir::NodeId, usize> = HashMap::new();
+        let mut shared_input_root_offs: HashMap<rlx_ir::NodeId, usize> = HashMap::new();
+        let mut shared_input_names: Vec<String> = Vec::new();
+        if externalize_inputs {
+            for node in fused.nodes() {
+                if !matches!(&node.op, Op::Input { .. }) {
+                    continue;
+                }
+                if let Some((name, h)) = matched_shared_inputs.get(&node.id) {
+                    shared_input_offs.insert(node.id, h.offset);
+                    shared_input_root_offs.insert(node.id, h.offset);
+                    shared_input_names.push(name.clone());
+                    continue;
+                }
+                if plan.assignments.contains_key(&node.id) {
+                    continue;
+                }
+                let ne = node.shape.num_elements().unwrap_or(0);
+                let dt = node.shape.dtype();
+                let elem_b = match dt {
+                    rlx_ir::DType::F32
+                    | rlx_ir::DType::BF16
+                    | rlx_ir::DType::I32
+                    | rlx_ir::DType::U32
+                    | rlx_ir::DType::Bool => 4usize,
+                    _ => dt.size_bytes(),
+                };
+                let nbytes = ne * elem_b;
+                let align = 256usize;
+                tail = (tail + align - 1) & !(align - 1);
+                plan.assignments.insert(
+                    node.id,
+                    memory::BufferSlot {
+                        offset: tail,
+                        size: nbytes.max(64),
+                    },
+                );
+                tail += nbytes.max(64);
+            }
+            for (view, (root, byte_off)) in memory::collect_view_aliases(&fused) {
+                if let Some(&base) = shared_input_root_offs.get(&root) {
+                    shared_input_offs.insert(view, base + byte_off);
+                }
+            }
+        }
         let gdn_scratch_off = if gdn_scratch > 0 {
             tail = (tail + 127) & !127;
             let off = tail;
@@ -969,8 +1166,18 @@ impl MetalExecutable {
         let share_scope = crate::shared_weights::scope().filter(|_| !weight_layout.is_empty());
         #[cfg(not(all(target_vendor = "apple", not(target_os = "watchos"))))]
         let share_scope: Option<String> = None;
+        // `RLX_METAL_WEIGHT_ALLOC` picks the weight buffer's backing so a live
+        // A/B isolates `newBufferWithBytesNoCopy` (`vm`) from the per-weight
+        // `mach_vm_map` sharing (`shared`) and from a plain contiguous buffer
+        // (`native`). Default `auto`: shared under a scope, native otherwise.
+        let weight_alloc =
+            parse_weight_alloc_mode(rlx_ir::env::var("RLX_METAL_WEIGHT_ALLOC").as_deref());
+        // Page-align weight slots only when the shared pages are actually made:
+        // every other backing has no per-weight mapping, so 256 bytes is enough.
         #[cfg(all(target_vendor = "apple", not(target_os = "watchos")))]
-        let align = if share_scope.is_some() {
+        let align = if share_scope.is_some()
+            && matches!(weight_alloc, WeightAllocMode::Auto | WeightAllocMode::Shared)
+        {
             crate::shared_weights::page_size()
         } else {
             256usize
@@ -998,19 +1205,45 @@ impl MetalExecutable {
         let mut shared_resident = std::collections::HashSet::new();
         let weight_buffer = if weight_cursor > 0 {
             let dev = metal_device().expect("Metal device");
+            let len = weight_cursor.max(64);
+            let has_scope = share_scope.is_some();
+            // A VM region is zero-filled on demand by the Mach kernel, so it
+            // costs no eager `write_bytes`; the native path skips the fill for
+            // the same reason (the bind that follows writes every byte).
             #[cfg(all(target_vendor = "apple", not(target_os = "watchos")))]
-            let shared = share_scope.as_deref().and_then(|scope| {
-                shared_weight_buffer(&fused, scope, &weight_slots, weight_cursor, dev)
-            });
+            let (vm_region, page_scope): (bool, Option<String>) = match weight_alloc {
+                WeightAllocMode::Native => (false, None),
+                WeightAllocMode::Vm => (true, None),
+                WeightAllocMode::Shared => (true, share_scope.clone()),
+                WeightAllocMode::Auto => match &share_scope {
+                    Some(scope) => (true, Some(scope.clone())),
+                    None => (false, None),
+                },
+            };
+            #[cfg(all(target_vendor = "apple", not(target_os = "watchos")))]
+            let shared = if vm_region {
+                shared_weight_buffer(&fused, page_scope.as_deref(), &weight_slots, len, dev)
+            } else {
+                None
+            };
             #[cfg(not(all(target_vendor = "apple", not(target_os = "watchos"))))]
             let shared: Option<(crate::mtl::Buffer, _, _)> = None;
+            if verbose || rlx_ir::env::flag("RLX_METAL_PLAN_TRACE") {
+                eprintln!(
+                    "[rlx-metal] weight alloc: mode={:?} resolved={} ({:.2} GB, share_scope={})",
+                    weight_alloc,
+                    weight_alloc.resolved(has_scope),
+                    len as f64 / 1e9,
+                    has_scope,
+                );
+            }
             match shared {
                 Some((buf, pages, resident)) => {
                     weight_pages = Some(pages);
                     shared_resident = resident;
                     Some(buf)
                 }
-                None => Some(dev.alloc_shared(weight_cursor.max(64))),
+                None => Some(dev.alloc_shared_no_zero(len)),
             }
         } else {
             None
@@ -1036,12 +1269,13 @@ impl MetalExecutable {
             }
         }
 
-        let schedule = ThunkSchedule::compile_with_rng_fab_weights(
+        let schedule = ThunkSchedule::compile_with_rng_fab_weights_and_shared(
             &fused,
             &arena,
             rng,
             &fab_scratch,
             &weight_offs,
+            &shared_input_offs,
         );
 
         if verbose {
@@ -1178,17 +1412,25 @@ impl MetalExecutable {
             eprintln!("[rlx-metal] MPSGraph hybrid lowering: enabled");
         }
 
-        // Optional ICB pre-encoding: opt-in via env var. Pre-encodes the
-        // ICB-compatible thunks (small element-wise / norm / copy ops) into
-        // an IndirectCommandBuffer at compile time so encode_and_run can
-        // issue them as one `executeCommandsInBuffer` call instead of N
-        // individual `set_pipeline + set_buffer + dispatch` round-trips.
-        // Skip when large weights live in a separate MTLBuffer; the current
-        // ICB path is only validated on the arena-only schedules below.
-        let icb_segments = if rlx_ir::env::flag("RLX_USE_ICB") && weight_buffer.is_none() {
+        // Optional ICB pre-encoding: `RLX_USE_ICB=1` opts in, and unset follows
+        // `RLX_METAL_ICB_MODE` (default `auto`: on only where the chip and the
+        // schedule size measured ICB ahead of the direct `Serial` encoder).
+        // Pre-encodes the ICB-compatible thunks into an IndirectCommandBuffer
+        // at compile time so encode_and_run can issue them as one
+        // `executeCommandsInBuffer` call instead of N individual
+        // `set_pipeline + set_buffer + dispatch` round-trips.
+        // Weight-tagged operands resolve to the executable's separate weight
+        // MTLBuffer (declared with `useResource` at execute time), so an ICB is
+        // valid for a model whose params do not fit in the activation arena.
+        let icb_segments = if crate::icb::should_compile_icb(&schedule.thunks) {
             let dev_ref = metal_device().expect("Metal device required");
-            let segs =
-                crate::icb::compile_segments(&schedule.thunks, &arena.buffer, &dev_ref.device);
+            let segs = crate::icb::compile_segments_with_shared(
+                &schedule.thunks,
+                &arena.buffer,
+                weight_buffer.as_ref(),
+                shared_input_buffer.as_ref(),
+                &dev_ref.device,
+            );
             if verbose {
                 let total_cmds: u64 = segs.iter().map(|r| r.segment.command_count).sum();
                 eprintln!(
@@ -1231,6 +1473,8 @@ impl MetalExecutable {
             input_ids,
             param_ids,
             weight_buffer,
+            shared_input_buffer,
+            shared_input_offsets: shared_input_root_offs,
             weight_slots,
             weight_pages,
             shared_resident,
@@ -1263,10 +1507,19 @@ impl MetalExecutable {
             qmatmul_weight_cache: std::cell::RefCell::new(
                 crate::onnx_qmatmul::QMatMulWeightCache::new(),
             ),
-            gpu_handles: HashMap::new(),
+            gpu_handles: shared_input_names
+                .iter()
+                .map(|n| (n.clone(), Vec::new()))
+                .collect(),
             gpu_handle_feeds: HashMap::new(),
-            gpu_handle_resident: std::collections::HashSet::new(),
+            gpu_handle_resident: shared_input_names.into_iter().collect(),
             kv_row_feeds: HashMap::new(),
+            pending_copies: Vec::new(),
+            copy_desc: None,
+            copy_local_scratch: Vec::new(),
+            copy_shared_scratch: Vec::new(),
+            pending_copy_cb: None,
+            feeds_propagated_on_gpu: false,
         };
         // Bind the MPSGraph executable's input/output arrays to the
         // arena once. After this, run_cached() avoids all per-call
@@ -1583,14 +1836,19 @@ fn assert_bf16_compute_unsupported(policy: Option<&rlx_opt::PrecisionPolicy>) {
     );
 }
 
-/// The weight buffer as a VM region whose weights are the shared copies in
-/// `scope` (`crate::shared_weights`): the buffer, what keeps its memory
-/// alive, and the slots mapped from a copy already made. `None` (the caller
-/// allocates privately) when the VM or Metal calls fail.
+/// The weight buffer as a page-aligned VM region: the buffer, what keeps its
+/// memory alive, and the slots mapped from a copy already made under `scope`
+/// (`crate::shared_weights`). `None` (the caller allocates privately) when the
+/// VM or Metal calls fail.
+///
+/// With no scope (`None`) it is still a VM region, just unshared: the region's
+/// pages are zero-filled on demand by the Mach kernel, so a 17.68 GiB weight
+/// buffer costs no eager `write_bytes` and no faulting of pages the bind has not
+/// reached yet.
 #[cfg(all(target_vendor = "apple", not(target_os = "watchos")))]
 fn shared_weight_buffer(
     graph: &Graph,
-    scope: &str,
+    scope: Option<&str>,
     slots: &HashMap<NodeId, WeightParamSlot>,
     len: usize,
     dev: &crate::device::MetalDevice,
@@ -1605,6 +1863,9 @@ fn shared_weight_buffer(
     let mut resident = std::collections::HashSet::new();
     for (&id, slot) in slots {
         let Op::Param { name } = &graph.node(id).op else {
+            continue;
+        };
+        let Some(scope) = scope else {
             continue;
         };
         if let Some((pages, mapped)) =
@@ -1626,13 +1887,33 @@ fn shared_weight_buffer(
     }
     if rlx_ir::env::flag("RLX_VERBOSE") {
         eprintln!(
-            "[rlx-metal] shared weights: {} of {} mapped from another executable ({:.2} GB region)",
+            "[rlx-metal] weight region: {} of {} mapped from another executable \
+             ({:.2} GB, shared={})",
             resident.len(),
             slots.len(),
-            region.len() as f64 / 1e9
+            region.len() as f64 / 1e9,
+            scope.is_some()
         );
     }
     Some((buf, std::sync::Arc::new((region, held)), resident))
+}
+
+/// Whether a graph defers index work to the host mid-schedule.
+///
+/// A `Gather` the GPU executes is **not** host indexing: `Op::Gather` compiles
+/// to `Thunk::Gather` / `Thunk::GatherAxis`, both Metal kernels, and a
+/// `GatherElements` the GPU kernel takes is no host read either. Conflating
+/// them with the scatter family pinned every activation across all visits of a
+/// fused decode graph (Inkling-2-Mini's verify arena: 48 visits, no slot
+/// reuse), which is the memory this predicate gates. Only a deferred host
+/// `GatherElements` and the scatter / gather-nd family actually read the arena
+/// from the CPU between dispatches, so only those keep the pin.
+pub(crate) fn graph_has_host_indexing(graph: &Graph) -> bool {
+    graph.nodes().iter().any(|n| match &n.op {
+        Op::GatherElements { .. } => !crate::thunk::gather_elements_on_gpu(graph, n),
+        Op::ScatterNd { .. } | Op::ScatterElements { .. } | Op::GatherNd { .. } => true,
+        _ => false,
+    })
 }
 
 /// Whether weights compiled now are shared across executables
@@ -1700,9 +1981,11 @@ fn is_shareable_gguf_weight(graph: &rlx_ir::Graph, param: &rlx_ir::Node) -> bool
                             && c.inputs.first() != Some(&param.id)
                             && f32_io(c);
                     }
-                    // K-quant / IQ / Q4_x kernels read the buffer
-                    // `bind_gguf_weight` names. Only worth leaving the single
-                    // arena for when another executable holds the same weight.
+                    // K-quant / IQ / Q4_x kernels all read the buffer
+                    // `bind_gguf_weight` names (`wbuf [[buffer(20)]]`).
+                    // Externalizing unconditionally lets `share_weights_from()`
+                    // share ONE packed weight buffer across prefill and decode
+                    // executables (eliminating 2× 16.8 GiB arenas & big_arena).
                     Q::GgufQ2K
                     | Q::GgufQ3K
                     | Q::GgufQ4K
@@ -1718,18 +2001,16 @@ fn is_shareable_gguf_weight(graph: &rlx_ir::Graph, param: &rlx_ir::Node) -> bool
                     | Q::GgufIQ2XS
                     | Q::GgufIQ2S
                     | Q::GgufIQ1S
-                    | Q::GgufIQ1M
-                        if sharing_weights() =>
-                    {
-                        *scheme
-                    }
+                    | Q::GgufIQ1M => *scheme,
                     _ => return false,
                 },
-                Op::DequantGroupedMatMul { scheme } => match scheme {
+                Op::DequantGroupedMatMul { scheme, .. } => match scheme {
                     Q::GgufQ8_0
                     | Q::GgufNVFP4
                     | Q::GgufMXFP4
+                    | Q::GgufQ4K
                     | Q::GgufQ5K
+                    | Q::GgufQ6K
                     | Q::GgufQ3K
                     | Q::GgufIQ4NL
                     | Q::GgufIQ4XS
@@ -1838,5 +2119,137 @@ mod unpin_tests {
     #[test]
     fn force_unpin_always_accepts() {
         assert!(accept_unpinned(100 * MB, 100 * MB, HUGE, true));
+    }
+
+    /// A gathered table is not host indexing on either axis: `Op::Gather` and
+    /// `Op::GatherElements` compile to Metal kernels (`Thunk::Gather` /
+    /// `Thunk::GatherAxis`, `gather_elements_on_gpu`), so they must not pin every
+    /// activation in the graph (Inkling-2-Mini's 48-visit verify arena lost all
+    /// slot reuse to exactly that conflation). `GatherNd` still does defer to
+    /// the host.
+    #[test]
+    fn a_gpu_gather_is_not_host_indexing() {
+        use rlx_ir::{DType, Shape};
+        let mut g = rlx_ir::Graph::new("gather0");
+        let table = g.param("embed", Shape::new(&[8, 4], DType::F32));
+        let idx = g.input("ids", Shape::new(&[2], DType::I32));
+        let out = g.add_node(
+            Op::Gather { axis: 0 },
+            vec![table, idx],
+            Shape::new(&[2, 4], DType::F32),
+        );
+        g.set_outputs(vec![out]);
+        assert!(
+            !graph_has_host_indexing(&g),
+            "axis-0 Gather has a GPU kernel; it must not pin the activation arena"
+        );
+
+        let mut g = rlx_ir::Graph::new("gather_nd");
+        let table = g.param("t", Shape::new(&[8, 4], DType::F32));
+        let idx = g.input("i", Shape::new(&[1], DType::I32));
+        let out = g.add_node(
+            Op::GatherNd { batch_dims: 0 },
+            vec![table, idx],
+            Shape::new(&[4], DType::F32),
+        );
+        g.set_outputs(vec![out]);
+        assert!(
+            graph_has_host_indexing(&g),
+            "GatherNd reads indices on the host; it must keep the pin"
+        );
+    }
+
+    /// `RLX_METAL_WEIGHT_ALLOC` accepts four spellings, case-insensitively,
+    /// and every other value — including unset — falls back to `auto` so a
+    /// typo can never silently select a backing.
+    #[test]
+    fn parse_weight_alloc_mode_cases() {
+        assert_eq!(parse_weight_alloc_mode(None), WeightAllocMode::Auto);
+        assert_eq!(parse_weight_alloc_mode(Some("")), WeightAllocMode::Auto);
+        assert_eq!(parse_weight_alloc_mode(Some("  ")), WeightAllocMode::Auto);
+        assert_eq!(parse_weight_alloc_mode(Some("auto")), WeightAllocMode::Auto);
+        assert_eq!(
+            parse_weight_alloc_mode(Some("native")),
+            WeightAllocMode::Native
+        );
+        assert_eq!(parse_weight_alloc_mode(Some("VM")), WeightAllocMode::Vm);
+        assert_eq!(
+            parse_weight_alloc_mode(Some(" Shared\n")),
+            WeightAllocMode::Shared
+        );
+        assert_eq!(
+            parse_weight_alloc_mode(Some("unknown")),
+            WeightAllocMode::Auto
+        );
+        // What each mode actually takes under and outside a scope.
+        assert_eq!(WeightAllocMode::Auto.resolved(false), "native");
+        assert_eq!(WeightAllocMode::Auto.resolved(true), "shared");
+        assert_eq!(WeightAllocMode::Native.resolved(true), "native");
+        assert_eq!(WeightAllocMode::Vm.resolved(true), "vm-region");
+        assert_eq!(WeightAllocMode::Shared.resolved(true), "shared");
+        assert_eq!(WeightAllocMode::Shared.resolved(false), "vm-region");
+    }
+
+    /// A weight buffer's native backing is one contiguous Shared allocation of
+    /// at least the requested bytes, with CPU-visible contents.
+    #[test]
+    fn alloc_shared_no_zero_allocates_requested_size() {
+        let Some(dev) = crate::device::metal_device() else {
+            return;
+        };
+        let buf = dev.alloc_shared_no_zero(4096);
+        assert!(buf.length() >= 4096, "length {} < 4096", buf.length());
+        assert!(!buf.contents().is_null());
+    }
+}
+
+#[cfg(test)]
+mod shareable_gguf_tests {
+    use super::*;
+    use rlx_ir::quant::QuantScheme;
+    use rlx_ir::{DType, Graph, Shape};
+
+    fn dq_graph(scheme: QuantScheme, in_dt: DType, out_dt: DType) -> (Graph, NodeId) {
+        let mut g = Graph::new("share_gguf");
+        let x = g.input("x", Shape::new(&[8, 256], in_dt));
+        let w = g.param("w", Shape::new(&[256 * 64], DType::U8));
+        let y = g.add_node(
+            Op::DequantMatMul { scheme },
+            vec![x, w],
+            Shape::new(&[8, 64], out_dt),
+        );
+        g.set_outputs(vec![y]);
+        (g, w)
+    }
+
+    #[test]
+    fn shareable_gguf_accepts_q4k_q6k_q8_0_without_scope() {
+        for scheme in [
+            QuantScheme::GgufQ4K,
+            QuantScheme::GgufQ6K,
+            QuantScheme::GgufQ8_0,
+        ] {
+            let (g, w_id) = dq_graph(scheme, DType::F32, DType::F32);
+            assert!(
+                is_shareable_gguf_weight(&g, g.node(w_id)),
+                "expected is_shareable_gguf_weight=true for {scheme:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shareable_gguf_rejects_non_f32_io_and_non_dq_readers() {
+        let (g_f16, w_f16) = dq_graph(QuantScheme::GgufQ4K, DType::F16, DType::F32);
+        assert!(!is_shareable_gguf_weight(&g_f16, g_f16.node(w_f16)));
+
+        let mut g_other = Graph::new("non_dq");
+        let w = g_other.param("w", Shape::new(&[8, 256], DType::U8));
+        let out = g_other.add_node(
+            Op::Cast { to: DType::F32 },
+            vec![w],
+            Shape::new(&[8, 256], DType::F32),
+        );
+        g_other.set_outputs(vec![out]);
+        assert!(!is_shareable_gguf_weight(&g_other, g_other.node(w)));
     }
 }

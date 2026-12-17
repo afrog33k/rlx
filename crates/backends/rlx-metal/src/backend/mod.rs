@@ -47,6 +47,11 @@ pub struct MetalExecutable {
     param_ids: HashMap<String, NodeId>,
     /// Large params kept out of the activation arena (under the 4 GiB MPS cliff).
     weight_buffer: Option<crate::mtl::Buffer>,
+    /// Optional external GPU input buffer shared from another executable
+    /// (`SHARED_INPUT_TAG`: e.g. `vg`'s K/V cache handles shared into `pg`).
+    shared_input_buffer: Option<crate::mtl::Buffer>,
+    /// `NodeId` → byte offset into [`Self::shared_input_buffer`] for shared inputs.
+    shared_input_offsets: HashMap<NodeId, usize>,
     /// `NodeId` → slot in [`Self::weight_buffer`].
     weight_slots: HashMap<NodeId, WeightParamSlot>,
     /// Under a sharing scope, what keeps [`Self::weight_buffer`]'s memory
@@ -150,6 +155,17 @@ pub struct MetalExecutable {
     /// `concat(past_k, k_new)`). Driven via [`feed_kv_row`]; kept separate from
     /// `gpu_handle_feeds` so the generic prefix propagation never fires for these.
     kv_row_feeds: HashMap<String, usize>,
+    /// Deferred arena-to-arena copies for the verify pass's state commit:
+    /// `(dst node, dst element, src node, src element, f32 words)`. Queued by
+    /// [`Self::queue_kv_range`], executed by [`Self::flush_copies`] in ONE
+    /// dispatch.
+    pending_copies: Vec<(NodeId, usize, NodeId, usize, usize)>,
+    /// Descriptors for `copy_ranges_u32` (24 B per range), grown on demand.
+    copy_desc: Option<crate::mtl::Buffer>,
+    copy_local_scratch: Vec<(u64, u64, u32)>,
+    copy_shared_scratch: Vec<(u64, u64, u32)>,
+    pending_copy_cb: Option<crate::mtl::CommandBuffer>,
+    feeds_propagated_on_gpu: bool,
     /// Planner for decode-attention kernel variant selection.
     sdpa_kernel_plan: crate::kernel_plan::KernelPlan,
     /// Persisted winner table: token bucket → preferred SDPA decode candidate.
@@ -160,6 +176,32 @@ pub struct MetalExecutable {
     sdpa_tune_tick: std::cell::Cell<u64>,
     /// True once the winner table has been loaded from disk (best-effort).
     sdpa_tune_loaded: std::cell::Cell<bool>,
+}
+
+/// Mark `name` device-resident with an empty host mirror, allocating a `String`
+/// only the first time it is seen.
+///
+/// The unguarded form (`resident.insert(name.to_string())` +
+/// `handles.insert(name.to_string(), Vec::new())`) allocates and frees two
+/// strings per call. The verify pass's per-round work is the rollback loop
+/// (192 slice feeds across a pass) and the range commit, all on handles that
+/// were resident from round 1 — so steady state must allocate none.
+fn mark_handle_resident(
+    handles: &mut HashMap<String, Vec<f32>>,
+    resident: &mut std::collections::HashSet<String>,
+    name: &str,
+) {
+    if !resident.contains(name) {
+        resident.insert(name.to_string());
+    }
+    match handles.get_mut(name) {
+        // The mirror is dropped (the arena slot is authoritative); `clear`
+        // keeps the entry so the next call still finds it.
+        Some(mirror) => mirror.clear(),
+        None => {
+            handles.insert(name.to_string(), Vec::new());
+        }
+    }
 }
 
 unsafe impl Send for MetalExecutable {}
@@ -408,12 +450,19 @@ impl MetalExecutable {
     /// Resolve a thunk offset that may be tagged for the weight MTLBuffer.
     #[inline]
     pub(crate) fn resolve_off(&self, tagged: usize) -> (&crate::mtl::Buffer, usize) {
-        use crate::thunk::{is_weight_off, raw_off};
+        use crate::thunk::{is_shared_input_off, is_weight_off, raw_off};
         if is_weight_off(tagged) {
             (
                 self.weight_buffer
                     .as_ref()
                     .expect("weight-tagged offset without weight_buffer"),
+                raw_off(tagged),
+            )
+        } else if is_shared_input_off(tagged) {
+            (
+                self.shared_input_buffer
+                    .as_ref()
+                    .expect("shared-input-tagged offset without shared_input_buffer"),
                 raw_off(tagged),
             )
         } else {
@@ -531,6 +580,7 @@ impl Drop for MetalExecutable {
         crate::prefill_stats::maybe_report_delta("drop");
         // Drain deferred commits before releasing MTL buffers / MPSGraph
         // executables — otherwise Metal logs "operations may not have completed".
+        self.sync_pending_copies();
         self.sync_pending();
         crate::device::drain_command_queue();
         crate::mps_blas::invalidate_caches();
@@ -1020,13 +1070,9 @@ impl MetalExecutable {
             }
             false
         };
-        if self.param_ids.len() != other.param_ids.len() {
-            return why(&format!(
-                "{} params here, {} in the source",
-                self.param_ids.len(),
-                other.param_ids.len()
-            ));
-        }
+        // Allow `self` (e.g. decode, 1011 params) to share `other`'s (e.g.
+        // prefill-cache, 1061 params) external weight buffer whenever every
+        // param in `self` exists in `other` with an identical slot layout.
         // Verify byte-identical weight-buffer layout for every shared param.
         for (name, &dst_id) in &self.param_ids {
             let Some(&src_id) = other.param_ids.get(name) else {
@@ -1143,6 +1189,32 @@ impl MetalExecutable {
         self.gpu_handles.contains_key(name)
     }
 
+    /// Export a resident GPU input handle's underlying Metal buffer and byte
+    /// offset so a sibling executable can read/write it directly without
+    /// allocating a duplicate copy in its own activation arena.
+    pub fn export_gpu_handle(&self, name: &str) -> Option<crate::op_registry::SharedInputHandle> {
+        let &id = self.input_ids.get(name)?;
+        if let Some(&off) = self.shared_input_offsets.get(&id) {
+            let buf = self.shared_input_buffer.as_ref()?.clone();
+            let elems = self.graph.node(id).shape.num_elements().unwrap_or(0);
+            return Some(crate::op_registry::SharedInputHandle {
+                buffer: buf,
+                offset: off,
+                elems,
+            });
+        }
+        if !self.arena.has_buffer(id) {
+            return None;
+        }
+        let off = self.arena.byte_offset(id);
+        let elems = self.arena.element_counts.get(&id).copied().unwrap_or(0);
+        Some(crate::op_registry::SharedInputHandle {
+            buffer: self.arena.buffer.clone(),
+            offset: off,
+            elems,
+        })
+    }
+
     /// Register a resident-KV *row* feed (vs the generic prefix feed): row
     /// `src_row` of output `output_index` is folded into handle `handle_name`'s
     /// input slot at `dst_row` by [`Self::feed_kv_row`]. For decode graphs that emit
@@ -1155,6 +1227,7 @@ impl MetalExecutable {
     /// Fold each registered row feed's new-token row into its resident handle
     /// slot, in-place on the unified-memory arena. Call after a logits-only run.
     pub fn feed_kv_row(&mut self, src_row: usize, dst_row: usize, row_elems: usize) {
+        self.sync_pending_copies();
         let feeds: Vec<(String, usize)> = self
             .kv_row_feeds
             .iter()
@@ -1187,6 +1260,476 @@ impl MetalExecutable {
             self.gpu_handle_resident.insert(name.clone());
             self.gpu_handles.insert(name.clone(), Vec::new());
         }
+    }
+
+    /// Queue `visits` strided row copies (`v` -> `v * ctx_stride + pos`).
+    pub fn queue_kv_rows_strided(
+        &mut self,
+        visits: usize,
+        pos: usize,
+        ctx_stride: usize,
+        row_elems: usize,
+    ) -> bool {
+        if visits == 0 || row_elems == 0 {
+            return true;
+        }
+        let outputs = &self.graph.outputs;
+        let input_ids = &self.input_ids;
+        let handles = &mut self.gpu_handles;
+        let resident = &mut self.gpu_handle_resident;
+        let mut ok = false;
+        let mut pushes: Vec<(NodeId, usize, NodeId, usize, usize)> =
+            Vec::with_capacity(self.kv_row_feeds.len() * visits);
+        for (name, &out_idx) in self.kv_row_feeds.iter() {
+            if out_idx >= outputs.len() {
+                continue;
+            }
+            let out_id = outputs[out_idx];
+            let Some(&in_id) = input_ids.get(name.as_str()) else {
+                continue;
+            };
+            for v in 0..visits {
+                let dst_row = v * ctx_stride + pos;
+                if in_id != out_id || v != dst_row {
+                    pushes.push((in_id, dst_row * row_elems, out_id, v * row_elems, row_elems));
+                }
+            }
+            mark_handle_resident(handles, resident, name);
+            ok = true;
+        }
+        self.pending_copies.extend(pushes);
+        ok
+    }
+
+    /// Immediate strided row feed.
+    pub fn feed_kv_rows_strided(
+        &mut self,
+        visits: usize,
+        pos: usize,
+        ctx_stride: usize,
+        row_elems: usize,
+    ) {
+        self.sync_pending_copies();
+        if visits == 0 || row_elems == 0 {
+            return;
+        }
+        let outputs = &self.graph.outputs;
+        let input_ids = &self.input_ids;
+        let arena = &mut self.arena;
+        let handles = &mut self.gpu_handles;
+        let resident = &mut self.gpu_handle_resident;
+        for (name, &out_idx) in self.kv_row_feeds.iter() {
+            if out_idx >= outputs.len() {
+                continue;
+            }
+            let out_id = outputs[out_idx];
+            let Some(&in_id) = input_ids.get(name.as_str()) else {
+                continue;
+            };
+            for v in 0..visits {
+                let dst_row = v * ctx_stride + pos;
+                if in_id != out_id || v != dst_row {
+                    if let (Some(&shared_off), Some(sb)) = (
+                        self.shared_input_offsets.get(&in_id),
+                        self.shared_input_buffer.as_ref(),
+                    ) {
+                        unsafe {
+                            let src = (arena.buffer.contents() as *const u8)
+                                .add(arena.byte_offset(out_id) + v * row_elems * 4)
+                                as *const f32;
+                            let dst = (sb.contents() as *mut u8)
+                                .add(shared_off + dst_row * row_elems * 4)
+                                as *mut f32;
+                            std::ptr::copy(src, dst, row_elems);
+                        }
+                    } else {
+                        arena.copy_node_f32_range(
+                            in_id,
+                            dst_row * row_elems,
+                            out_id,
+                            v * row_elems,
+                            row_elems,
+                        );
+                    }
+                }
+            }
+            mark_handle_resident(handles, resident, name);
+        }
+    }
+
+    /// Immediate contiguous range feed (`src_row..+rows` -> `dst_row..+rows`).
+    pub fn feed_kv_range(
+        &mut self,
+        src_row: usize,
+        dst_row: usize,
+        rows: usize,
+        row_elems: usize,
+    ) {
+        self.sync_pending_copies();
+        if rows == 0 || row_elems == 0 {
+            return;
+        }
+        let outputs = &self.graph.outputs;
+        let input_ids = &self.input_ids;
+        let arena = &mut self.arena;
+        let handles = &mut self.gpu_handles;
+        let resident = &mut self.gpu_handle_resident;
+        for (name, &out_idx) in self.kv_row_feeds.iter() {
+            if out_idx >= outputs.len() {
+                continue;
+            }
+            let out_id = outputs[out_idx];
+            let Some(&in_id) = input_ids.get(name.as_str()) else {
+                continue;
+            };
+            if in_id != out_id || src_row != dst_row {
+                if let (Some(&shared_off), Some(sb)) = (
+                    self.shared_input_offsets.get(&in_id),
+                    self.shared_input_buffer.as_ref(),
+                ) {
+                    unsafe {
+                        let src = (arena.buffer.contents() as *const u8)
+                            .add(arena.byte_offset(out_id) + src_row * row_elems * 4)
+                            as *const f32;
+                        let dst = (sb.contents() as *mut u8)
+                            .add(shared_off + dst_row * row_elems * 4)
+                            as *mut f32;
+                        std::ptr::copy(src, dst, rows * row_elems);
+                    }
+                } else {
+                    arena.copy_node_f32_range(
+                        in_id,
+                        dst_row * row_elems,
+                        out_id,
+                        src_row * row_elems,
+                        rows * row_elems,
+                    );
+                }
+            }
+            mark_handle_resident(handles, resident, name);
+        }
+    }
+
+    /// Queue `rows` contiguous rows of every registered kv feed: output rows
+    /// `src_row..+rows` into handle rows `dst_row..+rows`, resolved now and
+    /// copied by [`Self::flush_copies`].
+    /// Queue a batch of `(dst_elem, src_elem, elems)` range copies for two
+    /// registered `kv_row_feeds` handles (`k_name`, `v_name`) without per-item
+    /// map lookups or Vec allocations.
+    pub fn queue_kv_slots(
+        &mut self,
+        k_name: &str,
+        v_name: &str,
+        jobs: &[(usize, usize, usize)],
+    ) -> bool {
+        if jobs.is_empty() {
+            return true;
+        }
+        let outputs = &self.graph.outputs;
+        let input_ids = &self.input_ids;
+        let mut pairs: [(NodeId, NodeId); 2] = [(NodeId(0), NodeId(0)); 2];
+        let mut n_pairs = 0usize;
+        for name in [k_name, v_name] {
+            let Some(&out_idx) = self.kv_row_feeds.get(name) else {
+                return false;
+            };
+            if out_idx >= outputs.len() {
+                return false;
+            }
+            let out_id = outputs[out_idx];
+            let Some(&in_id) = input_ids.get(name) else {
+                return false;
+            };
+            pairs[n_pairs] = (in_id, out_id);
+            n_pairs += 1;
+            mark_handle_resident(&mut self.gpu_handles, &mut self.gpu_handle_resident, name);
+        }
+        self.pending_copies.reserve(n_pairs * jobs.len());
+        for &(in_id, out_id) in &pairs[..n_pairs] {
+            for &(dst_elem, src_elem, elems) in jobs {
+                if in_id != out_id || src_elem != dst_elem {
+                    self.pending_copies
+                        .push((in_id, dst_elem, out_id, src_elem, elems));
+                }
+            }
+        }
+        true
+    }
+
+    pub fn queue_kv_range(
+        &mut self,
+        src_row: usize,
+        dst_row: usize,
+        rows: usize,
+        row_elems: usize,
+    ) -> bool {
+        if rows == 0 || row_elems == 0 {
+            return false;
+        }
+        let outputs = &self.graph.outputs;
+        let input_ids = &self.input_ids;
+        let handles = &mut self.gpu_handles;
+        let resident = &mut self.gpu_handle_resident;
+        let mut ok = false;
+        let mut pushes: Vec<(NodeId, usize, NodeId, usize, usize)> = Vec::new();
+        for (name, &out_idx) in self.kv_row_feeds.iter() {
+            if out_idx >= outputs.len() {
+                continue;
+            }
+            let out_id = outputs[out_idx];
+            let Some(&in_id) = input_ids.get(name.as_str()) else {
+                continue;
+            };
+            if in_id != out_id || src_row != dst_row {
+                pushes.push((
+                    in_id,
+                    dst_row * row_elems,
+                    out_id,
+                    src_row * row_elems,
+                    rows * row_elems,
+                ));
+            }
+            mark_handle_resident(handles, resident, name);
+            ok = true;
+        }
+        self.pending_copies.extend(pushes);
+        ok
+    }
+
+    /// Execute every queued copy as ONE `copy_ranges_u32` dispatch on one
+    /// command buffer, then wait for it. Replaces that many host `memcpy`s
+    /// across the unified-memory arena (120 per verify round). The ranges are
+    /// disjoint slices, which is what lets the kernel copy without overlap
+    /// handling.
+    /// Queue one output slice into a resident input handle (shared or arena).
+    pub fn queue_handle_slice(
+        &mut self,
+        handle_name: &str,
+        out_idx: usize,
+        dst_elem: usize,
+        src_elem: usize,
+        elems: usize,
+    ) -> bool {
+        if elems == 0 || out_idx >= self.graph.outputs.len() {
+            return false;
+        }
+        let out_id = self.graph.outputs[out_idx];
+        let Some(&in_id) = self.input_ids.get(handle_name) else {
+            return false;
+        };
+        let dst_cap = if self.shared_input_offsets.contains_key(&in_id) {
+            self.graph.node(in_id).shape.num_elements().unwrap_or(0)
+        } else {
+            *self.arena.element_counts.get(&in_id).unwrap_or(&0)
+        };
+        let src_cap = *self.arena.element_counts.get(&out_id).unwrap_or(&0);
+        if dst_elem + elems > dst_cap || src_elem + elems > src_cap {
+            return false;
+        }
+        self.pending_copies.push((in_id, dst_elem, out_id, src_elem, elems));
+        mark_handle_resident(
+            &mut self.gpu_handles,
+            &mut self.gpu_handle_resident,
+            handle_name,
+        );
+        true
+    }
+
+    /// Copy `elems` values from output `out_idx` (element `src_elem`) into resident
+    /// input handle `handle_name` (element `dst_elem`), in unified memory.
+    pub fn feed_handle_slice(
+        &mut self,
+        handle_name: &str,
+        out_idx: usize,
+        dst_elem: usize,
+        src_elem: usize,
+        elems: usize,
+    ) -> bool {
+        self.sync_pending_copies();
+        if elems == 0 || out_idx >= self.graph.outputs.len() {
+            return false;
+        }
+        let out_id = self.graph.outputs[out_idx];
+        let Some(&in_id) = self.input_ids.get(handle_name) else {
+            return false;
+        };
+        let dst_cap = if self.shared_input_offsets.contains_key(&in_id) {
+            self.graph.node(in_id).shape.num_elements().unwrap_or(0)
+        } else {
+            *self.arena.element_counts.get(&in_id).unwrap_or(&0)
+        };
+        let src_cap = *self.arena.element_counts.get(&out_id).unwrap_or(&0);
+        if dst_elem + elems > dst_cap || src_elem + elems > src_cap {
+            return false;
+        }
+        if let (Some(&shared_off), Some(sb)) = (
+            self.shared_input_offsets.get(&in_id),
+            self.shared_input_buffer.as_ref(),
+        ) {
+            unsafe {
+                let src = (self.arena.buffer.contents() as *const u8)
+                    .add(self.arena.byte_offset(out_id) + src_elem * 4)
+                    as *const f32;
+                let dst = (sb.contents() as *mut u8).add(shared_off + dst_elem * 4) as *mut f32;
+                std::ptr::copy(src, dst, elems);
+            }
+        } else {
+            self.arena
+                .copy_node_f32_range(in_id, dst_elem, out_id, src_elem, elems);
+        }
+        mark_handle_resident(&mut self.gpu_handles, &mut self.gpu_handle_resident, handle_name);
+        true
+    }
+
+    /// Raw device address of output `out_idx` (unified memory on Apple Silicon).
+    pub fn output_device_ptr(&self, out_idx: usize) -> Option<u64> {
+        let id = *self.graph.outputs.get(out_idx)?;
+        if !self.arena.has_buffer(id) {
+            return None;
+        }
+        let base = self.arena.buffer.contents() as u64;
+        Some(base + self.arena.byte_offset(id) as u64)
+    }
+
+    /// Copy `elems` f32 values from a raw device address into resident handle `handle_name`.
+    pub fn write_handle_slice_from_dev(
+        &mut self,
+        handle_name: &str,
+        dst_elem: usize,
+        src: u64,
+        elems: usize,
+    ) -> bool {
+        self.sync_pending_copies();
+        if elems == 0 || src == 0 {
+            return false;
+        }
+        let Some(&id) = self.input_ids.get(handle_name) else {
+            return false;
+        };
+        if let (Some(&shared_off), Some(sb)) = (
+            self.shared_input_offsets.get(&id),
+            self.shared_input_buffer.as_ref(),
+        ) {
+            let cap = self.graph.node(id).shape.num_elements().unwrap_or(0);
+            if dst_elem + elems > cap {
+                return false;
+            }
+            unsafe {
+                let dst = (sb.contents() as *mut u8).add(shared_off + dst_elem * 4) as *mut f32;
+                let src_p = src as *const f32;
+                if !std::ptr::eq(dst as *const f32, src_p) {
+                    std::ptr::copy(src_p, dst, elems);
+                }
+            }
+            mark_handle_resident(&mut self.gpu_handles, &mut self.gpu_handle_resident, handle_name);
+            return true;
+        }
+        if !self.arena.has_buffer(id) {
+            return false;
+        }
+        let cap = *self.arena.element_counts.get(&id).unwrap_or(&0);
+        if dst_elem + elems > cap {
+            return false;
+        }
+        unsafe {
+            let base = self.arena.buffer.contents() as *mut u8;
+            let dst = base.add(self.arena.byte_offset(id) + dst_elem * 4) as *mut f32;
+            let src_p = src as *const f32;
+            if !std::ptr::eq(dst as *const f32, src_p) {
+                std::ptr::copy(src_p, dst, elems);
+            }
+        }
+        mark_handle_resident(&mut self.gpu_handles, &mut self.gpu_handle_resident, handle_name);
+        true
+    }
+
+    pub(crate) fn sync_pending_copies(&mut self) {
+        if let Some(cb) = self.pending_copy_cb.take() {
+            cb.wait_until_completed();
+        }
+    }
+
+    pub fn flush_copies(&mut self) -> bool {
+        if self.pending_copies.is_empty() {
+            return true;
+        }
+        self.sync_pending_copies();
+        let Some(dev) = crate::device::metal_device() else {
+            return false;
+        };
+        self.copy_local_scratch.clear();
+        self.copy_shared_scratch.clear();
+        for &(d, de, s, se, elems) in &self.pending_copies {
+            let src = (self.arena.byte_offset(s) + se * 4) as u64;
+            if let Some(&shared_off) = self.shared_input_offsets.get(&d) {
+                let dst = (shared_off + de * 4) as u64;
+                self.copy_shared_scratch.push((dst, src, elems as u32));
+            } else {
+                let dst = (self.arena.byte_offset(d) + de * 4) as u64;
+                self.copy_local_scratch.push((dst, src, elems as u32));
+            }
+        }
+        let local_copies = &self.copy_local_scratch;
+        let shared_copies = &self.copy_shared_scratch;
+        let total_items = local_copies.len() + shared_copies.len();
+        if total_items == 0 {
+            self.pending_copies.clear();
+            return true;
+        }
+        let need = (total_items * 24) as u64;
+        let desc = match self.copy_desc.take() {
+            Some(b) if b.length() >= need => b,
+            _ => dev
+                .device
+                .new_buffer(need.max(24 * 256), crate::mtl::MTLResourceOptions::StorageModeShared),
+        };
+        unsafe {
+            let base = desc.contents() as *mut u8;
+            for (i, &(dst, src, elems)) in local_copies.iter().chain(shared_copies.iter()).enumerate() {
+                let at = base.add(i * 24);
+                std::ptr::write_unaligned(at as *mut u64, dst);
+                std::ptr::write_unaligned(at.add(8) as *mut u64, src);
+                std::ptr::write_unaligned(at.add(16) as *mut u32, elems);
+                std::ptr::write_unaligned(at.add(20) as *mut u32, 0);
+            }
+        }
+        let kk = crate::kernels::kernels();
+        let cb = dev.queue.new_command_buffer();
+        let enc = cb.compute_command_encoder();
+        if !local_copies.is_empty() {
+            let count = local_copies.len() as u32;
+            enc.set_compute_pipeline_state(&kk.copy_ranges_u32);
+            enc.set_buffer(0, Some(&self.arena.buffer), 0);
+            enc.set_buffer(1, Some(&desc), 0);
+            enc.set_bytes(2, 4, &count as *const u32 as *const std::ffi::c_void);
+            enc.dispatch_thread_groups(
+                crate::mtl::MTLSize { width: local_copies.len() as u64, height: 1, depth: 1 },
+                crate::mtl::MTLSize { width: 256, height: 1, depth: 1 },
+            );
+        }
+        if !shared_copies.is_empty() {
+            let dst_buf = self
+                .shared_input_buffer
+                .as_ref()
+                .expect("shared_input_offsets without shared_input_buffer");
+            let count = shared_copies.len() as u32;
+            let desc_off = (local_copies.len() * 24) as u64;
+            enc.set_compute_pipeline_state(&kk.copy_ranges_bufs_u32);
+            enc.set_buffer(0, Some(dst_buf), 0);
+            enc.set_buffer(1, Some(&self.arena.buffer), 0);
+            enc.set_buffer(2, Some(&desc), desc_off);
+            enc.set_bytes(3, 4, &count as *const u32 as *const std::ffi::c_void);
+            enc.dispatch_thread_groups(
+                crate::mtl::MTLSize { width: shared_copies.len() as u64, height: 1, depth: 1 },
+                crate::mtl::MTLSize { width: 256, height: 1, depth: 1 },
+            );
+        }
+        enc.end_encoding();
+        cb.commit();
+        self.pending_copy_cb = Some(cb.to_owned());
+        self.copy_desc = Some(desc);
+        self.pending_copies.clear();
+        true
     }
 
     /// Batch-major past `[B, seq_cap, row_elems]` ← new `[B, 1, row_elems]`.
@@ -1356,6 +1899,8 @@ impl MetalExecutable {
     }
 
     pub(crate) fn propagate_gpu_handle_feeds_in_arena(&mut self) {
+        let already_on_gpu = self.feeds_propagated_on_gpu;
+        self.feeds_propagated_on_gpu = false;
         let extent = self.active_extent;
         for (name, &out_idx) in &self.gpu_handle_feeds {
             if out_idx >= self.graph.outputs.len() {
@@ -1365,7 +1910,7 @@ impl MetalExecutable {
             let Some(&in_id) = self.input_ids.get(name.as_str()) else {
                 continue;
             };
-            if in_id != out_id {
+            if !already_on_gpu && in_id != out_id {
                 let out_elems = *self.arena.element_counts.get(&out_id).unwrap_or(&0);
                 let copy_elems = match extent {
                     Some((actual, upper)) if upper > 0 => actual * (out_elems / (upper + 1)).max(1),
@@ -1374,12 +1919,12 @@ impl MetalExecutable {
                 self.arena
                     .copy_node_f32_prefix(in_id, out_id, copy_elems.min(out_elems));
             }
-            self.gpu_handle_resident.insert(name.clone());
-            self.gpu_handles.insert(name.clone(), Vec::new());
+            mark_handle_resident(&mut self.gpu_handles, &mut self.gpu_handle_resident, name);
         }
     }
 
     pub(crate) fn refresh_gpu_handles_from_outputs(&mut self) {
+        self.sync_pending_copies();
         for (name, &out_idx) in &self.gpu_handle_feeds {
             if out_idx >= self.graph.outputs.len() {
                 continue;

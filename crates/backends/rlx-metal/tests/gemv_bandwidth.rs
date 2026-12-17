@@ -109,3 +109,4 @@ fn packed_gemv_achieved_bandwidth() {
         bench("Q2_0", n, rlx_gguf::GgmlType::PQ2_0, QuantScheme::GgufQ2_0);
     }
 }
+

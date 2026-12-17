@@ -227,12 +227,112 @@ pub struct MetalGpuDispatch<'a> {
     pub encoder: &'a crate::mtl::ComputeCommandEncoderRef,
     /// The `StorageModeShared` arena buffer holding every operand.
     pub arena: &'a crate::mtl::BufferRef,
+    /// Optional shared GPU input buffer (e.g., K/V handles borrowed from
+    /// another executable) for operands tagged with `SHARED_INPUT_TAG`.
+    pub shared_input_buffer: Option<&'a crate::mtl::BufferRef>,
+    pub weight_buffer: Option<&'a crate::mtl::BufferRef>,
     /// Per-input `(byte offset into arena, element count, shape)`.
     pub inputs: &'a [(usize, u32, Shape)],
     /// Output `(byte offset, element count, shape)`.
     pub output: &'a (usize, u32, Shape),
     /// Per-instance attribute bytes from `Op::Custom.attrs`.
     pub attrs: &'a [u8],
+}
+
+impl<'a> MetalGpuDispatch<'a> {
+    /// Resolve an operand offset (handling `SHARED_INPUT_TAG` when present).
+    #[inline]
+    pub fn resolve_off(&self, tagged: usize) -> (&'a crate::mtl::BufferRef, usize) {
+        if crate::thunk::is_weight_off(tagged) {
+            (self.weight_buffer.expect("weight_buffer"), crate::thunk::raw_off(tagged))
+        } else if crate::thunk::is_shared_input_off(tagged) {
+            (
+                self.shared_input_buffer
+                    .expect("shared-input-tagged offset without shared_input_buffer"),
+                crate::thunk::raw_off(tagged),
+            )
+        } else {
+            (self.arena, crate::thunk::raw_off(tagged))
+        }
+    }
+}
+
+/// Dispatch context for a raw-GPU custom op encoded into an
+/// `IndirectComputeCommand` (see `crate::icb`).
+///
+/// Same information as [`MetalGpuDispatch`], but the destination is an
+/// indirect command and inline scalars have no `setBytes` — they are written
+/// into `constants` at `cb_off` and bound from there.
+pub struct MetalIcbDispatch<'a> {
+    /// The indirect command being recorded. Do not set barriers; the segment
+    /// builder does that per command.
+    pub cmd: &'a crate::mtl::IndirectComputeCommandRef,
+    /// The segment, and this thunk's first command index in it: an op that
+    /// records several sub-passes reaches the rest through [`Self::cmd_at`].
+    pub icb: &'a crate::mtl::IndirectCommandBufferRef,
+    pub cmd_idx: usize,
+    /// Buffers this thunk's recorded commands bind that are neither the arena
+    /// nor the constants buffer, held by static storage (a process-wide scratch
+    /// or worklist table). The op pushes them here and the segment declares
+    /// each to the executing encoder.
+    pub resources: &'a std::cell::RefCell<Vec<&'static crate::mtl::Buffer>>,
+    /// The same for buffers the op owns (a one-time transposed weight), taken
+    /// as shared ownership so the segment keeps them alive.
+    pub owned: &'a std::cell::RefCell<Vec<std::sync::Arc<crate::mtl::Buffer>>>,
+    /// Device-side weight transposes the segment must run before its commands.
+    pub transposes: &'a std::cell::RefCell<Vec<crate::icb::DownTranspose>>,
+    /// Shared `StorageModePrivate` slab packing every transpose in this segment:
+    /// `(slab_buf, map (src_off, h, rank) -> byte_off)`.
+    pub down_t_slab: Option<&'a (std::sync::Arc<crate::mtl::Buffer>, std::collections::HashMap<(usize, u32, u32), u64>)>,
+    /// The `StorageModeShared` arena buffer holding every arena operand.
+    pub arena: &'a crate::mtl::Buffer,
+    /// Optional shared GPU input buffer (e.g., K/V handles borrowed from
+    /// another executable) for operands tagged with `SHARED_INPUT_TAG`.
+    pub shared_input_buffer: Option<&'a crate::mtl::Buffer>,
+    pub weight_buffer: Option<&'a crate::mtl::Buffer>,
+    /// The segment's constants buffer (one `crate::icb::CONSTANTS_BYTES_PER_CMD`
+    /// slice per command).
+    pub constants: &'a crate::mtl::Buffer,
+    /// This command's slice of `constants`.
+    pub cb_off: usize,
+    /// Per-input `(tagged byte offset, element count)`. A weight-tagged offset
+    /// must be resolved with `crate::icb::icb_resolve_off`.
+    pub inputs: &'a [(usize, u32)],
+    /// Output `(tagged byte offset, element count)`.
+    pub output: (usize, u32),
+    /// Per-instance attribute bytes from `Op::Custom.attrs`.
+    pub attrs: &'a [u8],
+}
+
+impl<'a> MetalIcbDispatch<'a> {
+    /// Sub-command `i` of this thunk, with its own constants slice. `i = 0` is
+    /// [`Self::cmd`]; `encode_icb` must record exactly
+    /// [`MetalGpuKernel::icb_cmd_count`] of them and set a barrier on every
+    /// sub-command after the first (the segment's own fence covers command 0).
+    pub fn cmd_at(&self, i: usize) -> (&'a crate::mtl::IndirectComputeCommandRef, usize) {
+        (
+            self.icb
+                .indirect_compute_command_at_index((self.cmd_idx + i) as u64),
+            self.cb_off + i * crate::icb::CONSTANTS_BYTES_PER_CMD,
+        )
+    }
+
+    /// Resolve a tagged operand offset (`SHARED_INPUT_TAG` -> `shared_input_buffer`,
+    /// otherwise `arena`).
+    #[inline]
+    pub fn resolve_off(&self, tagged: usize) -> (&'a crate::mtl::Buffer, usize) {
+        if crate::thunk::is_weight_off(tagged) {
+            (self.weight_buffer.expect("weight_buffer"), crate::thunk::raw_off(tagged))
+        } else if crate::thunk::is_shared_input_off(tagged) {
+            (
+                self.shared_input_buffer
+                    .expect("shared-input-tagged offset without shared_input_buffer"),
+                crate::thunk::raw_off(tagged),
+            )
+        } else {
+            (self.arena, crate::thunk::raw_off(tagged))
+        }
+    }
 }
 
 /// A raw-GPU Metal custom kernel: dispatches a real MSL kernel onto the active
@@ -252,8 +352,79 @@ pub struct MetalGpuDispatch<'a> {
 pub trait MetalGpuKernel: Send + Sync + std::fmt::Debug {
     fn name(&self) -> &str;
 
+    /// Name this op reports in the per-thunk profile
+    /// (`RLX_METAL_THUNK_PROFILE=1`). Every raw-GPU custom op shares one thunk
+    /// kind (`custom_gpu_op`), so without this a profile folds `ink2.gqa_attn`,
+    /// `ink2.gate_down` and `ink2.moe_sum` into a single row and cannot say
+    /// which of them holds the time. `'static` because the profile aggregates
+    /// on the name.
+    fn profile_name(&self) -> &'static str {
+        "custom_gpu_op"
+    }
+
     /// Encode this op's dispatch into `d.encoder`. Return `Err` to abort the run.
     fn encode(&self, d: &MetalGpuDispatch) -> Result<(), String>;
+
+    /// Whether [`Self::encode_icb`] can record this op into an indirect
+    /// command. False keeps the op on the per-op encoder path.
+    fn supports_icb(&self) -> bool {
+        false
+    }
+    fn supports_64bit_offsets(&self) -> bool {
+        false
+    }
+
+    /// True iff this kernel only reads `inputs` and only writes `output` — no
+    /// side-channel write to another arena slot, the weight buffer or a shared
+    /// scratch. The concurrent-dispatch hazard scan
+    /// ([`crate::thunk::concurrent_barrier_set`]) can then account for the op's
+    /// data flow instead of fencing it opaque on both sides, and its operands'
+    /// shapes give the scan exact byte extents. Conservative default: opaque.
+    fn io_pure_output(&self) -> bool {
+        false
+    }
+
+    fn io_pure_output_with_attrs(&self, _attrs: &[u8]) -> bool {
+        self.io_pure_output()
+    }
+
+    /// Optional synthetic scratch tag for ops that write a shared static
+    /// buffer outside the arena so consecutive instances serialize without
+    /// fencing unrelated arena ops as opaque.
+    fn io_scratch_tag(&self, _attrs: &[u8]) -> Option<u64> {
+        None
+    }
+
+    /// Fences *inside* one recorded op, besides the segment's own per-command
+    /// ones (the coalesced `gate_down` fences its sub-passes). Only used to make
+    /// `RLX_ICB_TRACE` report the real barrier count.
+    fn icb_internal_barriers(&self, _attrs: &[u8]) -> u64 {
+        0
+    }
+
+    /// How many indirect commands [`Self::encode_icb`] records for these
+    /// attrs. The segment sizes its command capacity and constants slices from
+    /// this, so an op that records several sub-passes states it here — and the
+    /// count must equal what `encode_icb` actually records.
+    fn icb_cmd_count(&self, _attrs: &[u8]) -> u64 {
+        1
+    }
+
+    /// Device buffers this op's indirect commands bind besides the arena, the
+    /// segment's constants buffer and the weight buffer (a persistent scratch
+    /// the kernels write into). `IcbSegment::execute_on` declares each to the
+    /// executing encoder — without that declaration the GPU is not told the
+    /// ICB will touch them, and the commands read or write nothing.
+    fn icb_resources(&self) -> Vec<&'static crate::mtl::Buffer> {
+        Vec::new()
+    }
+
+    /// Record this op into an `IndirectComputeCommand`. `Ok(false)` means
+    /// "could not record this shape" and the caller falls back to the per-op
+    /// path; it must not be used to signal a partially-written command.
+    fn encode_icb(&self, _d: &MetalIcbDispatch) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 struct MetalGpuKernelRegistry {
@@ -297,7 +468,42 @@ pub fn register_metal_gpu_kernel(k: Arc<dyn MetalGpuKernel>) {
 
 /// Look up a registered raw-GPU Metal custom kernel by name.
 pub fn lookup_metal_gpu_kernel(name: &str) -> Option<Arc<dyn MetalGpuKernel>> {
+    // Builtin GPU kernels (see `ensure_builtins_registered`) must be present on
+    // this path too: the thunk lowering asks here first, without ever touching
+    // the host-delegate lookup that used to be the only caller.
+    ensure_builtins_registered();
     global_metal_gpu_kernels().lookup(name)
+}
+
+/// A GPU-resident input handle exported from an existing `MetalExecutable` so
+/// a sibling executable (e.g. a prefill chunk graph) can read and update the
+/// same underlying `MTLBuffer` slice without duplicating gigabytes in its own
+/// arena.
+#[derive(Clone)]
+pub struct SharedInputHandle {
+    pub buffer: crate::mtl::Buffer,
+    pub offset: usize,
+    pub elems: usize,
+}
+
+static SHARED_INPUT_HANDLES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, SharedInputHandle>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Install process-wide shared input handles for subsequent Metal compiles,
+/// returning the previous map so callers can restore it cleanly.
+pub fn swap_shared_input_handles(
+    next: HashMap<String, SharedInputHandle>,
+) -> HashMap<String, SharedInputHandle> {
+    let mut g = SHARED_INPUT_HANDLES.lock().expect("shared input handles lock");
+    std::mem::replace(&mut *g, next)
+}
+
+/// Snapshot the active shared input handles.
+pub fn active_shared_input_handles() -> HashMap<String, SharedInputHandle> {
+    SHARED_INPUT_HANDLES
+        .lock()
+        .expect("shared input handles lock")
+        .clone()
 }
 
 #[cfg(test)]
