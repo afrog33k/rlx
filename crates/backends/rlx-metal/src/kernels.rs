@@ -11811,9 +11811,11 @@ kernel void gated_delta_net(
     constant ulong& dst_off    [[buffer(7)]],
     constant uint4& dims       [[buffer(8)]], // batch, seq, heads, n
     constant uint& use_carry   [[buffer(9)]],
-    constant uint& gate_per_channel [[buffer(10)]],
+    constant uint& flags       [[buffer(10)]],
     uint gid [[thread_position_in_grid]]
 ) {
+    const uint gate_per_channel = flags & 1u;
+    const bool save_ckpt = (flags & 2u) != 0u;
     const uint b = dims.x, s = dims.y, h = dims.z, n = dims.w;
     if (n > GDN_MAX_N || n == 0u || gid >= b * h) return;
 
@@ -11871,6 +11873,14 @@ kernel void gated_delta_net(
             }
             out[j] = y * scale;
         }
+        if (save_ckpt) {
+            const ulong out_elems = ulong(b) * ulong(s) * ulong(hs_n);
+            const ulong ckpt_base = dst_off + out_elems
+                + (ulong(bi * s + ti) * ulong(h) + ulong(hi)) * ulong(n) * ulong(n);
+            for (uint i = 0u; i < n * n; ++i) {
+                arena[ckpt_base + i] = s_mat[i];
+            }
+        }
     }
 }
 // Simdgroup-cooperative GDN for n == 128 (Bonsai / Qwen3.5). llama.cpp-style:
@@ -11892,10 +11902,12 @@ kernel void gated_delta_net_sg(
     constant ulong& dst_off    [[buffer(7)]],
     constant uint4& dims       [[buffer(8)]], // batch, seq, heads, n
     constant uint& use_carry   [[buffer(9)]],
-    constant uint& gate_per_channel [[buffer(10)]],
+    constant uint& flags       [[buffer(10)]],
     uint3 tgpig                [[threadgroup_position_in_grid]],
     uint3 tpitg                [[thread_position_in_threadgroup]]
 ) {
+    const uint gate_per_channel = flags & 1u;
+    const bool save_ckpt = (flags & 2u) != 0u;
     const uint b = dims.x, s = dims.y, h = dims.z, n = dims.w;
     if (n != GDN_SG_N) return;
 
@@ -11952,6 +11964,16 @@ kernel void gated_delta_net_sg(
 
         if (tx == 0u) {
             arena[dst_off + qkv_step + col] = y * scale;
+        }
+        if (save_ckpt) {
+            const ulong out_elems = ulong(b) * ulong(s) * ulong(hs_n);
+            const ulong ckpt_base = dst_off + out_elems
+                + (ulong(bi * s + ti) * ulong(h) + ulong(hi)) * ulong(n) * ulong(n);
+            #pragma unroll
+            for (uint j = 0u; j < GDN_SG_NSG; ++j) {
+                const uint is = tx * GDN_SG_NSG + j;
+                arena[ckpt_base + ulong(is) * ulong(n) + ulong(col)] = ls[j];
+            }
         }
     }
 

@@ -4030,6 +4030,13 @@ impl ThunkSchedule {
                     let q_shape = &graph.node(node.inputs[0]).shape;
                     let q_f16 = matches!(q_shape.dtype(), rlx_ir::DType::F16);
                     let state_off = if *carry_state { off(node.inputs[5]) } else { 0 };
+                    let batch = q_shape.dim(0).unwrap_static();
+                    let seq = q_shape.dim(1).unwrap_static();
+                    let heads = q_shape.dim(2).unwrap_static();
+                    let out_elems = batch * seq * heads * *state_size;
+                    let ckpt_elems = out_elems * *state_size;
+                    let save_checkpoints =
+                        *carry_state && node.shape.num_elements() == Some(out_elems + ckpt_elems);
                     Thunk::GatedDeltaNet {
                         q: off(node.inputs[0]),
                         k: off(node.inputs[1]),
@@ -4038,13 +4045,14 @@ impl ThunkSchedule {
                         beta: off(node.inputs[4]),
                         state: state_off,
                         dst: off(node.id),
-                        batch: q_shape.dim(0).unwrap_static() as u32,
-                        seq: q_shape.dim(1).unwrap_static() as u32,
-                        heads: q_shape.dim(2).unwrap_static() as u32,
+                        batch: batch as u32,
+                        seq: seq as u32,
+                        heads: heads as u32,
                         state_size: *state_size as u32,
                         f16: q_f16,
                         gate_per_channel: *gate_per_channel,
                         carry_state: *carry_state,
+                        save_checkpoints,
                     }
                 }
 

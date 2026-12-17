@@ -2962,6 +2962,7 @@ fn encode_thunk_into_icb(
             state_size,
             gate_per_channel,
             carry_state,
+            save_checkpoints,
             ..
         } => {
             let f32_idx = |byte_off: usize| -> u64 { (byte_off / 4) as u64 };
@@ -2979,7 +2980,10 @@ fn encode_thunk_into_icb(
             write_u32_at(64, *heads);
             write_u32_at(68, *state_size);
             write_u32_at(72, u32::from(*carry_state));
-            write_u32_at(76, u32::from(*gate_per_channel));
+            write_u32_at(
+                76,
+                u32::from(*gate_per_channel) | (u32::from(*save_checkpoints) << 1),
+            );
             cmd.set_compute_pipeline_state(&k.gated_delta_net_sg);
             cmd.set_kernel_buffer(0, Some(&**arena), 0);
             for slot in 0..7usize {

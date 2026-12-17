@@ -1425,6 +1425,8 @@ pub enum Thunk {
         /// Resume from / write back the external `state` (decode). Explicit flag,
         /// not `state != 0` — arena offset 0 is a valid state slot.
         carry_state: bool,
+        /// Also materialize per-step `[b, s, h, n, n]` checkpoints right after `dst`.
+        save_checkpoints: bool,
     },
     /// Mamba selective scan. Native MSL kernel (`selective_scan`) for f32
     /// with `state_size ≤ 128`; host fallback otherwise.
