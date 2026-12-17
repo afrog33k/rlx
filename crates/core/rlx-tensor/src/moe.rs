@@ -87,12 +87,26 @@ impl Tensor {
         scheme: QuantScheme,
         out_dim: usize,
     ) -> Self {
+        self.dequant_grouped_matmul_used(bank, expert_idx, scheme, out_dim, 1)
+    }
+
+    /// Direct-used packed grouped matmul (`self` `[M, in_dim]`,
+    /// `expert_idx` `[M * n_used]` → `[M * n_used, out_dim]`), avoiding an
+    /// explicit `BroadcastTo` when the backend walks `n_used` experts per row.
+    pub fn dequant_grouped_matmul_used(
+        &self,
+        bank: &Tensor,
+        expert_idx: &Tensor,
+        scheme: QuantScheme,
+        out_dim: usize,
+        n_used: usize,
+    ) -> Self {
         let m = self.static_dims()[0];
         let inputs = self.adopt_all(&[bank, expert_idx]);
         self.push(
             Op::DequantGroupedMatMul { scheme },
             inputs,
-            Shape::new(&[m, out_dim], DType::F32),
+            Shape::new(&[m * n_used, out_dim], DType::F32),
         )
     }
 }

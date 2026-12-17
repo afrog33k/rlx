@@ -174,6 +174,8 @@ pub mod env_catalog;
 pub mod env_registry;
 #[cfg(feature = "std")]
 pub mod equivalence;
+#[cfg(feature = "std")]
+pub mod exact_probe;
 pub mod fft;
 #[cfg(feature = "std")]
 pub mod filterbank;
@@ -265,6 +267,8 @@ pub mod target;
 pub mod text;
 #[cfg(feature = "std")]
 pub mod variant;
+#[cfg(feature = "std")]
+pub mod vram_sysfs;
 pub mod verify;
 
 #[cfg(feature = "std")]
@@ -418,3 +422,5 @@ pub use rf::{
 pub use shape::{Dim, DimBinding, Shape, ada_modulation_launch, ada_modulation_lead_pack};
 #[cfg(feature = "std")]
 pub use variant::{ModelPhase, ModelVariant};
+#[cfg(feature = "std")]
+pub use vram_sysfs::{SysfsVramInfo, check_vram_fit, query_pci_vram};

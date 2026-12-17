@@ -246,6 +246,33 @@ impl Philox4x32 {
         v
     }
 
+    /// Snapshot the full RNG state (`seed`, `counter`, `buffer`, `cursor`) as 11 `u32` words.
+    pub fn state_words(&self) -> [u32; 11] {
+        [
+            self.seed[0],
+            self.seed[1],
+            self.counter[0],
+            self.counter[1],
+            self.counter[2],
+            self.counter[3],
+            self.buffer[0],
+            self.buffer[1],
+            self.buffer[2],
+            self.buffer[3],
+            self.cursor as u32,
+        ]
+    }
+
+    /// Restore an RNG snapshot produced by [`Self::state_words`].
+    pub fn from_state_words(w: [u32; 11]) -> Self {
+        Self {
+            seed: [w[0], w[1]],
+            counter: [w[2], w[3], w[4], w[5]],
+            buffer: [w[6], w[7], w[8], w[9]],
+            cursor: (w[10] as u8).min(4),
+        }
+    }
+
     /// Uniform `[0, 1)` f32 — the top 24 bits of a u32 give exactly
     /// f32 mantissa precision.
     pub fn next_f32(&mut self) -> f32 {

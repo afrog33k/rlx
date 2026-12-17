@@ -32,17 +32,18 @@ use crate::kernels::{
     fake_quantize_lsq_bwd_scale_kernel, fake_quantize_lsq_bwd_x_kernel,
     fake_quantize_perbatch_kernel, fft_butterfly_stage_kernel, fma_kernel, fused_attn_kernel,
     fused_binary_unary_kernel, fused_residual_ln_kernel, fused_residual_rms_norm_kernel,
-    fused_swiglu_kernel, gated_delta_net_kernel, gated_residual_backward_kernel,
-    gated_residual_kernel, gather_axis_kernel, gather_backward_kernel, gather_binary_kernel,
-    gather_kernel, group_norm_bwd_beta_kernel, group_norm_bwd_gamma_kernel,
-    group_norm_bwd_input_kernel, group_norm_kernel, grouped_matmul_kernel, gru_kernel,
-    im2col_kernel, layer_norm_bwd_gamma_kernel, layer_norm_bwd_input_kernel, layer_norm2d_kernel,
-    layernorm_kernel, mamba2_kernel, matmul_epilogue_kernel, matmul_kernel, matmul_wmma_kernel,
-    maxpool2d_backward_kernel, narrow_kernel, pool1d_kernel, pool2d_kernel, pool3d_kernel,
-    quantize_i8_kernel, reduce_kernel, resize_nearest_2x_kernel, rms_norm_backward_kernel,
-    rms_norm_bwd_zero_kernel, rnn_kernel, rope_backward_kernel, rope_kernel, sample_kernel,
-    scatter_add_acc_kernel, scatter_add_zero_kernel, selective_scan_kernel, softmax_kernel,
-    topk_kernel, transpose_kernel, unary_kernel, where_kernel,
+    fused_swiglu_kernel, gated_delta_net_ckpt_kernel, gated_delta_net_kernel,
+    gated_residual_backward_kernel, gated_residual_kernel, gather_axis_kernel,
+    gather_backward_kernel, gather_binary_kernel, gather_kernel, group_norm_bwd_beta_kernel,
+    group_norm_bwd_gamma_kernel, group_norm_bwd_input_kernel, group_norm_kernel,
+    grouped_matmul_kernel, gru_kernel, im2col_kernel, layer_norm_bwd_gamma_kernel,
+    layer_norm_bwd_input_kernel, layer_norm2d_kernel, layernorm_kernel, mamba2_kernel,
+    matmul_epilogue_kernel, matmul_kernel, matmul_wmma_kernel, maxpool2d_backward_kernel,
+    narrow_kernel, pool1d_kernel, pool2d_kernel, pool3d_kernel, quantize_i8_kernel, reduce_kernel,
+    resize_nearest_2x_kernel, rms_norm_backward_kernel, rms_norm_bwd_zero_kernel, rnn_kernel,
+    rope_backward_kernel, rope_kernel, sample_kernel, scatter_add_acc_kernel,
+    scatter_add_zero_kernel, selective_scan_kernel, softmax_kernel, topk_kernel, transpose_kernel,
+    unary_kernel, where_kernel,
 };
 
 use super::{CompileMode, ExecMode, Step};
@@ -2563,6 +2564,7 @@ pub(crate) fn prewarm_all_kernels(ctx: &Arc<CudaContext>) {
     let _ = sample_kernel(ctx);
     let _ = selective_scan_kernel(ctx);
     let _ = gated_delta_net_kernel(ctx);
+    let _ = gated_delta_net_ckpt_kernel(ctx);
     let _ = gru_kernel(ctx);
     let _ = rnn_kernel(ctx);
     let _ = mamba2_kernel(ctx);

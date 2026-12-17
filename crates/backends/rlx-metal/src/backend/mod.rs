@@ -687,7 +687,7 @@ mod tests {
 mod bind;
 pub(crate) mod compile;
 pub(crate) use compile::fold_weight_transposes;
-mod encode;
+pub(crate) mod encode;
 mod output;
 mod read;
 mod run;
@@ -914,6 +914,90 @@ impl MetalExecutable {
             }
         }
         self.preload_qmatmul_weights();
+        true
+    }
+
+    /// Copy `[src_elem .. src_elem + elem_len]` from `outputs[output_index]` into
+    /// `[dst_elem .. dst_elem + elem_len]` of a resident input handle `input_name`
+    /// in unified memory. Mirrors the ROCm/CUDA D2D contract and avoids any host bounce.
+    pub fn copy_output_to_handle(
+        &mut self,
+        input_name: &str,
+        output_index: usize,
+        src_elem: usize,
+        dst_elem: usize,
+        elem_len: usize,
+    ) -> bool {
+        let Some(&in_id) = self.input_ids.get(input_name) else {
+            return false;
+        };
+        let Some(&out_id) = self.graph.outputs.get(output_index) else {
+            return false;
+        };
+        if !self.arena.has_buffer(in_id) || !self.arena.has_buffer(out_id) {
+            return false;
+        }
+        if elem_len == 0 {
+            self.gpu_handle_resident.insert(input_name.to_string());
+            self.gpu_handles.insert(input_name.to_string(), Vec::new());
+            return true;
+        }
+        if self.arena.dtype(in_id) != self.arena.dtype(out_id) {
+            return false;
+        }
+        let cap_in = *self.arena.element_counts.get(&in_id).unwrap_or(&0);
+        let cap_out = *self.arena.element_counts.get(&out_id).unwrap_or(&0);
+        if src_elem
+            .checked_add(elem_len)
+            .is_none_or(|end| end > cap_out)
+            || dst_elem
+                .checked_add(elem_len)
+                .is_none_or(|end| end > cap_in)
+        {
+            return false;
+        }
+        self.arena
+            .copy_node_f32_range(in_id, dst_elem, out_id, src_elem, elem_len);
+        self.gpu_handle_resident.insert(input_name.to_string());
+        self.gpu_handles.insert(input_name.to_string(), Vec::new());
+        true
+    }
+
+    /// Copy named resident GPU handles from another `MetalExecutable` in unified
+    /// memory, avoiding any D2H+H2D round-trip when switching chunk/verify shapes.
+    pub fn copy_gpu_handles_from(&mut self, src: &Self, names: &[&str]) -> bool {
+        if names.is_empty() {
+            return false;
+        }
+        let mut pairs: Vec<(NodeId, NodeId, &str)> = Vec::with_capacity(names.len());
+        for &name in names {
+            if !src.gpu_handle_resident.contains(name) {
+                return false;
+            }
+            let Some(&src_id) = src.input_ids.get(name) else {
+                return false;
+            };
+            let Some(&dst_id) = self.input_ids.get(name) else {
+                return false;
+            };
+            if !src.arena.has_buffer(src_id) || !self.arena.has_buffer(dst_id) {
+                return false;
+            }
+            if src.arena.dtype(src_id) != self.arena.dtype(dst_id) {
+                return false;
+            }
+            let src_cap = *src.arena.element_counts.get(&src_id).unwrap_or(&0);
+            let dst_cap = *self.arena.element_counts.get(&dst_id).unwrap_or(&0);
+            if src_cap == 0 || src_cap != dst_cap {
+                return false;
+            }
+            pairs.push((src_id, dst_id, name));
+        }
+        for (src_id, dst_id, name) in pairs {
+            self.arena.copy_node_bytes_from(dst_id, &src.arena, src_id);
+            self.gpu_handle_resident.insert(name.to_string());
+            self.gpu_handles.insert(name.to_string(), Vec::new());
+        }
         true
     }
 

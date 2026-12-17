@@ -43,6 +43,18 @@ impl RocmExecutable {
     /// re-binding, a sweep harness reusing one executable across weight sets.
     fn invalidate_static_weight_packs(&mut self) {
         self.static_once_done = false;
+        if let Some(g) = self.captured_graph.take() {
+            unsafe {
+                let _ = (self.ctx.runtime.hip_graph_exec_destroy)(g);
+            }
+        }
+        self.capture_warm_done = false;
+    }
+
+    pub fn param_already_set(&self, name: &str) -> bool {
+        self.param_offsets
+            .get(name)
+            .is_some_and(|id| self.arena.shared_skip_upload.contains(id))
     }
 
     pub fn set_param(&mut self, name: &str, data: &[f32]) {
@@ -50,6 +62,9 @@ impl RocmExecutable {
         if let Some(&id) = self.param_offsets.get(name)
             && self.arena.has(id)
         {
+            if self.arena.shared_skip_upload.contains(&id) {
+                return;
+            }
             let off_f32 = self.arena.offset(id) / 4;
             let bytes = data.len() * 4;
             let dst = self.arena.buffer.ptr + (off_f32 as u64) * 4;
@@ -64,6 +79,9 @@ impl RocmExecutable {
         if let Some(&id) = self.param_offsets.get(name)
             && self.arena.has(id)
         {
+            if self.arena.shared_skip_upload.contains(&id) {
+                return;
+            }
             let byte_off = self.arena.offset(id);
             crate::gguf_host::upload_param_bytes(&self.ctx, &mut self.arena.buffer, byte_off, data);
             return;
@@ -88,6 +106,9 @@ impl RocmExecutable {
             Some(&id) if self.arena.has(id) => id,
             _ => return,
         };
+        if self.arena.shared_skip_upload.contains(&id) {
+            return;
+        }
         // Never read otherwise: its f32 slot is, so there is nothing to keep.
         if !half_gemm_supported(&self.ctx, self.blas.as_ref(), dtype) {
             return;

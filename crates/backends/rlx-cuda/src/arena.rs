@@ -22,7 +22,7 @@ use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use cudarc::driver::{CudaContext, CudaSlice};
+use cudarc::driver::{CudaContext, CudaSlice, DevicePtr};
 use rlx_ir::{DType, Graph, NodeId, Op};
 use rlx_opt::memory::{BufferSlot, MemoryPlan};
 
@@ -75,6 +75,8 @@ pub struct Arena {
     /// Param nodes whose bytes another executable already uploaded into the
     /// shared region. `set_param` skips these — that skip IS the dedup.
     pub shared_skip_upload: HashSet<NodeId>,
+    /// Cached device pointer address for `LMHEAD_Q4_CACHE` cleanup on `Drop`.
+    pub ptr_addr: usize,
 }
 
 static F32_ARENA_POOL: OnceLock<Mutex<Vec<(usize, CudaSlice<f32>)>>> = OnceLock::new();
@@ -134,6 +136,16 @@ fn pool_acquire_f32(ctx: &Arc<CudaContext>, n_f32: usize) -> CudaSlice<f32> {
             let _ = ctx.default_stream().memset_zeros(&mut buf);
         }
         return buf;
+    }
+    if !unified_arena_enabled() {
+        let alloc_bytes = (need.saturating_mul(4)) as u64;
+        if let Err(msg) = crate::device::check_vram_fit(ctx, alloc_bytes, 0) {
+            trim_f32_arena_pool();
+            if let Err(msg2) = crate::device::check_vram_fit(ctx, alloc_bytes, 0) {
+                let _ = msg;
+                panic!("rlx-cuda: {msg2}");
+            }
+        }
     }
     match try_alloc_f32(ctx, need) {
         Ok(buf) => buf,
@@ -405,7 +417,10 @@ fn narrow_view_bytes(graph: &Graph, node: &rlx_ir::Node, align: usize) -> Option
         .nodes()
         .iter()
         .any(|u| matches!(u.op, Op::KvAppend { .. }) && u.inputs.first() == Some(&node.id));
-    (bytes.is_multiple_of(align) && !writes_input).then_some(bytes)
+    let ring_cache = !graph.outputs.contains(&node.id)
+        && matches!(graph.node(*node.inputs.first()?).op, Op::Input { .. })
+        && writes_input;
+    (bytes.is_multiple_of(align) && (!writes_input || ring_cache)).then_some(bytes)
 }
 
 pub(crate) use rlx_opt::gather_fold::{
@@ -580,6 +595,124 @@ pub fn matmul_only_half_params(graph: &Graph) -> HashMap<NodeId, HalfDtype> {
     out
 }
 
+/// Packed GGUF weight params that every reader addresses through a **64-bit
+/// byte offset**, so their slot may sit anywhere in the arena — including past
+/// the 16 GiB (2^32 f32-element) ceiling that every *other* kernel's 32-bit
+/// index cannot reach.
+pub fn gguf_weight_params(graph: &Graph, min_bytes: usize) -> HashSet<NodeId> {
+    let outputs: HashSet<NodeId> = graph.outputs.iter().copied().collect();
+    let mut out = HashSet::new();
+    for node in graph.nodes() {
+        if !matches!(node.op, Op::Param { .. }) || outputs.contains(&node.id) {
+            continue;
+        }
+        let bytes = node
+            .shape
+            .size_bytes()
+            .unwrap_or_else(|| node.shape.num_elements().unwrap_or(0) * 4);
+        if bytes < min_bytes {
+            continue;
+        }
+        out.insert(node.id);
+    }
+    if out.is_empty() {
+        return out;
+    }
+    let u64_reader = |op: &Op| {
+        matches!(
+            op,
+            Op::DequantMatMul { scheme } | Op::DequantGroupedMatMul { scheme }
+                if scheme.is_gguf()
+        ) || matches!(
+            op,
+            Op::Custom { name, .. }
+                if matches!(
+                    name.as_str(),
+                    "ink2.moe_ffn_prefill" | "ink2.qkv_segmented" | "ink2.qkv_segmented5"
+                )
+        )
+    };
+    let is_view = |op: &Op| matches!(op, Op::Reshape { .. } | Op::StopGradient | Op::Cast { .. });
+    let mut ok: HashSet<NodeId> = graph
+        .nodes()
+        .iter()
+        .filter(|n| u64_reader(&n.op))
+        .map(|n| n.id)
+        .collect();
+    loop {
+        let mut grew = false;
+        for node in graph.nodes() {
+            if ok.contains(&node.id) || !is_view(&node.op) {
+                continue;
+            }
+            let mut consumers = 0usize;
+            let mut all_ok = true;
+            for c in graph.nodes() {
+                if c.inputs.contains(&node.id) {
+                    consumers += 1;
+                    all_ok &= ok.contains(&c.id);
+                }
+            }
+            if consumers > 0 && all_ok {
+                ok.insert(node.id);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    for node in graph.nodes() {
+        for &inp in &node.inputs {
+            if out.contains(&inp) && !ok.contains(&node.id) {
+                out.remove(&inp);
+            }
+        }
+    }
+    out
+}
+
+/// Place `hi` params after the planned arena and scratch regions.
+pub fn place_gguf_params_high(
+    plan: &mut MemoryPlan,
+    graph: &Graph,
+    hi: &HashSet<NodeId>,
+    align: usize,
+) {
+    let align = align.max(1);
+    let mut off = plan.arena_size.div_ceil(align) * align;
+    let mut ids: Vec<NodeId> = hi.iter().copied().collect();
+    ids.sort_unstable();
+    for id in ids {
+        let size = arena_slot_bytes(graph.node(id), align).max(align);
+        off = off.div_ceil(align) * align;
+        plan.assignments
+            .insert(id, BufferSlot { offset: off, size });
+        off += size;
+    }
+    if !hi.is_empty() {
+        plan.arena_size = off;
+    }
+}
+
+/// Verify every remaining `u32`-addressed slot ends within `u32::MAX` f32 elements (16 GiB).
+pub fn u32_reach_ok(
+    plan: &MemoryPlan,
+    graph: &Graph,
+    hi: &HashSet<NodeId>,
+) -> Result<(), (NodeId, usize, usize, usize)> {
+    for (id, slot) in &plan.assignments {
+        if hi.contains(id) {
+            continue;
+        }
+        if (slot.offset + slot.size) / 4 > u32::MAX as usize {
+            return Err((*id, slot.offset, slot.offset + slot.size, slot.size));
+        }
+        let _ = graph;
+    }
+    Ok(())
+}
+
 /// [`plan_f32_uniform_excluding`], with the `native_half` params (see
 /// [`matmul_only_half_params`]) given 2-B slots instead of f32-wide ones.
 pub fn plan_f32_uniform_with_half(
@@ -587,6 +720,18 @@ pub fn plan_f32_uniform_with_half(
     align: usize,
     exclude: &HashSet<NodeId>,
     native_half: &HashMap<NodeId, HalfDtype>,
+) -> MemoryPlan {
+    plan_f32_uniform_with_views(graph, align, exclude, native_half, &HashSet::new())
+}
+
+/// Same planner, plus `alias_views`: nodes whose op does not say "view" but
+/// whose step reads exactly its input's bytes, in place.
+pub fn plan_f32_uniform_with_views(
+    graph: &Graph,
+    align: usize,
+    exclude: &HashSet<NodeId>,
+    native_half: &HashMap<NodeId, HalfDtype>,
+    alias_views: &HashSet<NodeId>,
 ) -> MemoryPlan {
     let align = align.max(1);
     let nodes = graph.nodes();
@@ -600,30 +745,42 @@ pub fn plan_f32_uniform_with_half(
     for node in nodes {
         let parent = node.inputs.first().map(|i| *root_of.get(i).unwrap_or(i));
         let narrow = narrow_view_bytes(graph, node, align).filter(|_| {
-            // Only into a computed buffer this plan owns: Params / Inputs /
-            // Constants may live elsewhere (shared params) or be re-uploaded.
+            // Into a computed buffer this plan owns, or into a resident Input:
+            // Inputs are pinned for the whole execution (birth 0 / death n
+            // below), so a view of one can never be recycled underneath it.
+            // Params / Constants stay excluded — they may live in a shared
+            // region this plan does not own.
             parent.is_some_and(|r| {
                 !exclude.contains(&r)
                     && !native_half.contains_key(&r)
-                    && !matches!(
-                        graph.node(r).op,
-                        Op::Param { .. } | Op::Input { .. } | Op::Constant { .. }
-                    )
+                    && !matches!(graph.node(r).op, Op::Param { .. } | Op::Constant { .. })
             })
         });
-        let root = match (parent, narrow) {
-            (Some(r), Some(bytes)) => {
-                let base = view_off.get(&node.inputs[0]).copied().unwrap_or(0);
-                view_off.insert(node.id, base + bytes);
-                r
-            }
-            (Some(r), None) if is_arena_view(graph, node) => {
-                if let Some(&o) = view_off.get(&node.inputs[0]) {
-                    view_off.insert(node.id, o);
+        let root = if alias_views.contains(&node.id) {
+            match parent {
+                Some(r) => {
+                    if let Some(&o) = view_off.get(&node.inputs[0]) {
+                        view_off.insert(node.id, o);
+                    }
+                    r
                 }
-                r
+                None => node.id,
             }
-            _ => node.id,
+        } else {
+            match (parent, narrow) {
+                (Some(r), Some(bytes)) => {
+                    let base = view_off.get(&node.inputs[0]).copied().unwrap_or(0);
+                    view_off.insert(node.id, base + bytes);
+                    r
+                }
+                (Some(r), None) if is_arena_view(graph, node) => {
+                    if let Some(&o) = view_off.get(&node.inputs[0]) {
+                        view_off.insert(node.id, o);
+                    }
+                    r
+                }
+                _ => node.id,
+            }
         };
         root_of.insert(node.id, root);
     }
@@ -789,6 +946,218 @@ pub fn plan_f32_uniform_with_half(
             .entry(p)
             .and_modify(|d| *d = (*d).max(de))
             .or_insert(de);
+    }
+
+    // Strided-input `Op::Narrow` and `repeat_kv` elision (`strided_view`):
+    // consumers read the parent directly, so keep the parent's root live across
+    // all consumers of the elided view.
+    let strided_plan = crate::strided_view::analyze(graph);
+    for &(narrow_id, parent_id) in strided_plan.narrow_parent_ext.iter().rev() {
+        let Some(&de) = death.get(&root(narrow_id)) else {
+            continue;
+        };
+        let p = root(parent_id);
+        death
+            .entry(p)
+            .and_modify(|d| *d = (*d).max(de))
+            .or_insert(de);
+    }
+    for &(concat_id, src_id) in strided_plan.repeat_kv_ext.iter().rev() {
+        let Some(&de) = death.get(&root(concat_id)) else {
+            continue;
+        };
+        let p = root(src_id);
+        death
+            .entry(p)
+            .and_modify(|d| *d = (*d).max(de))
+            .or_insert(de);
+    }
+
+    // Wave 4D fused Qwen4 ops (`DequantGroupedSwiGluGguf`, `DequantMatmulGgufMulti`,
+    // `Qwen4HcCombineRmsNorm*`, `DequantMatmulGgufHcCollapse`, `DequantGroupedMoeCombine*`):
+    // skip the producing matmul/combine nodes and run at the consumer custom op, reading
+    // their inputs and writing the consumer's output slot. Extend those inputs' deaths so
+    // the slot allocator cannot reuse an input's slot for the consumer's output.
+    let unwrap_view = |mut nid: NodeId| -> NodeId {
+        while is_arena_view(graph, graph.node(nid)) {
+            let Some(&prev) = graph.node(nid).inputs.first() else {
+                break;
+            };
+            nid = prev;
+        }
+        nid
+    };
+    let extend_root_chain =
+        |inp: NodeId, target_step: usize, death: &mut HashMap<NodeId, usize>| {
+            let mut cur = inp;
+            loop {
+                let cur_node = graph.node(cur);
+                if is_arena_view(graph, cur_node)
+                    || matches!(cur_node.op, Op::Expand { .. } | Op::Narrow { .. })
+                {
+                    if let Some(&prev) = cur_node.inputs.first() {
+                        let r = root(cur);
+                        death
+                            .entry(r)
+                            .and_modify(|d| *d = (*d).max(target_step))
+                            .or_insert(target_step);
+                        cur = prev;
+                        continue;
+                    }
+                }
+                break;
+            }
+            let r = root(cur);
+            death
+                .entry(r)
+                .and_modify(|d| *d = (*d).max(target_step))
+                .or_insert(target_step);
+        };
+    for (step, id) in schedule.iter().enumerate() {
+        let node = graph.node(*id);
+        let Op::Custom { name, .. } = &node.op else {
+            continue;
+        };
+        let prod_indices: &[usize] = match name.as_str() {
+            "ink2.softcap_swiglu" | "rlx.qwen4_hc_lo_silu" => &[0],
+            "rlx.qwen4_swiglu2" => &[0, 1],
+            "rlx.qwen4_hc_mix_collapse" => &[1],
+            "rlx.qwen4_hc_grouped_rms_norm" | "rlx.qwen4_moe_combine" => &[0],
+            _ => continue,
+        };
+        let mut target_step = step + 1;
+        if name == "rlx.qwen4_hc_grouped_rms_norm" {
+            let look_end = (step + 32).min(schedule.len());
+            for (s2, &id2) in schedule.iter().enumerate().take(look_end).skip(step + 1) {
+                let n2 = graph.node(id2);
+                if matches!(n2.op, Op::DequantMatMul { .. })
+                    && n2
+                        .inputs
+                        .first()
+                        .is_some_and(|&inp| unwrap_view(inp) == *id)
+                {
+                    target_step = target_step.max(s2 + 1);
+                }
+            }
+            for &inp in &node.inputs {
+                extend_root_chain(inp, target_step, &mut death);
+            }
+        }
+        if name == "rlx.qwen4_moe_combine"
+            && let Some(&sh_src) = node.inputs.get(2)
+        {
+            let sh_prod = graph.node(unwrap_view(sh_src));
+            if matches!(sh_prod.op, Op::DequantMatMul { .. }) {
+                for &inp in &sh_prod.inputs {
+                    extend_root_chain(inp, target_step, &mut death);
+                }
+            }
+        }
+        for &idx in prod_indices {
+            let Some(&src) = node.inputs.get(idx) else {
+                continue;
+            };
+            let prod = graph.node(unwrap_view(src));
+            let is_target_prod = match name.as_str() {
+                "rlx.qwen4_hc_grouped_rms_norm" => matches!(
+                    &prod.op,
+                    Op::Custom { name: p, .. } if p == "rlx.qwen4_hc_combine"
+                ),
+                _ => matches!(
+                    prod.op,
+                    Op::DequantGroupedMatMul { .. } | Op::DequantMatMul { .. }
+                ),
+            };
+            if !is_target_prod {
+                continue;
+            }
+            for &inp in &prod.inputs {
+                extend_root_chain(inp, target_step, &mut death);
+            }
+        }
+    }
+
+    // Extend fused GDN producers' inputs through their consumer op so arena reuse
+    // cannot alias fused inputs with the consumer output.
+    let unwrap_gdn_prod = |mut nid: NodeId| -> NodeId {
+        while is_arena_view(graph, graph.node(nid))
+            || matches!(graph.node(nid).op, Op::Narrow { .. })
+        {
+            let Some(&prev) = graph.node(nid).inputs.first() else {
+                break;
+            };
+            nid = prev;
+        }
+        nid
+    };
+    for (target_step, &id) in schedule.iter().enumerate() {
+        let node = graph.node(id);
+        let prod_id = match &node.op {
+            Op::DequantMatMul { .. } if !node.inputs.is_empty() => unwrap_gdn_prod(node.inputs[0]),
+            Op::Custom { name, .. }
+                if (name == "rlx.qwen4_gdn_prep"
+                    || name == "rlx.qwen4_gdn_prep_masked"
+                    || name == "rlx.qwen4_gdn_lazy")
+                    && !node.inputs.is_empty() =>
+            {
+                unwrap_gdn_prod(node.inputs[0])
+            }
+            Op::GatedDeltaNet { .. } if !node.inputs.is_empty() => unwrap_gdn_prod(node.inputs[0]),
+            _ => continue,
+        };
+        let prod = graph.node(prod_id);
+        let is_fuse_prod = match &node.op {
+            Op::DequantMatMul { .. } => matches!(
+                &prod.op,
+                Op::Custom { name, .. } if name == "rlx.qwen4_gdn_gated_rms_norm"
+            ),
+            Op::Custom { name, .. }
+                if name == "rlx.qwen4_gdn_prep" || name == "rlx.qwen4_gdn_prep_masked" =>
+            {
+                matches!(
+                    &prod.op,
+                    Op::Custom { name: p, .. }
+                        if p == "rlx.qwen4_carried_conv1d" || p == "rlx.qwen4_carried_conv1d_ring"
+                )
+            }
+            Op::Custom { name, .. } if name == "rlx.qwen4_gdn_lazy" => matches!(
+                &prod.op,
+                Op::Custom { name: p, .. }
+                    if p == "rlx.qwen4_gdn_prep" || p == "rlx.qwen4_gdn_prep_masked"
+            ),
+            Op::GatedDeltaNet { .. } => matches!(
+                &prod.op,
+                Op::Custom { name: p, .. }
+                    if p == "rlx.qwen4_gdn_prep" || p == "rlx.qwen4_gdn_prep_masked"
+            ),
+            _ => false,
+        };
+        if is_fuse_prod {
+            extend_root_chain(prod_id, target_step + 1, &mut death);
+            for &inp in &prod.inputs {
+                extend_root_chain(inp, target_step + 1, &mut death);
+            }
+            if matches!(
+                &prod.op,
+                Op::Custom { name, .. }
+                    if name == "rlx.qwen4_gdn_prep" || name == "rlx.qwen4_gdn_prep_masked"
+            ) && !prod.inputs.is_empty()
+            {
+                let conv_id = unwrap_gdn_prod(prod.inputs[0]);
+                let conv_node = graph.node(conv_id);
+                if matches!(
+                    &conv_node.op,
+                    Op::Custom { name, .. }
+                        if name == "rlx.qwen4_carried_conv1d"
+                            || name == "rlx.qwen4_carried_conv1d_ring"
+                ) {
+                    extend_root_chain(conv_id, target_step + 1, &mut death);
+                    for &inp in &conv_node.inputs {
+                        extend_root_chain(inp, target_step + 1, &mut death);
+                    }
+                }
+            }
+        }
     }
 
     // Params / Inputs / Constants are resident for the whole execution; graph
@@ -1106,6 +1475,11 @@ impl Arena {
     pub fn from_plan(ctx: &Arc<CudaContext>, plan: &MemoryPlan) -> Self {
         let n_f32 = plan.arena_size.div_ceil(4);
         let buffer = ManuallyDrop::new(pool_acquire_f32(ctx, n_f32));
+        let ptr_addr = {
+            let stream = ctx.default_stream();
+            let (p, _sync) = buffer.device_ptr(&stream);
+            p as usize
+        };
         let mut offsets = HashMap::new();
         let mut lens = HashMap::new();
         for (id, slot) in &plan.assignments {
@@ -1124,6 +1498,7 @@ impl Arena {
             half_size: 0,
             vmem: None,
             shared_skip_upload: HashSet::new(),
+            ptr_addr,
         }
     }
 
@@ -1131,25 +1506,40 @@ impl Arena {
     /// region is mapped at the front and this executable's activations follow.
     ///
     /// `param_offsets` are byte offsets *within the region* (identical across
-    /// executables); planner offsets are relative and get shifted by `act_base`.
+    /// executables); planner offsets are shifted by `act_base` and shared param
+    /// offsets by `param_base`.
     pub fn from_plan_vmem(
         ctx: &Arc<CudaContext>,
         plan: &MemoryPlan,
         snap: &crate::vmem::RegionSnapshot,
         param_offsets: &HashMap<NodeId, (usize, usize)>,
         skip_upload: HashSet<NodeId>,
+        params_high: bool,
     ) -> Result<Self, cudarc::driver::sys::CUresult> {
-        let va = crate::vmem::VirtualArena::new(ctx.cu_device(), snap, plan.arena_size)?;
+        if !unified_arena_enabled()
+            && let Err(msg) = crate::device::check_vram_fit(ctx, plan.arena_size as u64, 0)
+        {
+            eprintln!("rlx-cuda: {msg}");
+            return Err(cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY);
+        }
+        let va = if params_high {
+            crate::vmem::VirtualArena::new_params_high(ctx.cu_device(), snap, plan.arena_size)?
+        } else {
+            crate::vmem::VirtualArena::new(ctx.cu_device(), snap, plan.arena_size)?
+        };
         let act_base = va.act_base;
+        let param_base = va.param_base;
+        let act_bytes = va.act_bytes;
         let total = va.total_bytes();
+        let ptr_addr = va.device_ptr() as usize;
         let mut buffer = unsafe {
             ctx.default_stream()
                 .upgrade_device_ptr::<f32>(va.device_ptr(), total / 4)
         };
-        // Zero ONLY the activation half. The param region is shared, so zeroing
-        // it here would wipe weights another executable already uploaded.
-        if zero_arena_enabled() && total > act_base {
-            let mut acts = buffer.slice_mut(act_base / 4..total / 4);
+        // Zero ONLY the private activation half. The param region is shared, so
+        // zeroing it here would wipe weights another executable already uploaded.
+        if zero_arena_enabled() && act_bytes > 0 {
+            let mut acts = buffer.slice_mut(act_base / 4..(act_base + act_bytes) / 4);
             let _ = ctx.default_stream().memset_zeros(&mut acts);
         }
         let mut offsets = HashMap::new();
@@ -1159,7 +1549,7 @@ impl Arena {
             lens.insert(*id, slot.size);
         }
         for (id, (off, len)) in param_offsets {
-            offsets.insert(*id, *off);
+            offsets.insert(*id, param_base + *off);
             lens.insert(*id, *len);
         }
         Ok(Self {
@@ -1174,6 +1564,7 @@ impl Arena {
             half_size: 0,
             vmem: Some(va),
             shared_skip_upload: skip_upload,
+            ptr_addr,
         })
     }
 
@@ -1308,6 +1699,7 @@ impl Arena {
 
 impl Drop for Arena {
     fn drop(&mut self) {
+        crate::gguf_gpu::remove_lmhead_q4_cache(self.ptr_addr);
         let buffer = unsafe { ManuallyDrop::take(&mut self.buffer) };
         if self.vmem.is_some() {
             // VMM-backed: `buffer` is a view over a mapped range, not an owned
@@ -1321,5 +1713,115 @@ impl Drop for Arena {
         }
         let cap_f32 = self.size.div_ceil(4).max(4);
         pool_release_f32(cap_f32, buffer);
+    }
+}
+
+#[cfg(test)]
+mod u64_hoist_tests {
+    use super::*;
+    use rlx_ir::{Dim, Shape, quant::QuantScheme};
+
+    fn f32_shape(a: usize, b: usize) -> Shape {
+        Shape::from_dims(&[Dim::Static(a), Dim::Static(b)], DType::F32)
+    }
+
+    #[test]
+    fn gguf_weight_params_filters_u64_readers_and_views() {
+        let mut g = Graph::new("u64_hoist");
+        let x = g.input("x", f32_shape(1, 64));
+        // Eligible GGUF weight (>= 4096 bytes) read through StopGradient + DequantMatMul.
+        let w_gguf = g.add_node(
+            Op::Param {
+                name: "w_gguf".into(),
+            },
+            vec![],
+            f32_shape(64, 64),
+        );
+        let w_sg = g.add_node(Op::StopGradient, vec![w_gguf], f32_shape(64, 64));
+        let y_gguf = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ4K,
+            },
+            vec![x, w_sg],
+            f32_shape(1, 64),
+        );
+        // Plain F32 Param read by MatMul uses u32 indexing and must stay excluded.
+        let w_f32 = g.add_node(
+            Op::Param {
+                name: "w_f32".into(),
+            },
+            vec![],
+            f32_shape(64, 64),
+        );
+        let y_f32 = g.add_node(Op::MatMul, vec![y_gguf, w_f32], f32_shape(1, 64));
+        // Tiny GGUF param below min_bytes threshold (8*8*4 = 256 B < 4096 B) must stay excluded.
+        let w_small = g.add_node(
+            Op::Param {
+                name: "w_small".into(),
+            },
+            vec![],
+            f32_shape(8, 8),
+        );
+        let _y_small = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ4K,
+            },
+            vec![y_f32, w_small],
+            f32_shape(1, 64),
+        );
+
+        let hoisted = gguf_weight_params(&g, 4096);
+        assert!(hoisted.contains(&w_gguf));
+        assert!(!hoisted.contains(&w_f32));
+        assert!(!hoisted.contains(&w_small));
+    }
+
+    #[test]
+    fn u32_reach_ok_allows_hoisted_past_16gib_and_rejects_unhoisted() {
+        let mut g = Graph::new("u32_reach");
+        let w_hi = g.add_node(
+            Op::Param {
+                name: "w_hi".into(),
+            },
+            vec![],
+            f32_shape(64, 64),
+        );
+        let w_lo = g.add_node(
+            Op::Param {
+                name: "w_lo".into(),
+            },
+            vec![],
+            f32_shape(64, 64),
+        );
+        let over_16gib = (u32::MAX as usize + 8) * 4;
+        let mut plan = MemoryPlan {
+            arena_size: over_16gib,
+            assignments: HashMap::new(),
+            schedule: vec![],
+        };
+        plan.assignments.insert(
+            w_lo,
+            BufferSlot {
+                offset: 0,
+                size: 16384,
+            },
+        );
+
+        let hi: HashSet<NodeId> = [w_hi].into_iter().collect();
+        place_gguf_params_high(&mut plan, &g, &hi, 16);
+        let hi_slot = plan.assignments[&w_hi].clone();
+        assert!(hi_slot.offset >= over_16gib);
+        assert!(u32_reach_ok(&plan, &g, &hi).is_ok());
+
+        let empty = HashSet::new();
+        assert_eq!(
+            u32_reach_ok(&plan, &g, &empty),
+            Err((
+                w_hi,
+                hi_slot.offset,
+                hi_slot.offset + hi_slot.size,
+                hi_slot.size
+            ))
+        );
     }
 }

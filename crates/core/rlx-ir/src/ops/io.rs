@@ -121,14 +121,13 @@ impl Graph {
         let ext = crate::lookup_op(&name).unwrap_or_else(|| {
             panic!("custom_op_packed: '{name}' is not registered in the op registry")
         });
-        assert_eq!(
-            ext.num_inputs(),
-            inputs.len(),
-            "custom_op_packed '{name}': registered op expects {} inputs, got {}",
+        assert!(
+            inputs.len() >= ext.num_inputs(),
+            "custom_op_packed '{name}': registered op expects at least {} inputs, got {}",
             ext.num_inputs(),
             inputs.len(),
         );
-        let num_inputs = ext.num_inputs() as u32;
+        let num_inputs = inputs.len() as u32;
         self.push(
             Op::Custom {
                 name,

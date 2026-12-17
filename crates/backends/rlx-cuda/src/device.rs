@@ -16,12 +16,23 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use cudarc::cublas::CudaBlas;
+use cudarc::cublas::sys as cublas_sys;
 use cudarc::cublaslt::sys as cublaslt_sys;
 use cudarc::cudnn::sys as cudnn_sys;
-use cudarc::driver::{CudaContext, CudaSlice};
+use cudarc::driver::{CudaContext, CudaSlice, DevicePtr};
+
+/// Basalt `#1732`: cap CUDA per-thread stack at 768 B (vs 1024 B default,
+/// saving ~32-48 MiB across high-SM parts like RTX 4090) before arena alloc.
+pub const CUDA_STACK_LIMIT_BYTES: usize = 768;
+
+/// Basalt `#1732`: minimal cuBLAS workspace (`:16:8` = 16 KiB × 8 = 128 KiB)
+/// bound explicitly via `cublasSetWorkspace_v2` so cuBLAS does not lazily
+/// allocate a 32-64 MiB internal pool on first GEMM.
+pub const CUBLAS_MIN_WORKSPACE_BYTES: usize = 16 * 8 * 1024;
 
 static CTX: OnceLock<Option<Arc<CudaContext>>> = OnceLock::new();
 static BLAS: OnceLock<Option<Arc<Mutex<CudaBlas>>>> = OnceLock::new();
+static BLAS_WORKSPACE: OnceLock<Option<Arc<Mutex<CudaSlice<u8>>>>> = OnceLock::new();
 static BLAS_LT_HANDLE: OnceLock<Option<usize>> = OnceLock::new();
 static DNN_HANDLE: OnceLock<Option<usize>> = OnceLock::new();
 
@@ -42,21 +53,146 @@ pub fn cuda_context() -> Option<Arc<CudaContext>> {
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| CudaContext::new(0)));
         std::panic::set_hook(prev);
         match result {
-            Ok(Ok(ctx)) => Some(ctx),
+            Ok(Ok(ctx)) => {
+                apply_stack_limit(&ctx);
+                Some(ctx)
+            }
             _ => None,
         }
     })
     .clone()
 }
 
+fn apply_stack_limit(ctx: &CudaContext) {
+    use cudarc::driver::sys;
+    if ctx.bind_to_thread().is_ok() {
+        let _ = unsafe {
+            sys::cuCtxSetLimit(sys::CUlimit::CU_LIMIT_STACK_SIZE, CUDA_STACK_LIMIT_BYTES)
+        };
+    }
+}
+
+/// Lowercase PCI BDF (e.g. `"0000:c1:00.0"`) resolved via `cuDeviceGetPCIBusId`.
+pub fn pci_bus_id(ctx: &CudaContext) -> Option<String> {
+    use cudarc::driver::sys;
+    let mut buf = [0u8; 64];
+    let r = unsafe {
+        sys::cuDeviceGetPCIBusId(
+            buf.as_mut_ptr() as *mut std::ffi::c_char,
+            buf.len() as std::ffi::c_int,
+            ctx.cu_device(),
+        )
+    };
+    if r != sys::CUresult::CUDA_SUCCESS {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let s = std::str::from_utf8(&buf[..end]).ok()?;
+    let norm = rlx_ir::vram_sysfs::normalize_pci_bdf(s);
+    (!norm.is_empty()).then_some(norm)
+}
+
+/// Physical VRAM `(free_bytes, total_bytes)` for `ctx`:
+/// checks Linux PCI sysfs first (when exposed), then `cuMemGetInfo_v2`,
+/// then NVML by PCI BDF.
+pub fn vram_free_total_bytes(ctx: &CudaContext) -> Option<(u64, u64)> {
+    let bdf = pci_bus_id(ctx);
+    if let Some(ref b) = bdf
+        && let Some(info) = rlx_ir::query_pci_vram(b)
+    {
+        return Some((info.free_bytes(), info.total_bytes));
+    }
+    if ctx.bind_to_thread().is_ok()
+        && let Ok((free, total)) = cudarc::driver::result::mem_get_info()
+        && total > 0
+    {
+        return Some((free as u64, total as u64));
+    }
+    if let Some(ref b) = bdf
+        && let Some((free, total)) = crate::nvml::memory_info_by_pci_bus_id(b)
+        && total > 0
+    {
+        return Some((free, total));
+    }
+    None
+}
+
+/// Pure check against `(free_bytes, total_bytes)` — shared by `check_vram_fit`
+/// and offline CPU unit tests.
+pub fn check_vram_fit_with_free(
+    label: &str,
+    free_bytes: u64,
+    total_bytes: u64,
+    requested_bytes: u64,
+    headroom_bytes: u64,
+) -> Result<(), String> {
+    let need = requested_bytes.saturating_add(headroom_bytes);
+    if need > free_bytes {
+        let used = total_bytes.saturating_sub(free_bytes);
+        return Err(format!(
+            "physical VRAM check failed on {label}: need {:.2} MiB (alloc {:.2} MiB + headroom {:.2} MiB) > free {:.2} MiB (used {:.2} / total {:.2} MiB)",
+            need as f64 / (1024.0 * 1024.0),
+            requested_bytes as f64 / (1024.0 * 1024.0),
+            headroom_bytes as f64 / (1024.0 * 1024.0),
+            free_bytes as f64 / (1024.0 * 1024.0),
+            used as f64 / (1024.0 * 1024.0),
+            total_bytes as f64 / (1024.0 * 1024.0),
+        ));
+    }
+    Ok(())
+}
+
+/// Guard an upcoming VRAM allocation against physical VRAM exhaustion.
+/// Controlled by `RLX_CUDA_VRAM_GUARD` (default ON; set `0` to disable).
+pub fn check_vram_fit(
+    ctx: &CudaContext,
+    requested_bytes: u64,
+    headroom_bytes: u64,
+) -> Result<(), String> {
+    if rlx_ir::env::var("RLX_CUDA_VRAM_GUARD").as_deref() == Some("0") {
+        return Ok(());
+    }
+    let Some((free, total)) = vram_free_total_bytes(ctx) else {
+        return Ok(());
+    };
+    let label = pci_bus_id(ctx).unwrap_or_else(|| format!("cuda:{}", ctx.ordinal()));
+    check_vram_fit_with_free(&label, free, total, requested_bytes, headroom_bytes)
+}
+
 /// cuBLAS handle bound to the same default stream as the context. Wrapped
 /// in a `Mutex` because cuBLAS calls aren't `Sync` even though our usage
 /// is single-threaded; the Mutex makes the static safe to share.
+///
+/// Binds a minimal `:16:8` (`CUBLAS_MIN_WORKSPACE_BYTES` = 128 KiB) device
+/// workspace via `cublasSetWorkspace_v2` (Basalt `#1732`) unless the user
+/// explicitly configured `CUBLAS_WORKSPACE_CONFIG`, avoiding cuBLAS's default
+/// 32-64 MiB lazy pool allocation per handle.
 pub fn cuda_blas() -> Option<Arc<Mutex<CudaBlas>>> {
     BLAS.get_or_init(|| {
         let ctx = cuda_context()?;
         let stream = ctx.default_stream();
-        CudaBlas::new(stream).ok().map(|b| Arc::new(Mutex::new(b)))
+        let blas = CudaBlas::new(Arc::clone(&stream)).ok()?;
+        if std::env::var_os("CUBLAS_WORKSPACE_CONFIG").is_none()
+            && let Some(ws_arc) = BLAS_WORKSPACE
+                .get_or_init(|| {
+                    stream
+                        .alloc_zeros::<u8>(CUBLAS_MIN_WORKSPACE_BYTES)
+                        .ok()
+                        .map(|buf| Arc::new(Mutex::new(buf)))
+                })
+                .as_ref()
+            && let Ok(ws_guard) = ws_arc.lock()
+        {
+            let (ws_ptr, _sync) = ws_guard.device_ptr(&stream);
+            unsafe {
+                let _ = cublas_sys::cublasSetWorkspace_v2(
+                    *blas.handle(),
+                    ws_ptr as *mut std::ffi::c_void,
+                    CUBLAS_MIN_WORKSPACE_BYTES,
+                );
+            }
+        }
+        Some(Arc::new(Mutex::new(blas)))
     })
     .clone()
 }
@@ -337,5 +473,34 @@ pub fn nvrtc_version() -> Option<(u32, u32)> {
         sys::nvrtcVersion(&mut major, &mut minor)
     }))
     .ok()?;
-    (r == sys::nvrtcResult::NVRTC_SUCCESS).then_some((major as u32, minor as u32))
+    (r == cudarc::nvrtc::sys::nvrtcResult::NVRTC_SUCCESS).then_some((major as u32, minor as u32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vram_fit_guard_allows_within_free_and_rejects_overflow() {
+        let gib = 1024 * 1024 * 1024u64;
+        assert!(
+            check_vram_fit_with_free("0000:c1:00.0", 20 * gib, 24 * gib, 18 * gib, gib).is_ok()
+        );
+        let err = check_vram_fit_with_free(
+            "0000:c1:00.0",
+            16 * gib,
+            24 * gib,
+            16 * gib,
+            512 * 1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(err.contains("0000:c1:00.0"));
+        assert!(err.contains("physical VRAM check failed"));
+    }
+
+    #[test]
+    fn basalt_1732_stack_and_cublas_pool_constants_are_minimal() {
+        assert_eq!(CUDA_STACK_LIMIT_BYTES, 768);
+        assert_eq!(CUBLAS_MIN_WORKSPACE_BYTES, 128 * 1024);
+    }
 }

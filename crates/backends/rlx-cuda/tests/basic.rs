@@ -21,6 +21,13 @@ fn close(a: &[f32], b: &[f32], tol: f32) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol)
 }
 
+fn close_rel(a: &[f32], b: &[f32], abs_tol: f32, rel_tol: f32) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| (x - y).abs() <= abs_tol.max(rel_tol * y.abs()))
+}
+
 #[test]
 fn binary_add_matches_reference() {
     if rlx_ir::env::skip_unless_device("cuda", true, rlx_cuda::is_available()) {
@@ -748,4 +755,699 @@ fn welch_peaks_gpu_matches_cpu_reference() {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max)
     );
+}
+
+fn deterministic_iq4_xs_bytes(rows: usize, k: usize) -> Vec<u8> {
+    let blocks = (rows * k) / 256;
+    let mut out = Vec::with_capacity(blocks * 136);
+    for b in 0..blocks {
+        let d_bits: u16 = if b % 2 == 0 { 0x3800 } else { 0x3400 };
+        out.extend_from_slice(&d_bits.to_le_bytes());
+        let sh = ((b * 0x1234 + 0x55AA) & 0xFFFF) as u16;
+        out.extend_from_slice(&sh.to_le_bytes());
+        for s in 0..4u8 {
+            out.push(((b as u8).wrapping_mul(37).wrapping_add(s * 53)) ^ 0xA5);
+        }
+        for q in 0..128u8 {
+            out.push((b as u8).wrapping_mul(19).wrapping_add(q.wrapping_mul(7)));
+        }
+    }
+    out
+}
+
+fn deterministic_q4_k_bytes(rows: usize, k: usize) -> Vec<u8> {
+    let blocks = (rows * k) / 256;
+    let mut out = Vec::with_capacity(blocks * 144);
+    for b in 0..blocks {
+        let d_bits: u16 = 0x3800;
+        let dmin_bits: u16 = 0x3400;
+        out.extend_from_slice(&d_bits.to_le_bytes());
+        out.extend_from_slice(&dmin_bits.to_le_bytes());
+        for s in 0..12u8 {
+            out.push(((b as u8).wrapping_mul(13).wrapping_add(s * 7)) & 0x3F);
+        }
+        for q in 0..128u8 {
+            out.push((b as u8).wrapping_mul(29).wrapping_add(q.wrapping_mul(11)));
+        }
+    }
+    out
+}
+
+#[test]
+fn dequant_matmul_gguf_iq4_xs_m1_matches_cpu() {
+    if rlx_ir::env::skip_unless_device("cuda", true, rlx_cuda::is_available()) {
+        return;
+    }
+    let m = 1usize;
+    let k = 512usize;
+    let n = 16usize;
+    let packed = deterministic_iq4_xs_bytes(n, k);
+    let x: Vec<f32> = (0..m * k)
+        .map(|i| ((i as f32) * 0.031).sin() * 0.4)
+        .collect();
+    let mut expected = vec![0f32; m * n];
+    rlx_cpu::gguf_matmul::gguf_matmul_bt(
+        &x,
+        &packed,
+        &mut expected,
+        m,
+        k,
+        n,
+        QuantScheme::GgufIQ4XS,
+    );
+
+    let mut g = Graph::new("dq_gguf_iq4_xs_m1");
+    let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+    let w_param = g.param("w_q", Shape::new(&[packed.len()], DType::U8));
+    let y = g.add_node(
+        rlx_ir::Op::DequantMatMul {
+            scheme: QuantScheme::GgufIQ4XS,
+        },
+        vec![x_in, w_param],
+        Shape::new(&[m, n], DType::F32),
+    );
+    g.set_outputs(vec![y]);
+    let mut exe = CudaExecutable::compile(g);
+    exe.set_param_bytes("w_q", &packed);
+    let out = exe.run(&[("x", &x)]);
+    assert!(
+        close_rel(&out[0], &expected, 1e-3, 1e-5),
+        "GGUF IQ4_XS m=1 mismatch: got {:?} want {expected:?}",
+        out[0]
+    );
+}
+
+#[test]
+fn dequant_grouped_matmul_gguf_routed_iq4_xs_and_q4k_matches_cpu() {
+    if rlx_ir::env::skip_unless_device("cuda", true, rlx_cuda::is_available()) {
+        return;
+    }
+    let m = 8usize;
+    let k = 512usize;
+    let n = 16usize;
+    let num_experts = 4usize;
+    let x: Vec<f32> = (0..m * k)
+        .map(|i| ((i as f32) * 0.023).cos() * 0.35)
+        .collect();
+    let idx = vec![2.0f32, 0.0, 3.0, 1.0, 2.0, 3.0, 0.0, 1.0];
+
+    for (scheme, packed, expert_bytes) in [
+        (
+            QuantScheme::GgufIQ4XS,
+            deterministic_iq4_xs_bytes(num_experts * n, k),
+            n * (k / 256) * 136,
+        ),
+        (
+            QuantScheme::GgufQ4K,
+            deterministic_q4_k_bytes(num_experts * n, k),
+            n * (k / 256) * 144,
+        ),
+    ] {
+        let mut expected = vec![0f32; m * n];
+        for r in 0..m {
+            let e = idx[r] as usize;
+            let w_slice = &packed[e * expert_bytes..(e + 1) * expert_bytes];
+            if scheme == QuantScheme::GgufQ4K {
+                let bpr = k / 256;
+                let mut fblk = [0f32; 256];
+                for j in 0..n {
+                    let mut sum = 0f32;
+                    for b in 0..bpr {
+                        let boff = (j * bpr + b) * 144;
+                        rlx_gguf::dequant_q4_k_block(&w_slice[boff..boff + 144], &mut fblk);
+                        for t in 0..256 {
+                            sum += x[r * k + b * 256 + t] * fblk[t];
+                        }
+                    }
+                    expected[r * n + j] = sum;
+                }
+            } else {
+                rlx_cpu::gguf_matmul::gguf_matmul_bt(
+                    &x[r * k..(r + 1) * k],
+                    w_slice,
+                    &mut expected[r * n..(r + 1) * n],
+                    1,
+                    k,
+                    n,
+                    scheme,
+                );
+            }
+        }
+
+        let mut g = Graph::new("routed_gguf");
+        let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+        let w_param = g.param("w_q", Shape::new(&[packed.len()], DType::U8));
+        let idx_in = g.input("idx", Shape::new(&[m], DType::F32));
+        let y = g.add_node(
+            rlx_ir::Op::DequantGroupedMatMul { scheme },
+            vec![x_in, w_param, idx_in],
+            Shape::new(&[m, n], DType::F32),
+        );
+        g.set_outputs(vec![y]);
+        let mut exe = CudaExecutable::compile(g);
+        exe.set_param_bytes("w_q", &packed);
+        let out = exe.run(&[("x", &x), ("idx", &idx)]);
+        assert!(
+            close_rel(&out[0], &expected, 1e-3, 1e-5),
+            "routed {scheme:?} mismatch: got {:?} want {expected:?}",
+            out[0]
+        );
+    }
+}
+
+#[test]
+fn llada2_group_limited_gate_gpu_matches_cpu() {
+    if rlx_ir::env::skip_unless_device("cuda", true, rlx_cuda::is_available()) {
+        return;
+    }
+    let rows = 4usize;
+    let num_experts = 256usize;
+    let n_group = 8u32;
+    let topk_group = 4u32;
+    let top_k = 8u32;
+    let routed_scaling = 2.5f32;
+
+    let mut sig = vec![0f32; rows * num_experts];
+    let mut route = vec![0f32; rows * num_experts];
+    for t in 0..rows {
+        for e in 0..num_experts {
+            let x = ((t * 257 + e * 13) as f32) * 0.017;
+            sig[t * num_experts + e] = 1.0 / (1.0 + (-x.sin()).exp());
+            route[t * num_experts + e] = if t == 1 && e % 16 == 0 {
+                0.75
+            } else {
+                x.cos() + 0.05 * (e as f32 / num_experts as f32)
+            };
+        }
+    }
+
+    let mut attrs = Vec::new();
+    attrs.extend_from_slice(&n_group.to_le_bytes());
+    attrs.extend_from_slice(&topk_group.to_le_bytes());
+    attrs.extend_from_slice(&top_k.to_le_bytes());
+    attrs.extend_from_slice(&routed_scaling.to_le_bytes());
+    attrs.extend_from_slice(&(num_experts as u32).to_le_bytes());
+
+    let mut expected = vec![0f32; rows * (top_k as usize) * 2];
+    rlx_cpu::llada2_gate::execute_gate_f32(&sig, &route, &mut expected, &attrs).unwrap();
+
+    let mut g = Graph::new("llada2_gate_gpu");
+    let sig_in = g.input("sig", Shape::new(&[rows, num_experts], DType::F32));
+    let route_in = g.input("route", Shape::new(&[rows, num_experts], DType::F32));
+    let y = g.add_node(
+        rlx_ir::Op::Custom {
+            name: "llada2.group_limited_gate".into(),
+            num_inputs: 2,
+            attrs,
+        },
+        vec![sig_in, route_in],
+        Shape::new(&[rows, (top_k as usize) * 2], DType::F32),
+    );
+    g.set_outputs(vec![y]);
+    let mut exe = CudaExecutable::compile(g);
+    let out = exe.run(&[("sig", &sig), ("route", &route)]);
+    assert!(
+        close(&out[0], &expected, 1e-5),
+        "llada2 gate GPU mismatch: got {:?} want {expected:?}",
+        out[0]
+    );
+}
+
+#[test]
+fn dequant_matmul_gguf_nvfp4_m1_and_routed_matches_cpu() {
+    if rlx_ir::env::skip_unless_device("cuda", true, rlx_cuda::is_available()) {
+        return;
+    }
+    let m = 8usize;
+    let k = 1152usize; // Exact Inkling-2 down_exps k (multiple of 64, not 256)
+    let n = 16usize;
+    let num_experts = 4usize;
+    let x: Vec<f32> = (0..m * k)
+        .map(|i| ((i as f32) * 0.019).cos() * 0.35)
+        .collect();
+    let idx = vec![2.0f32, 0.0, 3.0, 1.0, 2.0, 3.0, 0.0, 1.0];
+
+    let blocks = (num_experts * n * k) / 64;
+    let mut packed = Vec::with_capacity(blocks * 36);
+    for b in 0..blocks {
+        for sb in 0..4 {
+            packed.push(0x38 + ((b + sb) as u8 & 0x0F));
+        }
+        for j in 0..32 {
+            let lo = ((b * 3 + j) & 0x0F) as u8;
+            let hi = ((b * 5 + j + 1) & 0x0F) as u8;
+            packed.push(lo | (hi << 4));
+        }
+    }
+
+    let expert_bytes = n * (k / 64) * 36;
+    let mut expected = vec![0f32; m * n];
+    for r in 0..m {
+        let e = idx[r] as usize;
+        rlx_cpu::gguf_matmul::gguf_matmul_bt(
+            &x[r * k..(r + 1) * k],
+            &packed[e * expert_bytes..(e + 1) * expert_bytes],
+            &mut expected[r * n..(r + 1) * n],
+            1,
+            k,
+            n,
+            QuantScheme::GgufNVFP4,
+        );
+    }
+
+    // 1. Dense m == 1 fused GEMV
+    let mut g_m1 = Graph::new("nvfp4_m1");
+    let x_m1 = g_m1.input("x", Shape::new(&[1, k], DType::F32));
+    let w_m1 = g_m1.param("w_q", Shape::new(&[expert_bytes], DType::U8));
+    let y_m1 = g_m1.add_node(
+        rlx_ir::Op::DequantMatMul {
+            scheme: QuantScheme::GgufNVFP4,
+        },
+        vec![x_m1, w_m1],
+        Shape::new(&[1, n], DType::F32),
+    );
+    g_m1.set_outputs(vec![y_m1]);
+    let mut exe_m1 = CudaExecutable::compile(g_m1);
+    exe_m1.set_param_bytes("w_q", &packed[2 * expert_bytes..3 * expert_bytes]);
+    let out_m1 = exe_m1.run(&[("x", &x[..k])]);
+    assert!(
+        close_rel(&out_m1[0], &expected[..n], 1e-3, 1e-5),
+        "nvfp4 m1 mismatch: got {:?} want {:?}",
+        out_m1[0],
+        &expected[..n]
+    );
+
+    // 2. Capture-safe routed MoE GEMV (m = 8)
+    let mut g = Graph::new("nvfp4_routed");
+    let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+    let w_param = g.param("w_q", Shape::new(&[packed.len()], DType::U8));
+    let idx_in = g.input("idx", Shape::new(&[m], DType::F32));
+    let y = g.add_node(
+        rlx_ir::Op::DequantGroupedMatMul {
+            scheme: QuantScheme::GgufNVFP4,
+        },
+        vec![x_in, w_param, idx_in],
+        Shape::new(&[m, n], DType::F32),
+    );
+    g.set_outputs(vec![y]);
+    let mut exe = CudaExecutable::compile(g);
+    exe.set_param_bytes("w_q", &packed);
+    let out = exe.run(&[("x", &x), ("idx", &idx)]);
+    assert!(
+        close_rel(&out[0], &expected, 1e-3, 1e-5),
+        "nvfp4 routed mismatch: got {:?} want {expected:?}",
+        out[0]
+    );
+}
+
+#[test]
+fn dequant_grouped_mma_matches_cpu_nvfp4_iq4xs_q8() {
+    if rlx_ir::env::skip_unless_device("cuda", true, rlx_cuda::is_available()) {
+        return;
+    }
+    let m = 192usize;
+    let k = 256usize;
+    let n = 128usize;
+    let num_experts = 2usize;
+    let x: Vec<f32> = (0..m * k)
+        .map(|i| ((i as f32) * 0.013).sin() * 0.4)
+        .collect();
+    let idx: Vec<f32> = (0..m).map(|r| ((r * 3 + 1) % num_experts) as f32).collect();
+
+    for scheme in [
+        QuantScheme::GgufNVFP4,
+        QuantScheme::GgufIQ4XS,
+        QuantScheme::GgufQ8_0,
+    ] {
+        let block_elems = scheme.gguf_block_size() as usize;
+        let block_bytes = scheme.gguf_block_bytes() as usize;
+        let blocks = (num_experts * n * k) / block_elems;
+        let mut packed = Vec::with_capacity(blocks * block_bytes);
+        for b in 0..blocks {
+            match scheme {
+                QuantScheme::GgufNVFP4 => {
+                    for sb in 0..4 {
+                        packed.push(0x38 + ((b + sb) as u8 & 0x07));
+                    }
+                    for j in 0..32 {
+                        let lo = ((b * 3 + j) & 0x0F) as u8;
+                        let hi = ((b * 5 + j + 1) & 0x0F) as u8;
+                        packed.push(lo | (hi << 4));
+                    }
+                }
+                QuantScheme::GgufIQ4XS => {
+                    // f16 d = 2^-10 = 0.0009765625 (0x1800)
+                    packed.extend_from_slice(&0x1800u16.to_le_bytes());
+                    packed.extend_from_slice(&(((b * 17) as u16) & 0x5555).to_le_bytes());
+                    for s in 0..4 {
+                        packed.push((((b + s * 3) & 0x0F) | (((b + s + 5) & 0x0F) << 4)) as u8);
+                    }
+                    for j in 0..128 {
+                        let lo = ((b * 3 + j) & 0x0F) as u8;
+                        let hi = ((b * 7 + j + 2) & 0x0F) as u8;
+                        packed.push(lo | (hi << 4));
+                    }
+                }
+                QuantScheme::GgufQ8_0 => {
+                    // f16 d = 0.0625 (0x2C00)
+                    packed.extend_from_slice(&0x2C00u16.to_le_bytes());
+                    for j in 0..32 {
+                        packed.push((((b * 11 + j * 7) % 100) as i32 - 50) as i8 as u8);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        let expert_bytes = n * (k / block_elems) * block_bytes;
+        let mut expected = vec![0f32; m * n];
+        for r in 0..m {
+            let e = idx[r] as usize;
+            rlx_cpu::gguf_matmul::gguf_matmul_bt(
+                &x[r * k..(r + 1) * k],
+                &packed[e * expert_bytes..(e + 1) * expert_bytes],
+                &mut expected[r * n..(r + 1) * n],
+                1,
+                k,
+                n,
+                scheme,
+            );
+        }
+
+        let mut g = Graph::new("grouped_mma_test");
+        let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+        let w_param = g.param("w_q", Shape::new(&[packed.len()], DType::U8));
+        let idx_in = g.input("idx", Shape::new(&[m], DType::F32));
+        let y = g.add_node(
+            rlx_ir::Op::DequantGroupedMatMul { scheme },
+            vec![x_in, w_param, idx_in],
+            Shape::new(&[m, n], DType::F32),
+        );
+        g.set_outputs(vec![y]);
+        let mut exe = CudaExecutable::compile(g);
+        exe.set_param_bytes("w_q", &packed);
+        let out = exe.run(&[("x", &x), ("idx", &idx)]);
+        let (mut worst_i, mut worst_ratio) = (0usize, 0.0f32);
+        for (i, (&g, &w)) in out[0].iter().zip(expected.iter()).enumerate() {
+            let ratio = (g - w).abs() / 2e-2f32.max(1e-2 * w.abs());
+            if ratio > worst_ratio {
+                worst_ratio = ratio;
+                worst_i = i;
+            }
+        }
+        assert!(
+            close_rel(&out[0], &expected, 2e-2, 1e-2),
+            "{scheme:?} grouped_mma mismatch: worst_i={worst_i} (r={}, c={}) got={} want={} ratio={worst_ratio}",
+            worst_i / n,
+            worst_i % n,
+            out[0][worst_i],
+            expected[worst_i]
+        );
+    }
+}
+
+#[test]
+fn dequant_dense_mma_matches_cpu_nvfp4_iq4xs_q8() {
+    if rlx_ir::env::skip_unless_device("cuda", true, rlx_cuda::is_available()) {
+        return;
+    }
+    let k = 256usize;
+    let n = 128usize;
+    for m in [7usize, 192usize] {
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.4)
+            .collect();
+        for scheme in [
+            QuantScheme::GgufNVFP4,
+            QuantScheme::GgufIQ4XS,
+            QuantScheme::GgufQ8_0,
+        ] {
+            let block_elems = scheme.gguf_block_size() as usize;
+            let block_bytes = scheme.gguf_block_bytes() as usize;
+            let blocks = (n * k) / block_elems;
+            let mut packed = Vec::with_capacity(blocks * block_bytes);
+            for b in 0..blocks {
+                match scheme {
+                    QuantScheme::GgufNVFP4 => {
+                        for sb in 0..4 {
+                            packed.push(0x38 + ((b + sb) as u8 & 0x07));
+                        }
+                        for j in 0..32 {
+                            let lo = ((b * 3 + j) & 0x0F) as u8;
+                            let hi = ((b * 5 + j + 1) & 0x0F) as u8;
+                            packed.push(lo | (hi << 4));
+                        }
+                    }
+                    QuantScheme::GgufIQ4XS => {
+                        packed.extend_from_slice(&0x1800u16.to_le_bytes());
+                        packed.extend_from_slice(&(((b * 17) as u16) & 0x5555).to_le_bytes());
+                        for s in 0..4 {
+                            packed.push((((b + s * 3) & 0x0F) | (((b + s + 5) & 0x0F) << 4)) as u8);
+                        }
+                        for j in 0..128 {
+                            let lo = ((b * 3 + j) & 0x0F) as u8;
+                            let hi = ((b * 7 + j + 2) & 0x0F) as u8;
+                            packed.push(lo | (hi << 4));
+                        }
+                    }
+                    QuantScheme::GgufQ8_0 => {
+                        packed.extend_from_slice(&0x2C00u16.to_le_bytes());
+                        for j in 0..32 {
+                            packed.push((((b * 11 + j * 7) % 100) as i32 - 50) as i8 as u8);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let mut expected = vec![0f32; m * n];
+            rlx_cpu::gguf_matmul::gguf_matmul_bt(&x, &packed, &mut expected, m, k, n, scheme);
+
+            let mut g = Graph::new("dense_mma_test");
+            let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+            let w_param = g.param("w_q", Shape::new(&[packed.len()], DType::U8));
+            let y = g.add_node(
+                rlx_ir::Op::DequantMatMul { scheme },
+                vec![x_in, w_param],
+                Shape::new(&[m, n], DType::F32),
+            );
+            g.set_outputs(vec![y]);
+            let mut exe = CudaExecutable::compile(g);
+            exe.set_param_bytes("w_q", &packed);
+            let out = exe.run(&[("x", &x)]);
+            let (mut worst_i, mut worst_ratio) = (0usize, 0.0f32);
+            for (i, (&got_v, &want_v)) in out[0].iter().zip(expected.iter()).enumerate() {
+                let ratio = (got_v - want_v).abs() / 2e-2f32.max(1e-2 * want_v.abs());
+                if ratio > worst_ratio {
+                    worst_ratio = ratio;
+                    worst_i = i;
+                }
+            }
+            assert!(
+                close_rel(&out[0], &expected, 2e-2, 1e-2),
+                "{scheme:?} m={m} dense_mma mismatch: worst_i={worst_i} (r={}, c={}) got={} want={} ratio={worst_ratio}",
+                worst_i / n,
+                worst_i % n,
+                out[0][worst_i],
+                expected[worst_i]
+            );
+        }
+    }
+}
+
+fn fill_k_quant_blocks(scheme: QuantScheme, blocks: usize) -> Vec<u8> {
+    let block_bytes = scheme.gguf_block_bytes() as usize;
+    let mut packed = Vec::with_capacity(blocks * block_bytes);
+    for b in 0..blocks {
+        match scheme {
+            QuantScheme::GgufQ4K => {
+                // d=0.0009765625 (0x1800), dmin=0.000244140625 (0x1400)
+                packed.extend_from_slice(&0x1800u16.to_le_bytes());
+                packed.extend_from_slice(&0x1400u16.to_le_bytes());
+                for j in 0..12 {
+                    packed.push(((b * 37 + j * 53 + 17) & 0xFF) as u8);
+                }
+                for j in 0..128 {
+                    let lo = ((b * 3 + j) & 0x0F) as u8;
+                    let hi = ((b * 7 + j + 2) & 0x0F) as u8;
+                    packed.push(lo | (hi << 4));
+                }
+            }
+            QuantScheme::GgufQ5K => {
+                packed.extend_from_slice(&0x1800u16.to_le_bytes());
+                packed.extend_from_slice(&0x1400u16.to_le_bytes());
+                for j in 0..12 {
+                    packed.push(((b * 41 + j * 59 + 23) & 0xFF) as u8);
+                }
+                for j in 0..32 {
+                    packed.push(((b * 11 + j * 9) & 0xFF) as u8);
+                }
+                for j in 0..128 {
+                    let lo = ((b * 5 + j) & 0x0F) as u8;
+                    let hi = ((b * 3 + j + 1) & 0x0F) as u8;
+                    packed.push(lo | (hi << 4));
+                }
+            }
+            QuantScheme::GgufQ6K => {
+                for j in 0..128 {
+                    packed.push(((b * 13 + j * 3) & 0xFF) as u8);
+                }
+                for j in 0..64 {
+                    packed.push(((b * 7 + j * 5) & 0xFF) as u8);
+                }
+                for j in 0..16 {
+                    packed.push(((b * 37 + j * 53 + 128) & 0xFF) as u8);
+                }
+                // f16 d = 0.0009765625 (0x1800)
+                packed.extend_from_slice(&0x1800u16.to_le_bytes());
+            }
+            QuantScheme::GgufQ8_0 => {
+                packed.extend_from_slice(&0x2C00u16.to_le_bytes());
+                for j in 0..32 {
+                    packed.push((((b * 11 + j * 7) % 100) as i32 - 50) as i8 as u8);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    packed
+}
+
+#[test]
+fn dequant_dense_mma_tail_n_not_div8() {
+    if rlx_ir::env::skip_unless_device("cuda", true, rlx_cuda::is_available()) {
+        return;
+    }
+    let k = 256usize;
+    let n = 260usize;
+
+    let dm = 128usize;
+    let x_d: Vec<f32> = (0..dm * k)
+        .map(|i| ((i as f32) * 0.011).sin() * 0.4)
+        .collect();
+    let scheme_d = QuantScheme::GgufQ8_0;
+    let blocks_d = (n * k) / (scheme_d.gguf_block_size() as usize);
+    let packed_d = fill_k_quant_blocks(scheme_d, blocks_d);
+    let mut expected_d = vec![0f32; dm * n];
+    rlx_cpu::gguf_matmul::gguf_matmul_bt(&x_d, &packed_d, &mut expected_d, dm, k, n, scheme_d);
+    let mut g_d = Graph::new("dense_mma_n260_test");
+    let x_in_d = g_d.input("x", Shape::new(&[dm, k], DType::F32));
+    let w_d = g_d.param("w_q", Shape::new(&[packed_d.len()], DType::U8));
+    let y_d = g_d.add_node(
+        rlx_ir::Op::DequantMatMul { scheme: scheme_d },
+        vec![x_in_d, w_d],
+        Shape::new(&[dm, n], DType::F32),
+    );
+    g_d.set_outputs(vec![y_d]);
+    let mut exe_d = CudaExecutable::compile(g_d);
+    exe_d.set_param_bytes("w_q", &packed_d);
+    let out_d = exe_d.run(&[("x", &x_d)]);
+    assert!(
+        close_rel(&out_d[0], &expected_d, 2e-2, 1e-2),
+        "Q8_0 dense_mma n={n} mismatch"
+    );
+
+    let gm = 64usize;
+    let num_experts = 2usize;
+    let x_g: Vec<f32> = (0..gm * k)
+        .map(|i| ((i as f32) * 0.013).sin() * 0.4)
+        .collect();
+    let idx_g: Vec<f32> = (0..gm).map(|r| (r % num_experts) as f32).collect();
+    let scheme_g = QuantScheme::GgufQ4K;
+    let blocks_g = (num_experts * n * k) / (scheme_g.gguf_block_size() as usize);
+    let packed_g = fill_k_quant_blocks(scheme_g, blocks_g);
+    let mut expected_g = vec![0f32; gm * n];
+    rlx_cpu::gguf_matmul::gguf_grouped_matmul_bt(
+        &x_g,
+        &packed_g,
+        &idx_g,
+        &mut expected_g,
+        gm,
+        k,
+        n,
+        num_experts,
+        scheme_g,
+    );
+    let mut g_g = Graph::new("grouped_mma_n260_test");
+    let x_in_g = g_g.input("x", Shape::new(&[gm, k], DType::F32));
+    let w_g = g_g.param("w_q", Shape::new(&[packed_g.len()], DType::U8));
+    let idx_in_g = g_g.input("idx", Shape::new(&[gm], DType::F32));
+    let y_g = g_g.add_node(
+        rlx_ir::Op::DequantGroupedMatMul { scheme: scheme_g },
+        vec![x_in_g, w_g, idx_in_g],
+        Shape::new(&[gm, n], DType::F32),
+    );
+    g_g.set_outputs(vec![y_g]);
+    let mut exe_g = CudaExecutable::compile(g_g);
+    exe_g.set_param_bytes("w_q", &packed_g);
+    let out_g = exe_g.run(&[("x", &x_g), ("idx", &idx_g)]);
+    assert!(
+        close_rel(&out_g[0], &expected_g, 2e-2, 1e-2),
+        "Q4_K grouped_mma n={n} mismatch"
+    );
+}
+
+#[test]
+fn dequant_grouped_mma_matches_cpu_q4k_q5k_q6k() {
+    if rlx_ir::env::skip_unless_device("cuda", true, rlx_cuda::is_available()) {
+        return;
+    }
+    let m = 192usize;
+    let k = 512usize;
+    let n = 128usize;
+    let num_experts = 4usize;
+    let x: Vec<f32> = (0..m * k)
+        .map(|i| ((i as f32) * 0.013).sin() * 0.4)
+        .collect();
+    let idx: Vec<f32> = (0..m).map(|r| ((r * 3 + 1) % num_experts) as f32).collect();
+
+    for scheme in [
+        QuantScheme::GgufQ4K,
+        QuantScheme::GgufQ5K,
+        QuantScheme::GgufQ6K,
+    ] {
+        let block_elems = scheme.gguf_block_size() as usize;
+        let blocks = (num_experts * n * k) / block_elems;
+        let packed = fill_k_quant_blocks(scheme, blocks);
+        let mut expected = vec![0f32; m * n];
+        rlx_cpu::gguf_matmul::gguf_grouped_matmul_bt(
+            &x,
+            &packed,
+            &idx,
+            &mut expected,
+            m,
+            k,
+            n,
+            num_experts,
+            scheme,
+        );
+
+        let mut g = Graph::new("grouped_mma_k_quant_test");
+        let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+        let w_param = g.param("w_q", Shape::new(&[packed.len()], DType::U8));
+        let idx_in = g.input("idx", Shape::new(&[m], DType::F32));
+        let y = g.add_node(
+            rlx_ir::Op::DequantGroupedMatMul { scheme },
+            vec![x_in, w_param, idx_in],
+            Shape::new(&[m, n], DType::F32),
+        );
+        g.set_outputs(vec![y]);
+        let mut exe = CudaExecutable::compile(g);
+        exe.set_param_bytes("w_q", &packed);
+        let out = exe.run(&[("x", &x), ("idx", &idx)]);
+        let (mut worst_i, mut worst_ratio) = (0usize, 0.0f32);
+        for (i, (&got_v, &want_v)) in out[0].iter().zip(expected.iter()).enumerate() {
+            let ratio = (got_v - want_v).abs() / 2e-2f32.max(1e-2 * want_v.abs());
+            if ratio > worst_ratio {
+                worst_ratio = ratio;
+                worst_i = i;
+            }
+        }
+        assert!(
+            close_rel(&out[0], &expected, 2e-2, 1e-2),
+            "{scheme:?} grouped_mma mismatch: worst_i={worst_i} (r={}, c={}) got={} want={} ratio={worst_ratio}",
+            worst_i / n,
+            worst_i % n,
+            out[0][worst_i],
+            expected[worst_i]
+        );
+    }
 }

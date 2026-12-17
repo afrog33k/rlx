@@ -21,13 +21,13 @@
 //!
 //! Why the hybrid does not fire on a Qwen3.5-class decode graph, which is the
 //! question the dispatch-count numbers below invite: `build_hybrid_plan`
-//! returns `None` for any graph containing `Op::GatedDeltaNet`, `Op::Attention`
-//! or `Op::Lstm`, because the MPSGraph→native boundary handoff miscompiles a
-//! segment that feeds MULTIPLE boundary outputs into one native op (confirmed
-//! finite-but-wrong at real dims). A hybrid-decode win therefore depends on
-//! fixing that handoff, NOT on writing an executor. See the comment at the top
-//! of `build_hybrid_plan`, including the reverted narrowing attempt and its
-//! warning to re-measure on a quiet machine.
+//! previously returned `None` for any graph containing `Op::GatedDeltaNet`,
+//! `Op::Attention` or `Op::Lstm`, because the MPSGraph→native boundary handoff
+//! miscompiles a segment that feeds MULTIPLE boundary outputs into one native op
+//! (confirmed finite-but-wrong at real dims). With Wave M2U-3 (`GdnLazyFused3`
+//! + `gated_delta_net_sg` `supports_icb()=true` + `pure_ir_match` lowering),
+//! `Op::GatedDeltaNet` lowers onto the ICB-native thunk path and no longer
+//! triggers MPSGraph boundary splits in `segmented.rs` or `mps_graph_hybrid.rs`.
 //!
 //! ── original plan, for reference ──────────────────────────────────────────
 //!
@@ -126,6 +126,19 @@ fn mps_segment_eligible(op: &Op) -> bool {
 /// (which has the matching `ThunkSchedule`) can reuse the same indices.
 pub fn segment(graph: &Graph) -> Vec<Segment> {
     let nodes = graph.nodes();
+    // ICB-native GDN (`GdnLazyFused3` or `gated_delta_net_sg` at state=128)
+    // executes directly on the unified thunk/ICB schedule without triggering
+    // MPSGraph boundary splits.
+    if crate::qwen4_prep::graph_has_icb_native_gdn(graph) {
+        return if nodes.is_empty() {
+            Vec::new()
+        } else {
+            vec![Segment::Thunks {
+                start: 0,
+                end: nodes.len(),
+            }]
+        };
+    }
     let mut segments: Vec<Segment> = Vec::new();
 
     // Pass 1: compute, for each node, the set of NodeIds it's read by

@@ -92,15 +92,19 @@ impl std::error::Error for HipError {}
 type FnHipInit = unsafe extern "C" fn(c_uint) -> HipError;
 type FnHipGetDeviceCount = unsafe extern "C" fn(*mut c_int) -> HipError;
 type FnHipDeviceGet = unsafe extern "C" fn(*mut HipDevice, c_int) -> HipError;
+type FnHipSetDevice = unsafe extern "C" fn(c_int) -> HipError;
 type FnHipCtxCreate = unsafe extern "C" fn(*mut HipCtx, c_uint, HipDevice) -> HipError;
 type FnHipCtxDestroy = unsafe extern "C" fn(HipCtx) -> HipError;
 type FnHipMemAlloc = unsafe extern "C" fn(*mut HipDeviceptr, c_size_t) -> HipError;
 type FnHipMemFree = unsafe extern "C" fn(HipDeviceptr) -> HipError;
+type FnHipMemset = unsafe extern "C" fn(HipDeviceptr, c_int, c_size_t) -> HipError;
 type FnHipHostMalloc = unsafe extern "C" fn(*mut *mut c_void, c_size_t, c_uint) -> HipError;
 type FnHipHostFree = unsafe extern "C" fn(*mut c_void) -> HipError;
 type FnHipMemcpyHtoD = unsafe extern "C" fn(HipDeviceptr, *const c_void, c_size_t) -> HipError;
 type FnHipMemcpyDtoH = unsafe extern "C" fn(*mut c_void, HipDeviceptr, c_size_t) -> HipError;
 type FnHipMemcpyDtoD = unsafe extern "C" fn(HipDeviceptr, HipDeviceptr, c_size_t) -> HipError;
+type FnHipMemcpyDtoDAsync =
+    unsafe extern "C" fn(HipDeviceptr, HipDeviceptr, c_size_t, HipStream) -> HipError;
 type FnHipModuleLoadData = unsafe extern "C" fn(*mut HipModule, *const c_void) -> HipError;
 type FnHipModuleGetFn =
     unsafe extern "C" fn(*mut HipFunction, HipModule, *const c_char) -> HipError;
@@ -138,6 +142,90 @@ type FnHipGraphInstantiate = unsafe extern "C" fn(
 type FnHipGraphLaunch = unsafe extern "C" fn(HipGraphExec, HipStream) -> HipError;
 type FnHipGraphDestroy = unsafe extern "C" fn(HipGraph) -> HipError;
 type FnHipGraphExecDestroy = unsafe extern "C" fn(HipGraphExec) -> HipError;
+type FnHipGraphGetNodes =
+    unsafe extern "C" fn(HipGraph, *mut *mut c_void, *mut usize) -> HipError;
+type FnHipStreamIsCapturing = unsafe extern "C" fn(HipStream, *mut c_int) -> HipError;
+
+#[repr(C)]
+pub struct HipGraphInstantiateParams {
+    pub err_node: *mut c_void,
+    pub flags: u64,
+    pub result: i32,
+    pub upload_stream: HipStream,
+}
+type FnHipGraphInstantiateWithParams = unsafe extern "C" fn(
+    *mut HipGraphExec,
+    HipGraph,
+    *mut HipGraphInstantiateParams,
+) -> HipError;
+type FnHipGraphUpload = unsafe extern "C" fn(HipGraphExec, HipStream) -> HipError;
+type FnHipStreamQuery = unsafe extern "C" fn(HipStream) -> HipError;
+
+// HIP Virtual Memory Management (`hipMem*` VMM, ROCm 7.2) for `crate::vmem`.
+pub type HipMemGenericAllocationHandle = *mut c_void;
+pub const HIP_MEM_LOCATION_TYPE_DEVICE: c_int = 1;
+pub const HIP_MEM_ALLOCATION_TYPE_PINNED: u32 = 1;
+pub const HIP_MEM_HANDLE_TYPE_NONE: u32 = 0;
+pub const HIP_MEM_ALLOCATION_GRANULARITY_RECOMMENDED: u32 = 1;
+pub const HIP_MEM_ACCESS_FLAGS_PROT_READWRITE: u32 = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HipMemLocation {
+    pub type_: c_int,
+    pub id: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HipMemAllocationProp {
+    pub type_: u32,
+    pub requested_handle_type: u32,
+    pub location: HipMemLocation,
+    pub win32_handle_metadata: *mut c_void,
+    pub alloc_flags_compression_type: u8,
+    pub alloc_flags_gpu_direct_rdma_capable: u8,
+    pub alloc_flags_usage: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HipMemAccessDesc {
+    pub location: HipMemLocation,
+    pub flags: u32,
+}
+
+type FnHipMemAddressReserve = unsafe extern "C" fn(
+    *mut HipDeviceptr,
+    c_size_t,
+    c_size_t,
+    *mut c_void,
+    u64,
+) -> HipError;
+type FnHipMemAddressFree = unsafe extern "C" fn(HipDeviceptr, c_size_t) -> HipError;
+type FnHipMemCreate = unsafe extern "C" fn(
+    *mut HipMemGenericAllocationHandle,
+    c_size_t,
+    *const HipMemAllocationProp,
+    u64,
+) -> HipError;
+type FnHipMemRelease = unsafe extern "C" fn(HipMemGenericAllocationHandle) -> HipError;
+type FnHipMemMap = unsafe extern "C" fn(
+    HipDeviceptr,
+    c_size_t,
+    c_size_t,
+    HipMemGenericAllocationHandle,
+    u64,
+) -> HipError;
+type FnHipMemUnmap = unsafe extern "C" fn(HipDeviceptr, c_size_t) -> HipError;
+type FnHipMemSetAccess =
+    unsafe extern "C" fn(HipDeviceptr, c_size_t, *const HipMemAccessDesc, c_size_t) -> HipError;
+type FnHipMemGetAllocationGranularity =
+    unsafe extern "C" fn(*mut c_size_t, *const HipMemAllocationProp, u32) -> HipError;
+type FnHipGetDevice = unsafe extern "C" fn(*mut c_int) -> HipError;
+type FnHipGetDevicePropertiesR0600 = unsafe extern "C" fn(*mut c_void, c_int) -> HipError;
+type FnHipDeviceGetPCIBusId = unsafe extern "C" fn(*mut c_char, c_int, c_int) -> HipError;
+type FnHipMemGetInfo = unsafe extern "C" fn(*mut c_size_t, *mut c_size_t) -> HipError;
 
 type FnHiprtcCreate = unsafe extern "C" fn(
     *mut HiprtcProgram,
@@ -169,16 +257,19 @@ pub struct HipRuntime {
     pub hip_init: FnHipInit,
     pub hip_get_device_count: FnHipGetDeviceCount,
     pub hip_device_get: FnHipDeviceGet,
+    pub hip_set_device: Option<FnHipSetDevice>,
     pub hip_ctx_create: FnHipCtxCreate,
     pub hip_ctx_destroy: FnHipCtxDestroy,
     pub hip_mem_alloc: FnHipMemAlloc,
     pub hip_mem_free: FnHipMemFree,
+    pub hip_memset: Option<FnHipMemset>,
     /// Optional — used for pinned host I/O when `RLX_ROCM_PINNED_IO=1`.
     pub hip_host_malloc: Option<FnHipHostMalloc>,
     pub hip_host_free: Option<FnHipHostFree>,
     pub hip_memcpy_htod: FnHipMemcpyHtoD,
     pub hip_memcpy_dtoh: FnHipMemcpyDtoH,
     pub hip_memcpy_dtod: FnHipMemcpyDtoD,
+    pub hip_memcpy_dtod_async: Option<FnHipMemcpyDtoDAsync>,
     pub hip_module_load_data: FnHipModuleLoadData,
     pub hip_module_get_fn: FnHipModuleGetFn,
     pub hip_module_unload: FnHipModuleUnload,
@@ -197,6 +288,23 @@ pub struct HipRuntime {
     pub hip_graph_launch: FnHipGraphLaunch,
     pub hip_graph_destroy: FnHipGraphDestroy,
     pub hip_graph_exec_destroy: FnHipGraphExecDestroy,
+    pub hip_graph_get_nodes: FnHipGraphGetNodes,
+    pub hip_stream_is_capturing: FnHipStreamIsCapturing,
+    pub hip_graph_instantiate_with_params: FnHipGraphInstantiateWithParams,
+    pub hip_graph_upload: FnHipGraphUpload,
+    pub hip_stream_query: FnHipStreamQuery,
+    pub hip_mem_address_reserve: Option<FnHipMemAddressReserve>,
+    pub hip_mem_address_free: Option<FnHipMemAddressFree>,
+    pub hip_mem_create: Option<FnHipMemCreate>,
+    pub hip_mem_release: Option<FnHipMemRelease>,
+    pub hip_mem_map: Option<FnHipMemMap>,
+    pub hip_mem_unmap: Option<FnHipMemUnmap>,
+    pub hip_mem_set_access: Option<FnHipMemSetAccess>,
+    pub hip_mem_get_allocation_granularity: Option<FnHipMemGetAllocationGranularity>,
+    pub hip_get_device: Option<FnHipGetDevice>,
+    pub hip_get_device_properties_r0600: Option<FnHipGetDevicePropertiesR0600>,
+    pub hip_device_get_pci_bus_id: Option<FnHipDeviceGetPCIBusId>,
+    pub hip_mem_get_info: Option<FnHipMemGetInfo>,
 
     // hipRTC
     pub hiprtc_create: FnHiprtcCreate,
@@ -246,15 +354,18 @@ impl HipRuntime {
                 hip_init: sym!(hip, b"hipInit", FnHipInit),
                 hip_get_device_count: sym!(hip, b"hipGetDeviceCount", FnHipGetDeviceCount),
                 hip_device_get: sym!(hip, b"hipDeviceGet", FnHipDeviceGet),
+                hip_set_device: sym_opt!(hip, b"hipSetDevice", FnHipSetDevice),
                 hip_ctx_create: sym!(hip, b"hipCtxCreate", FnHipCtxCreate),
                 hip_ctx_destroy: sym!(hip, b"hipCtxDestroy", FnHipCtxDestroy),
                 hip_mem_alloc: sym!(hip, b"hipMalloc", FnHipMemAlloc),
                 hip_mem_free: sym!(hip, b"hipFree", FnHipMemFree),
+                hip_memset: sym_opt!(hip, b"hipMemset", FnHipMemset),
                 hip_host_malloc: sym_opt!(hip, b"hipHostMalloc", FnHipHostMalloc),
                 hip_host_free: sym_opt!(hip, b"hipHostFree", FnHipHostFree),
                 hip_memcpy_htod: sym!(hip, b"hipMemcpyHtoD", FnHipMemcpyHtoD),
                 hip_memcpy_dtoh: sym!(hip, b"hipMemcpyDtoH", FnHipMemcpyDtoH),
                 hip_memcpy_dtod: sym!(hip, b"hipMemcpyDtoD", FnHipMemcpyDtoD),
+                hip_memcpy_dtod_async: sym_opt!(hip, b"hipMemcpyDtoDAsync", FnHipMemcpyDtoDAsync),
                 hip_module_load_data: sym!(hip, b"hipModuleLoadData", FnHipModuleLoadData),
                 hip_module_get_fn: sym!(hip, b"hipModuleGetFunction", FnHipModuleGetFn),
                 hip_module_unload: sym!(hip, b"hipModuleUnload", FnHipModuleUnload),
@@ -277,6 +388,43 @@ impl HipRuntime {
                 hip_graph_launch: sym!(hip, b"hipGraphLaunch", FnHipGraphLaunch),
                 hip_graph_destroy: sym!(hip, b"hipGraphDestroy", FnHipGraphDestroy),
                 hip_graph_exec_destroy: sym!(hip, b"hipGraphExecDestroy", FnHipGraphExecDestroy),
+                hip_graph_get_nodes: sym!(hip, b"hipGraphGetNodes", FnHipGraphGetNodes),
+                hip_stream_is_capturing: sym!(hip, b"hipStreamIsCapturing", FnHipStreamIsCapturing),
+                hip_graph_instantiate_with_params: sym!(
+                    hip,
+                    b"hipGraphInstantiateWithParams",
+                    FnHipGraphInstantiateWithParams
+                ),
+                hip_graph_upload: sym!(hip, b"hipGraphUpload", FnHipGraphUpload),
+                hip_stream_query: sym!(hip, b"hipStreamQuery", FnHipStreamQuery),
+                hip_mem_address_reserve: sym_opt!(
+                    hip,
+                    b"hipMemAddressReserve",
+                    FnHipMemAddressReserve
+                ),
+                hip_mem_address_free: sym_opt!(hip, b"hipMemAddressFree", FnHipMemAddressFree),
+                hip_mem_create: sym_opt!(hip, b"hipMemCreate", FnHipMemCreate),
+                hip_mem_release: sym_opt!(hip, b"hipMemRelease", FnHipMemRelease),
+                hip_mem_map: sym_opt!(hip, b"hipMemMap", FnHipMemMap),
+                hip_mem_unmap: sym_opt!(hip, b"hipMemUnmap", FnHipMemUnmap),
+                hip_mem_set_access: sym_opt!(hip, b"hipMemSetAccess", FnHipMemSetAccess),
+                hip_mem_get_allocation_granularity: sym_opt!(
+                    hip,
+                    b"hipMemGetAllocationGranularity",
+                    FnHipMemGetAllocationGranularity
+                ),
+                hip_get_device: sym_opt!(hip, b"hipGetDevice", FnHipGetDevice),
+                hip_get_device_properties_r0600: sym_opt!(
+                    hip,
+                    b"hipGetDevicePropertiesR0600",
+                    FnHipGetDevicePropertiesR0600
+                ),
+                hip_device_get_pci_bus_id: sym_opt!(
+                    hip,
+                    b"hipDeviceGetPCIBusId",
+                    FnHipDeviceGetPCIBusId
+                ),
+                hip_mem_get_info: sym_opt!(hip, b"hipMemGetInfo", FnHipMemGetInfo),
 
                 hiprtc_create: sym!(hiprtc, b"hiprtcCreateProgram", FnHiprtcCreate),
                 hiprtc_compile: sym!(hiprtc, b"hiprtcCompileProgram", FnHiprtcCompile),
@@ -289,8 +437,69 @@ impl HipRuntime {
                 _hip_lib: hip,
                 _hiprtc_lib: hiprtc,
             };
-            Some(Arc::new(rt))
+            let arc = Arc::new(rt);
+            let _ = LOADED_RUNTIME.set(arc.clone());
+            Some(arc)
         }
+    }
+
+    /// Zero `bytes` at device pointer `ptr` without host allocation.
+    pub fn memset_zero(&self, ptr: HipDeviceptr, bytes: usize) -> Result<(), HipError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if let Some(f) = self.hip_memset {
+            return unsafe { f(ptr, 0, bytes).ok() };
+        }
+        let zeros = vec![0u8; bytes];
+        unsafe { (self.hip_memcpy_htod)(ptr, zeros.as_ptr() as *const c_void, bytes).ok() }
+    }
+
+    /// Query `gcnArchName` from `hipGetDevicePropertiesR0600` for the current HIP device
+    /// without spawning `rocm_agent_enumerator` or `rocminfo`.
+    pub fn device_gcn_arch_name(&self) -> Option<String> {
+        let f = self.hip_get_device_properties_r0600?;
+        unsafe {
+            let _ = (self.hip_init)(0);
+            let mut dev: c_int = 0;
+            if let Some(get_dev) = self.hip_get_device
+                && (get_dev(&mut dev).ok().is_err() || dev < 0)
+            {
+                dev = 0;
+            }
+            // Verified on ROCm 6+/7.x (`hipDeviceProp_tR0600`): 1472 bytes, align 8,
+            // `char gcnArchName[256]` at byte offset 1160.
+            #[repr(C, align(8))]
+            struct PropBuf([u8; 1472]);
+            let mut buf = PropBuf([0u8; 1472]);
+            if f(buf.0.as_mut_ptr() as *mut c_void, dev).ok().is_err() {
+                return None;
+            }
+            parse_gcn_arch_name(&buf.0[1160..1160 + 256])
+        }
+    }
+
+    /// Query the lowercase PCI bus ID string (`"0000:c4:00.0"`) for `ordinal`.
+    pub fn device_pci_bus_id(&self, ordinal: i32) -> Option<String> {
+        let f = self.hip_device_get_pci_bus_id?;
+        let mut buf = [0u8; 64];
+        let rc = unsafe { f(buf.as_mut_ptr() as *mut c_char, buf.len() as c_int, ordinal) };
+        if rc.ok().is_err() {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let raw = std::str::from_utf8(&buf[..end]).ok()?;
+        let norm = rlx_ir::vram_sysfs::normalize_pci_bdf(raw);
+        (!norm.is_empty()).then_some(norm)
+    }
+
+    /// Query `(free_bytes, total_bytes)` from `hipMemGetInfo`.
+    pub fn mem_get_info(&self) -> Option<(usize, usize)> {
+        let f = self.hip_mem_get_info?;
+        let mut free: c_size_t = 0;
+        let mut total: c_size_t = 0;
+        let rc = unsafe { f(&mut free, &mut total) };
+        rc.ok().ok().map(|()| (free, total))
     }
 
     /// Compile a kernel source string to a `.hsaco` binary blob.
@@ -489,17 +698,30 @@ fn gfx_from_hsa_override(v: &str) -> Option<String> {
     Some(format!("gfx{maj}{min}{step:x}"))
 }
 
-/// Physical device arch, detected once via the ROCm CLI tools and cached.
+static LOADED_RUNTIME: OnceLock<Arc<HipRuntime>> = OnceLock::new();
+
+fn parse_gcn_arch_name(field: &[u8]) -> Option<String> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    let raw = std::str::from_utf8(&field[..end]).ok()?.trim();
+    let base = raw.split(':').next().unwrap_or(raw).trim();
+    if base.starts_with("gfx") && base != "gfx000" {
+        Some(base.to_string())
+    } else {
+        None
+    }
+}
+
+/// Physical device arch, detected once via `hipGetDevicePropertiesR0600` (falling back
+/// to the ROCm CLI tools only when the R0600 property query is unavailable) and cached.
 fn detected_rocm_arch() -> &'static Option<String> {
     static ARCH: OnceLock<Option<String>> = OnceLock::new();
     ARCH.get_or_init(|| {
-        // `rocm_agent_enumerator` / `rocminfo` list EVERY GPU agent, in physical
-        // device order and NOT filtered by `HIP_VISIBLE_DEVICES` (that's a
-        // HIP-runtime concept; these are HSA tools). On a multi-GPU box with
-        // mixed archs we must select the arch of the device THIS process
-        // actually targets — otherwise e.g. a gfx908 code object is force-built
-        // (`--offload-arch=gfx908`) and fails to load on a gfx1103 device
-        // (hipModuleLoadData → hipError 209).
+        if let Some(rt) = LOADED_RUNTIME.get().cloned().or_else(HipRuntime::load)
+            && let Some(arch) = rt.device_gcn_arch_name()
+        {
+            return Some(arch);
+        }
+        // Fallback for ROCm < 6.0 or hosts where libamdhip64 lacks R0600 properties.
         let pick = |s: &str| -> Option<String> {
             let archs = all_gfx_tokens(s);
             let idx = visible_device_index().min(archs.len().saturating_sub(1));
@@ -562,22 +784,35 @@ pub struct HipBuffer<T> {
 }
 
 impl<T> HipBuffer<T> {
-    pub fn alloc_zeros(rt: &Arc<HipRuntime>, len: usize) -> Result<Self, HipError> {
+    pub fn alloc_uninit(rt: &Arc<HipRuntime>, len: usize) -> Result<Self, HipError> {
         unsafe {
             let mut ptr: HipDeviceptr = 0;
             let bytes = len * std::mem::size_of::<T>();
             (rt.hip_mem_alloc)(&mut ptr, bytes).ok()?;
-            // Zero via host->device of a zero-filled buffer (cheap +
-            // matches rlx-cuda's `alloc_zeros` semantics). hipMemset
-            // would be cleaner; saving it for a follow-up.
-            let zeros = vec![0u8; bytes];
-            (rt.hip_memcpy_htod)(ptr, zeros.as_ptr() as *const c_void, bytes).ok()?;
             Ok(Self {
                 rt: rt.clone(),
                 ptr,
                 len,
                 _marker: std::marker::PhantomData,
             })
+        }
+    }
+
+    pub fn alloc_zeros(rt: &Arc<HipRuntime>, len: usize) -> Result<Self, HipError> {
+        let buf = Self::alloc_uninit(rt, len)?;
+        let bytes = len * std::mem::size_of::<T>();
+        rt.memset_zero(buf.ptr, bytes)?;
+        Ok(buf)
+    }
+
+    /// Wrap an externally managed VMM pointer as a `HipBuffer<T>`.
+    /// Caller must prevent `Drop` from calling `hipFree` (e.g. `ManuallyDrop` + `forget`).
+    pub unsafe fn from_raw_vmem(rt: Arc<HipRuntime>, ptr: HipDeviceptr, len: usize) -> Self {
+        Self {
+            rt,
+            ptr,
+            len,
+            _marker: std::marker::PhantomData,
         }
     }
 
@@ -735,6 +970,33 @@ impl HipKernel {
                 ptr::null_mut(),
             )
             .ok()
+        }
+    }
+}
+
+#[cfg(test)]
+mod arch_probe_tests {
+    use super::*;
+
+    #[test]
+    fn parses_gcn_arch_name_with_and_without_features() {
+        assert_eq!(
+            parse_gcn_arch_name(b"gfx1201\0\0").as_deref(),
+            Some("gfx1201")
+        );
+        assert_eq!(
+            parse_gcn_arch_name(b"gfx942:sramecc+:xnack-\0").as_deref(),
+            Some("gfx942")
+        );
+        assert_eq!(parse_gcn_arch_name(b"gfx000\0"), None);
+        assert_eq!(parse_gcn_arch_name(b"\0"), None);
+    }
+
+    #[test]
+    fn rocm_target_arch_honors_env_override_and_detects_without_spawn() {
+        let _g = rlx_ir::env::scoped("RLX_ROCM_ARCH", "gfx942");
+        if proven_arch().is_none() {
+            assert_eq!(rocm_target_arch().as_deref(), Some("gfx942"));
         }
     }
 }

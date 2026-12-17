@@ -52,11 +52,13 @@
 /// declares it: pass a stable label per model (a weights path works well).
 ///
 /// No-op unless a backend that supports sharing is compiled in. Today that is
-/// CUDA, additionally gated behind `RLX_CUDA_SHARED_PARAMS=1`.
+/// CUDA (`RLX_CUDA_SHARED_PARAMS=1`) and ROCm (`RLX_ROCM_SHARED_PARAMS=1`).
 pub fn set_param_sharing_scope(label: &str) {
     #[cfg(feature = "cuda")]
     rlx_cuda::vmem::set_scope_from_label(label);
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(feature = "rocm")]
+    rlx_rocm::vmem::set_scope_from_label(label);
+    #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     let _ = label;
 }
 
@@ -134,6 +136,12 @@ pub fn with_param_sharing_scope<R>(label: &str, f: impl FnOnce() -> R) -> R {
             rlx_metal::shared_weights::set_scope(Some(label.to_string()));
             before
         });
+    #[cfg(feature = "rocm")]
+    let rocm_before = {
+        let before = rlx_rocm::vmem::scope();
+        rlx_rocm::vmem::set_scope_from_label(label);
+        before
+    };
     #[cfg(feature = "cuda")]
     let out = {
         let before = rlx_cuda::vmem::scope();
@@ -147,6 +155,8 @@ pub fn with_param_sharing_scope<R>(label: &str, f: impl FnOnce() -> R) -> R {
         let _ = label;
         f()
     };
+    #[cfg(feature = "rocm")]
+    rlx_rocm::vmem::set_scope(rocm_before);
     #[cfg(all(feature = "metal", target_vendor = "apple", not(target_os = "watchos")))]
     if let Some(before) = metal_before {
         rlx_metal::shared_weights::set_scope(before);

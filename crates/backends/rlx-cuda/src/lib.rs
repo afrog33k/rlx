@@ -57,12 +57,15 @@ pub mod eigh_native;
 pub mod gdn_host {
     pub use super::host_ops::run_gated_delta_net;
 }
+pub mod fused_ops_hook;
 pub mod gguf_gpu;
 pub mod gguf_host;
+pub mod gqa_attn_hook;
 pub mod host_misc;
 pub mod host_ops;
 pub mod host_stage;
 pub mod host_staging;
+pub mod kreg_hook;
 pub mod im2col_host {
     pub use super::host_ops::run_im2col;
 }
@@ -110,6 +113,7 @@ pub mod sam_ops_host;
 pub mod scan_host;
 pub mod spd;
 pub mod spd_host;
+pub mod strided_view;
 pub mod splat_host {
     pub use super::host_ops::{
         run_gaussian_splat_prepare, run_gaussian_splat_rasterize, run_gaussian_splat_render,

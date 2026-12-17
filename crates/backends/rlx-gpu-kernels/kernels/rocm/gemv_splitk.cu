@@ -70,3 +70,38 @@ extern "C" __global__ void gemv_splitk(
         if (i < m) atomicAdd(&arena[cb + i * n + col], acc[i]);
     }
 }
+
+// Single-launch zero-atomic FP32 GEMV for m == 1, batch == 1 (B is [k, n] row-major).
+// Grid: (ceil(n / 32), 1, 1), Block: (256, 1, 1) = 8 k-workers x 32 coalesced columns.
+extern "C" __global__ void gemv_m1_f32(
+    float* arena,
+    unsigned int k,
+    unsigned int n,
+    unsigned int a_off,
+    unsigned int b_off,
+    unsigned int c_off
+) {
+    unsigned int col_in_tile = threadIdx.x & 31u;
+    unsigned int kw = threadIdx.x >> 5u;
+    unsigned int col = blockIdx.x * 32u + col_in_tile;
+
+    __shared__ float smem[8][32];
+    float acc = 0.0f;
+    if (col < n) {
+        const float* a_ptr = arena + a_off;
+        const float* b_ptr = arena + b_off + col;
+        for (unsigned int kk = kw; kk < k; kk += 8u) {
+            acc = fmaf(a_ptr[kk], b_ptr[(unsigned long long)kk * (unsigned long long)n], acc);
+        }
+    }
+    smem[kw][col_in_tile] = acc;
+    __syncthreads();
+
+    if (kw == 0u && col < n) {
+        float sum = smem[0][col_in_tile] + smem[1][col_in_tile]
+                  + smem[2][col_in_tile] + smem[3][col_in_tile]
+                  + smem[4][col_in_tile] + smem[5][col_in_tile]
+                  + smem[6][col_in_tile] + smem[7][col_in_tile];
+        arena[c_off + col] = sum;
+    }
+}

@@ -596,11 +596,33 @@ fn infer_output_shape_inner(
             }
         }
 
+        Op::GatedDeltaNet {
+            state_size,
+            carry_state,
+            ..
+        } => {
+            let q = in_shape(0);
+            let packed = if *carry_state {
+                q.num_elements().and_then(|out_elems| {
+                    out_elems
+                        .checked_mul(*state_size)
+                        .and_then(|c| out_elems.checked_add(c))
+                })
+            } else {
+                None
+            };
+            match packed {
+                Some(n) if node.shape.rank() == 1 && node.shape.num_elements() == Some(n) => {
+                    Some(shape::Shape::new(&[n], q.dtype()))
+                }
+                _ => Some(shape::unary_shape(q)),
+            }
+        }
+
         Op::DotGeneral { .. }
         | Op::If { .. }
         | Op::While { .. }
         | Op::SelectiveScan { .. }
-        | Op::GatedDeltaNet { .. }
         | Op::Mamba2 { .. }
         | Op::FusedAttentionBlock { .. }
         | Op::FusedTransformerLayer { .. } => Some(shape::unary_shape(in_shape(0))),

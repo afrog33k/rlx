@@ -165,6 +165,77 @@ pub fn run_im2col(
     );
 }
 
+fn parse_llada2_gate_attrs(attrs: &[u8]) -> (u32, u32, u32, f32, u32) {
+    if attrs.len() >= 20 {
+        let n_group = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+        let topk_group = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+        let top_k = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+        let routed_scaling = f32::from_le_bytes(attrs[12..16].try_into().unwrap());
+        let num_experts = u32::from_le_bytes(attrs[16..20].try_into().unwrap());
+        (n_group, topk_group, top_k, routed_scaling, num_experts)
+    } else {
+        (8, 4, 8, 2.5, 256)
+    }
+}
+
+pub fn llada2_gate_gpu_supported(attrs: &[u8]) -> bool {
+    if rlx_ir::env::flag("RLX_CUDA_LLADA_GATE_HOST") {
+        return false;
+    }
+    let (n_group, topk_group, top_k, _, num_experts) = parse_llada2_gate_attrs(attrs);
+    (1..=512).contains(&num_experts)
+        && n_group >= 1
+        && num_experts.is_multiple_of(n_group)
+        && (1..=n_group).contains(&topk_group)
+        && (1..=64).contains(&top_k)
+        && top_k <= num_experts
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_llada2_group_limited_gate_gpu(
+    ctx: &Arc<cudarc::driver::CudaContext>,
+    stream: &Arc<CudaStream>,
+    buffer: &mut CudaSlice<f32>,
+    sig_f32_off: usize,
+    route_f32_off: usize,
+    out_f32_off: usize,
+    n_elems: usize,
+    attrs: &[u8],
+) {
+    use cudarc::driver::{LaunchConfig, PushKernelArg};
+    let (n_group, topk_group, top_k, routed_scaling, num_experts) = parse_llada2_gate_attrs(attrs);
+    let rows = (n_elems / (num_experts as usize).max(1)) as u32;
+    if rows == 0 {
+        return;
+    }
+    let kernel = crate::kernels::llada2_group_limited_gate_kernel(ctx);
+    let cfg = LaunchConfig {
+        grid_dim: (rows, 1, 1),
+        block_dim: (32, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let sig_u = sig_f32_off as u64;
+    let route_u = route_f32_off as u64;
+    let out_u = out_f32_off as u64;
+    let mut launcher = stream.launch_builder(&kernel.function);
+    launcher
+        .arg(&mut *buffer)
+        .arg(&sig_u)
+        .arg(&route_u)
+        .arg(&out_u)
+        .arg(&rows)
+        .arg(&num_experts)
+        .arg(&n_group)
+        .arg(&topk_group)
+        .arg(&top_k)
+        .arg(&routed_scaling);
+    unsafe {
+        launcher
+            .launch(cfg)
+            .expect("rlx-cuda: llada2_group_limited_gate launch failed");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_llada2_group_limited_gate(
     stream: &Arc<CudaStream>,

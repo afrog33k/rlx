@@ -268,16 +268,22 @@ pub fn set_scope_from_label(label: &str) {
     set_scope(h | 1); // never 0 — that means "no sharing"
 }
 
-/// One executable's address space: `[ shared params | private activations ]`.
+/// One executable's address space: `[ shared params | private activations ]`
+/// (or `[ private activations | shared params ]` when `params_high` is set).
 ///
 /// Unmaps and frees the reservation on drop. The shared blocks' pages outlive
 /// this because the region still holds their handles.
 pub struct VirtualArena {
     va: cu::CUdeviceptr,
     total: usize,
-    /// Byte offset at which activations begin (== region `committed` at
-    /// creation).
+    /// Byte offset at which private activations begin (`snap.committed` when
+    /// params sit first; `0` when `params_high` puts activations first).
     pub act_base: usize,
+    /// Byte offset at which shared params begin (`0` when params sit first;
+    /// `act_bytes` when `params_high` places shared GGUF weights after them).
+    pub param_base: usize,
+    /// Rounded byte length of the private activation region.
+    pub act_bytes: usize,
 }
 
 impl VirtualArena {
@@ -286,31 +292,56 @@ impl VirtualArena {
         snap: &RegionSnapshot,
         act_bytes: usize,
     ) -> Result<Self, cu::CUresult> {
+        Self::build(device, snap, act_bytes, false)
+    }
+
+    /// Map private activations at `[0..act_bytes]` (`< 16 GiB`) and shared
+    /// `u64`-addressed params after them at `[act_bytes..total]`.
+    pub fn new_params_high(
+        device: cu::CUdevice,
+        snap: &RegionSnapshot,
+        act_bytes: usize,
+    ) -> Result<Self, cu::CUresult> {
+        Self::build(device, snap, act_bytes, true)
+    }
+
+    fn build(
+        device: cu::CUdevice,
+        snap: &RegionSnapshot,
+        act_bytes: usize,
+        params_high: bool,
+    ) -> Result<Self, cu::CUresult> {
         let gran = granularity(device)?;
         let act_bytes = round_up(act_bytes.max(1), gran);
         let total = snap.committed + act_bytes;
+        let act_base = if params_high { 0 } else { snap.committed };
+        let param_base = if params_high { act_bytes } else { 0 };
 
         let mut va: cu::CUdeviceptr = 0;
         let r = unsafe { cu::cuMemAddressReserve(&mut va, total, gran, 0, 0) };
         if r != cu::CUresult::CUDA_SUCCESS {
             return Err(r);
         }
-        let unwind = |e: cu::CUresult, mapped: usize| {
+        let unwind = |e: cu::CUresult, mapped_blocks: usize, mapped_act: bool| {
             unsafe {
-                if mapped > 0 {
-                    cu::cuMemUnmap(va, mapped);
+                if mapped_act {
+                    cu::cuMemUnmap(va + act_base as cu::CUdeviceptr, act_bytes);
+                }
+                if mapped_blocks > 0 {
+                    cu::cuMemUnmap(va + param_base as cu::CUdeviceptr, mapped_blocks);
                 }
                 cu::cuMemAddressFree(va, total);
             }
             e
         };
 
-        // Shared param blocks at the front, in region order.
+        // Shared param blocks mapped at `param_base + off` in region order.
         let mut mapped = 0usize;
         for (off, handle, bytes) in &snap.blocks {
-            let r = unsafe { cu::cuMemMap(va + *off as cu::CUdeviceptr, *bytes, 0, *handle, 0) };
+            let dst = va + (param_base + *off) as cu::CUdeviceptr;
+            let r = unsafe { cu::cuMemMap(dst, *bytes, 0, *handle, 0) };
             if r != cu::CUresult::CUDA_SUCCESS {
-                return Err(unwind(r, mapped));
+                return Err(unwind(r, mapped, false));
             }
             mapped = off + bytes;
         }
@@ -319,11 +350,11 @@ impl VirtualArena {
         // released here so the pages die with the unmap in `drop`.
         let act = match PhysMem::new(device, act_bytes, gran) {
             Ok(p) => p,
-            Err(e) => return Err(unwind(e, mapped)),
+            Err(e) => return Err(unwind(e, mapped, false)),
         };
         let r = unsafe {
             cu::cuMemMap(
-                va + snap.committed as cu::CUdeviceptr,
+                va + act_base as cu::CUdeviceptr,
                 act_bytes,
                 0,
                 act.handle,
@@ -331,7 +362,7 @@ impl VirtualArena {
             )
         };
         if r != cu::CUresult::CUDA_SUCCESS {
-            return Err(unwind(r, mapped));
+            return Err(unwind(r, mapped, false));
         }
         drop(act);
 
@@ -341,13 +372,15 @@ impl VirtualArena {
         access.flags = cu::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
         let r = unsafe { cu::cuMemSetAccess(va, total, &access, 1) };
         if r != cu::CUresult::CUDA_SUCCESS {
-            return Err(unwind(r, total));
+            return Err(unwind(r, mapped, true));
         }
 
         Ok(Self {
             va,
             total,
-            act_base: snap.committed,
+            act_base,
+            param_base,
+            act_bytes,
         })
     }
 

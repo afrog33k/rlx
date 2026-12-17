@@ -7,7 +7,8 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use crate::mtl::{CompileOptions, DeviceRef, Library};
 
@@ -40,11 +41,26 @@ fn cache_paths(msl: &str) -> (PathBuf, PathBuf) {
     )
 }
 
+fn has_xcrun_metal() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| {
+        Command::new("xcrun")
+            .args(["-sdk", "macosx", "--find", "metal"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
 /// `xcrun metal SRC -o OUT`. No `-c`: that stops at an AIR object, which
 /// `newLibraryWithFile` rejects, so every start used to miss this cache, run
 /// the compiler again, and then compile the source in-process as well (~4 s
 /// of every Metal process start, the cache costing more than it saved).
 fn compile_msl_file_to_metallib(src: &Path, out: &Path) -> bool {
+    if !has_xcrun_metal() {
+        return false;
+    }
     Command::new("xcrun")
         .args([
             "-sdk",
@@ -54,6 +70,8 @@ fn compile_msl_file_to_metallib(src: &Path, out: &Path) -> bool {
             "-o",
             out.to_str().unwrap_or_default(),
         ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .ok()
         .is_some_and(|s| s.success())

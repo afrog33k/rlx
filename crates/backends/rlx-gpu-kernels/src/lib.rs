@@ -313,6 +313,12 @@ pub const INDEXING_ND_CU: &str = include_str!("../kernels/indexing_nd.cu");
 pub const DEQUANT_MATMUL_CU: &str = include_str!("../kernels/dequant_matmul.cu");
 pub const DEQUANT_GGUF_CU: &str = include_str!("../kernels/dequant_gguf.cu");
 pub const DEQUANT_MATMUL_GGUF_CU: &str = include_str!("../kernels/dequant_matmul_gguf.cu");
+pub const DEQUANT_GROUPED_MMA_GGUF_CU: &str =
+    include_str!("../kernels/dequant_grouped_mma_gguf.cu");
+pub const FUSED_INKLING2_CU: &str = include_str!("../kernels/fused_inkling2.cu");
+pub const LLADA2_GATE_CU: &str = include_str!("../kernels/llada2_gate.cu");
+pub const QWEN4_FUSED_CU: &str = include_str!("../kernels/qwen4_fused.cu");
+pub const QWEN4_QSA_LONGCTX_CU: &str = include_str!("../kernels/qwen4_qsa_longctx.cu");
 /// MLX affine / mxfp4 / mxfp8 fused dequant-matmul (`[n,k]` pack along K).
 pub const DEQUANT_MATMUL_MLX_CU: &str = include_str!("../kernels/dequant_matmul_mlx.cu");
 pub const SAMPLE_CU: &str = include_str!("../kernels/sample.cu");
@@ -563,6 +569,9 @@ pub mod rocm {
     /// Skinny-m split-K GEMV — better fallback than the tiled GEMM when a vendor
     /// BLAS is unavailable and m is small (decode under-occupies the CU array).
     pub const GEMV_SPLITK_CU: &str = include_str!("../kernels/rocm/gemv_splitk.cu");
+    /// Fused NVFP4 grouped GEMV over GGUF expert banks (one routed row = one expert).
+    pub const NVFP4_GGUF_GROUPED_CU: &str =
+        include_str!("../kernels/rocm/nvfp4_gguf_grouped_gemv.cu");
 }
 
 /// Replace `//…` and `/*…*/` with spaces, preserving byte offsets is not
@@ -772,6 +781,34 @@ mod param_count_tests {
             Some(31)
         );
         assert!(declared_param_count(super::ATTENTION_CU, "attention").is_some());
+        assert_eq!(
+            declared_param_count(super::QWEN4_QSA_LONGCTX_CU, "qwen4_qsa_pool_blocks"),
+            Some(16)
+        );
+        assert_eq!(
+            declared_param_count(super::QWEN4_QSA_LONGCTX_CU, "qwen4_qsa_score_blocks"),
+            Some(13)
+        );
+        assert_eq!(
+            declared_param_count(super::QWEN4_QSA_LONGCTX_CU, "qwen4_qsa_select_topk"),
+            Some(10)
+        );
+        assert_eq!(
+            declared_param_count(super::QWEN4_QSA_LONGCTX_CU, "qwen4_qsa_commit_tail"),
+            Some(8)
+        );
+        assert_eq!(
+            declared_param_count(super::QWEN4_QSA_LONGCTX_CU, "qwen4_kv_quantize_q8"),
+            Some(8)
+        );
+        assert_eq!(
+            declared_param_count(super::QWEN4_QSA_LONGCTX_CU, "qwen4_kv_attend_q8_warp"),
+            Some(20)
+        );
+        assert_eq!(
+            declared_param_count(super::QWEN4_QSA_LONGCTX_CU, "qwen4_kv_attend_q8_split"),
+            Some(20)
+        );
     }
 
     #[test]

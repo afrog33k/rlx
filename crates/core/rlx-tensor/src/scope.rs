@@ -161,6 +161,21 @@ impl GraphScope {
         Tensor::new(self.handle.clone(), id)
     }
 
+    /// Emit a registered `Op::Custom` node with an explicit output shape.
+    pub fn custom_op_packed(
+        &mut self,
+        name: impl Into<String>,
+        attrs: Vec<u8>,
+        inputs: &[&Tensor],
+        out_shape: Shape,
+    ) -> Tensor {
+        let ids: Vec<NodeId> = inputs.iter().map(|t| t.id).collect();
+        let id = self
+            .handle
+            .with_graph(|g| g.custom_op_packed(name, attrs, ids, out_shape));
+        Tensor::new(self.handle.clone(), id)
+    }
+
     pub fn set_outputs(&mut self, outputs: impl IntoIterator<Item = impl Into<NodeId>>) {
         let ids: Vec<NodeId> = outputs.into_iter().map(Into::into).collect();
         self.handle.with_graph(|g| g.set_outputs(ids));

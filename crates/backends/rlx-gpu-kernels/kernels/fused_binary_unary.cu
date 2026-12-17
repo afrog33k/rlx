@@ -25,8 +25,11 @@ extern "C" __global__ void fused_binary_unary(
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
 
-    float a = arena[a_off + i];
-    float b = arena[b_off + i];
+    // f32 *element* offsets, summed in `size_t`: the 16 GiB ceiling the
+    // planner proves (`u32_reach_ok`) already bounds them, and a 64-bit sum
+    // means no intermediate can wrap even if a caller ever widens the fields.
+    float a = arena[(size_t)a_off + i];
+    float b = arena[(size_t)b_off + i];
     float v;
     switch (bin_op) {
         case 0: v = a + b; break;
@@ -80,5 +83,5 @@ extern "C" __global__ void fused_binary_unary(
         }
     }
 
-    arena[out_off + i] = v;
+    arena[(size_t)out_off + i] = v;
 }

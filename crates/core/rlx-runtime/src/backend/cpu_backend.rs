@@ -1306,23 +1306,30 @@ impl ExecutableGraph for CpuExecutable {
             }
             thunk::execute_thunks(&self.schedule, self.arena.raw_buf_mut());
         } else {
-            // Mixed-dtype path: dtypes that survive untouched
-            // through the f32-aliased arena (F64, I32, I64, U32)
-            // go in as bytes; F32 routes through widen-to-f32 + run.
+            // Ensure compile-time constants are resident and scratch slots are zeroed.
+            self.restore_arena_baseline();
+            // Mixed-dtype path: dtypes whose arena storage matches the caller's
+            // byte layout go in as a direct memcpy; other boundary dtypes route
+            // through widen-to-f32 + write_input.
             let mut f32_owned: Vec<(String, Vec<f32>)> = Vec::new();
             for (name, data, dt) in inputs {
                 let direct = matches!(
                     *dt,
                     DType::F64 | DType::I32 | DType::I64 | DType::U32 | DType::C64 | DType::C128
-                );
+                ) || ((*dt == DType::I8 || *dt == DType::F32)
+                    && self.input_ids.get(*name).is_some_and(|&id| {
+                        self.arena.has_buffer(id) && self.storage_dtype(id) == *dt
+                    }));
                 if direct {
                     if let Some(&id) = self.input_ids.get(*name) {
                         if !self.arena.has_buffer(id) {
                             continue;
                         }
                         let off = self.arena.byte_offset(id);
+                        let cap_bytes = self.arena.byte_size(id);
+                        let n = data.len().min(cap_bytes);
                         let buf = self.arena.raw_buf_mut();
-                        buf[off..off + data.len()].copy_from_slice(data);
+                        buf[off..off + n].copy_from_slice(&data[..n]);
                     }
                 } else {
                     let v = super::widen_bytes_to_f32(data, *dt);

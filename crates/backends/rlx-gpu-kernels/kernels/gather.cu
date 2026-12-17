@@ -5,6 +5,13 @@
 // Embedding-style gather along the leading axis.
 //   input  [vocab, dim], indices [n_idx]  →  output [n_idx, dim]
 
+// Four output elements a thread. The old form ran one scalar element per thread and paid an
+// integer division and modulo on every one of them — 67.8 ms for a single `pp512` embedding
+// gather (deterministic decode of the arena is the same); a row that is 4-aligned is moved as
+// one `float4`, which is also what makes the loads and stores coalesced across a warp.
+//
+// The host launches `ceil(n_out / 4)` threads whatever the shape, so an unaligned row keeps
+// the scalar form, four elements a thread, and the grid arithmetic is one rule.
 extern "C" __global__ void gather(
     float* arena,
     unsigned int n_out,
@@ -15,14 +22,32 @@ extern "C" __global__ void gather(
     unsigned int idx_off,
     unsigned int out_off
 ) {
-    unsigned int o = blockIdx.x * blockDim.x + threadIdx.x;
-    if (o >= n_out) return;
-    unsigned int d = o % dim;
-    unsigned int i = o / dim;
-    float idx_f = arena[idx_off + i];
-    unsigned int idx_u = (unsigned int)fmaxf(idx_f, 0.0f);
-    if (idx_u >= vocab) idx_u = vocab - 1;
-    arena[out_off + o] = arena[in_off + idx_u * dim + d];
+    const unsigned int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4u;
+    if (base >= n_out) return;
+    const bool vec = (dim & 3u) == 0u && (in_off & 3u) == 0u && (out_off & 3u) == 0u;
+    if (vec) {
+        // `n_out == n_idx * dim` and `dim % 4 == 0`, so a 4-group never straddles two rows
+        // and `base % dim` is a multiple of 4: the row copy is one aligned `float4`.
+        const unsigned int i = base / dim;
+        const unsigned int d = base % dim;
+        const float idx_f = arena[idx_off + i];
+        unsigned int idx_u = (unsigned int)fmaxf(idx_f, 0.0f);
+        if (idx_u >= vocab) idx_u = vocab - 1;
+        const float4 v = *reinterpret_cast<const float4*>(arena + in_off + idx_u * dim + d);
+        *reinterpret_cast<float4*>(arena + out_off + base) = v;
+        return;
+    }
+    #pragma unroll
+    for (unsigned int q = 0; q < 4u; ++q) {
+        const unsigned int o = base + q;
+        if (o >= n_out) return;
+        const unsigned int d = o % dim;
+        const unsigned int i = o / dim;
+        const float idx_f = arena[idx_off + i];
+        unsigned int idx_u = (unsigned int)fmaxf(idx_f, 0.0f);
+        if (idx_u >= vocab) idx_u = vocab - 1;
+        arena[out_off + o] = arena[in_off + idx_u * dim + d];
+    }
 }
 
 // Row `r` of a table stored as up to eight row segments (an axis-0 concat

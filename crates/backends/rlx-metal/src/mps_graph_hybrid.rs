@@ -153,6 +153,9 @@ pub fn build_hybrid_plan(
     // graph containing one goes entirely down the bit-exact native-thunk path
     // until the boundary handoff itself is fixed. (Correctness over the MPSGraph
     // fusion speedup; the native op was already a thunk regardless.)
+    if crate::qwen4_prep::graph_has_icb_native_gdn(graph) {
+        return None;
+    }
     if graph.nodes().iter().any(|n| {
         matches!(
             n.op,

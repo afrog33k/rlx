@@ -39,7 +39,16 @@ type NvmlDevice = *mut c_void;
 type FnInit = unsafe extern "C" fn() -> c_int; // nvmlInit_v2
 type FnCount = unsafe extern "C" fn(*mut c_uint) -> c_int; // nvmlDeviceGetCount_v2
 type FnHandle = unsafe extern "C" fn(c_uint, *mut NvmlDevice) -> c_int; // nvmlDeviceGetHandleByIndex_v2
+type FnHandlePci = unsafe extern "C" fn(*const c_char, *mut NvmlDevice) -> c_int; // nvmlDeviceGetHandleByPciBusId_v2
 type FnName = unsafe extern "C" fn(NvmlDevice, *mut c_char, c_uint) -> c_int; // nvmlDeviceGetName
+
+#[repr(C)]
+struct NvmlMemory {
+    total: u64,
+    free: u64,
+    used: u64,
+}
+type FnMemoryInfo = unsafe extern "C" fn(NvmlDevice, *mut NvmlMemory) -> c_int; // nvmlDeviceGetMemoryInfo
 type FnTemp = unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> c_int; // nvmlDeviceGetTemperature
 type FnPower = unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> c_int; // nvmlDeviceGetPowerUsage
 type FnPowerLimit = unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> c_int; // nvmlDeviceGetEnforcedPowerLimit
@@ -81,6 +90,8 @@ pub struct NvmlRuntime {
     _lib: Library,
     count: FnCount,
     handle: FnHandle,
+    handle_pci: Option<FnHandlePci>,
+    memory_info: Option<FnMemoryInfo>,
     temp: FnTemp,
     power: FnPower,
     name: Option<FnName>,
@@ -127,6 +138,8 @@ impl NvmlRuntime {
             let rt = NvmlRuntime {
                 count: req!(b"nvmlDeviceGetCount_v2", FnCount),
                 handle: req!(b"nvmlDeviceGetHandleByIndex_v2", FnHandle),
+                handle_pci: opt!(b"nvmlDeviceGetHandleByPciBusId_v2", FnHandlePci),
+                memory_info: opt!(b"nvmlDeviceGetMemoryInfo", FnMemoryInfo),
                 temp: req!(b"nvmlDeviceGetTemperature", FnTemp),
                 power: req!(b"nvmlDeviceGetPowerUsage", FnPower),
                 name: opt!(b"nvmlDeviceGetName", FnName),
@@ -353,6 +366,31 @@ pub fn reset_fan(index: u32) -> Result<(), i32> {
             rc => Err(rc),
         }
     })
+}
+
+/// Read `(free_bytes, total_bytes)` for the GPU identified by `pci_bus_id`
+/// (e.g. `"0000:c1:00.0"`). Returns `None` when NVML or the query is absent.
+pub fn memory_info_by_pci_bus_id(pci_bus_id: &str) -> Option<(u64, u64)> {
+    let rt = runtime()?;
+    let handle_pci = rt.handle_pci?;
+    let mem_info = rt.memory_info?;
+    let c_bdf = std::ffi::CString::new(pci_bus_id.trim()).ok()?;
+    unsafe {
+        let mut dev: NvmlDevice = std::ptr::null_mut();
+        if handle_pci(c_bdf.as_ptr(), &mut dev) != 0 {
+            return None;
+        }
+        let mut mem = NvmlMemory {
+            total: 0,
+            free: 0,
+            used: 0,
+        };
+        if mem_info(dev, &mut mem) == 0 && mem.total > 0 {
+            Some((mem.free, mem.total))
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]

@@ -848,3 +848,98 @@ fn dequant_matmul_gguf_q8_0_gemv_matches_reference_and_one_row() {
         );
     }
 }
+
+#[test]
+fn gated_delta_net_packed_checkpoints_match_sequential_runs_bit_exact() {
+    if rlx_ir::env::skip_unless_device("rocm", true, rlx_rocm::is_available()) {
+        return;
+    }
+    let (b, seq, h, n) = (1usize, 4usize, 2usize, 16usize);
+    let qkv_step = h * n;
+    let gb_step = h;
+    let state_elems = b * h * n * n;
+    let out_elems = b * seq * qkv_step;
+    let ckpt_elems = seq * state_elems;
+
+    let q: Vec<f32> = (0..out_elems).map(|i| ((i % 29) as f32 - 14.0) * 0.03).collect();
+    let k: Vec<f32> = (0..out_elems).map(|i| ((i % 23) as f32 - 11.0) * 0.04).collect();
+    let v: Vec<f32> = (0..out_elems).map(|i| ((i % 31) as f32 - 15.0) * 0.025).collect();
+    let g: Vec<f32> = (0..b * seq * gb_step).map(|i| -0.05 - (i % 7) as f32 * 0.02).collect();
+    let beta: Vec<f32> = (0..b * seq * gb_step).map(|i| 0.2 + (i % 5) as f32 * 0.1).collect();
+    let state0: Vec<f32> = (0..state_elems).map(|i| ((i % 19) as f32 - 9.0) * 0.01).collect();
+
+    let mut g_ref = Graph::new("gdn_ref_1");
+    let rq = g_ref.input("q", Shape::new(&[b, 1, h, n], DType::F32));
+    let rk = g_ref.input("k", Shape::new(&[b, 1, h, n], DType::F32));
+    let rv = g_ref.input("v", Shape::new(&[b, 1, h, n], DType::F32));
+    let rg = g_ref.input("g", Shape::new(&[b, 1, h], DType::F32));
+    let rb = g_ref.input("beta", Shape::new(&[b, 1, h], DType::F32));
+    let rs = g_ref.input("state", Shape::new(&[b, h, n, n], DType::F32));
+    let ry = g_ref.add_node(
+        rlx_ir::Op::GatedDeltaNet {
+            state_size: n,
+            carry_state: true,
+            gate_per_channel: false,
+        },
+        vec![rq, rk, rv, rg, rb, rs],
+        Shape::new(&[b, 1, h, n], DType::F32),
+    );
+    g_ref.set_outputs(vec![ry, rs]);
+    let mut exe_ref = RocmExecutable::compile(g_ref);
+
+    let mut ref_out = Vec::with_capacity(out_elems);
+    let mut ref_states = Vec::with_capacity(seq);
+    let mut cur_state = state0.clone();
+    for t in 0..seq {
+        let outs = exe_ref.run(&[
+            ("q", &q[t * qkv_step..(t + 1) * qkv_step]),
+            ("k", &k[t * qkv_step..(t + 1) * qkv_step]),
+            ("v", &v[t * qkv_step..(t + 1) * qkv_step]),
+            ("g", &g[t * gb_step..(t + 1) * gb_step]),
+            ("beta", &beta[t * gb_step..(t + 1) * gb_step]),
+            ("state", &cur_state),
+        ]);
+        ref_out.extend_from_slice(&outs[0]);
+        cur_state = outs[1].clone();
+        ref_states.push(cur_state.clone());
+    }
+
+    let mut g_ckpt = Graph::new("gdn_ckpt_4");
+    let cq = g_ckpt.input("q", Shape::new(&[b, seq, h, n], DType::F32));
+    let ck = g_ckpt.input("k", Shape::new(&[b, seq, h, n], DType::F32));
+    let cv = g_ckpt.input("v", Shape::new(&[b, seq, h, n], DType::F32));
+    let cg = g_ckpt.input("g", Shape::new(&[b, seq, h], DType::F32));
+    let cb = g_ckpt.input("beta", Shape::new(&[b, seq, h], DType::F32));
+    let cs = g_ckpt.input("state", Shape::new(&[b, h, n, n], DType::F32));
+    let cpacked = g_ckpt.add_node(
+        rlx_ir::Op::GatedDeltaNet {
+            state_size: n,
+            carry_state: true,
+            gate_per_channel: false,
+        },
+        vec![cq, ck, cv, cg, cb, cs],
+        Shape::new(&[out_elems + ckpt_elems], DType::F32),
+    );
+    g_ckpt.set_outputs(vec![cpacked, cs]);
+    let mut exe_ckpt = RocmExecutable::compile(g_ckpt);
+    let outs = exe_ckpt.run(&[
+        ("q", &q),
+        ("k", &k),
+        ("v", &v),
+        ("g", &g),
+        ("beta", &beta),
+        ("state", &state0),
+    ]);
+
+    let bits = |s: &[f32]| s.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&outs[1]), bits(&state0), "input state must remain unmodified");
+    assert_eq!(
+        bits(&outs[0][..out_elems]),
+        bits(&ref_out),
+        "packed GDN output mismatch"
+    );
+    for (t, want_s) in ref_states.iter().enumerate() {
+        let got_s = &outs[0][out_elems + t * state_elems..out_elems + (t + 1) * state_elems];
+        assert_eq!(bits(got_s), bits(want_s), "checkpoint mismatch at step {t}");
+    }
+}

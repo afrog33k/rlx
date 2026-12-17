@@ -1321,6 +1321,8 @@ pub enum Thunk {
         /// When true, resume from / write back the external `state` (decode).
         /// An explicit flag — NOT `state != 0`, since offset 0 is a valid slot.
         carry_state: bool,
+        /// When true, `state` is read-only and `dst` holds `[out, checkpoints]`.
+        save_checkpoints: bool,
     },
 
     /// Multi-layer (optionally bidirectional, optional carry) LSTM with

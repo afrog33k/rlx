@@ -25,12 +25,442 @@ use std::path::{Path, PathBuf};
 
 use crate::Device;
 
+/// Opaque auxiliary session state carried alongside [`SessionSnapshot::kv`]
+/// for hybrid/SSM/speculative runners (e.g. Qwen4 GatedDeltaNet `conv` +
+/// `scan`, PLE `conv` + n-gram token history, MTP residual, DFlash2 context
+/// ring/KV). Pure-attention runners leave `extra` as `None`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionExtraState {
+    pub tensors: Vec<(String, Vec<f32>)>,
+    pub u32_vecs: Vec<(String, Vec<u32>)>,
+    pub scalars: Vec<(String, u64)>,
+    pub last_logits: Option<Vec<f32>>,
+}
+
+impl SessionExtraState {
+    /// Approximate heap payload size in bytes.
+    pub fn byte_len(&self) -> usize {
+        let f_bytes: usize = self
+            .tensors
+            .iter()
+            .map(|(_, v)| v.len() * std::mem::size_of::<f32>())
+            .sum();
+        let u_bytes: usize = self
+            .u32_vecs
+            .iter()
+            .map(|(_, v)| v.len() * std::mem::size_of::<u32>())
+            .sum();
+        let l_bytes = self
+            .last_logits
+            .as_ref()
+            .map_or(0, |v| v.len() * std::mem::size_of::<f32>());
+        f_bytes + u_bytes + self.scalars.len() * std::mem::size_of::<u64>() + l_bytes
+    }
+
+    /// Move all `f32` buffers into `pool` (cleared while preserving capacity)
+    /// so subsequent exports can reuse already-faulted pages.
+    pub fn recycle_into(self, pool: &mut Vec<Vec<f32>>) {
+        for (_, mut v) in self.tensors {
+            if v.capacity() > 0 {
+                v.clear();
+                pool.push(v);
+            }
+        }
+        if let Some(mut v) = self.last_logits
+            && v.capacity() > 0
+        {
+            v.clear();
+            pool.push(v);
+        }
+    }
+}
+
 /// A model-agnostic decode-session snapshot: the KV cache plus the token
-/// history that produced it. Used by the prompt cache to reuse a prefix.
+/// history that produced it (and optional recurrent/speculative state).
+/// Used by the prompt cache and session parker to reuse a prefix or restore
+/// a displaced conversation.
 #[derive(Debug, Clone)]
 pub struct SessionSnapshot {
     pub kv: crate::kv_cache::LayerKvCache,
     pub tokens: Vec<u32>,
+    pub extra: Option<SessionExtraState>,
+}
+
+/// Magic header for bulk-slice raw uncompressed [`SessionSnapshot`] wire framing.
+pub const SESSION_SNAPSHOT_WIRE_MAGIC: &[u8; 8] = b"RLXQ4SN1";
+const SESSION_SNAPSHOT_WIRE_VERSION: u32 = 1;
+
+#[inline]
+fn push_slice_le<T: rlx_ir::bytes::LeBytes>(out: &mut Vec<u8>, slice: &[T]) {
+    if slice.is_empty() {
+        return;
+    }
+    #[cfg(target_endian = "little")]
+    {
+        let byte_len = std::mem::size_of_val(slice);
+        // SAFETY: `T: LeBytes` guarantees no padding bytes and that every bit
+        // pattern is valid; `u8` has alignment 1; `byte_len` bytes are
+        // initialized within `slice`'s allocation. Target is little-endian.
+        let bytes = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), byte_len) };
+        out.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        compile_error!("RLXQ4SN1 raw slice framing requires a little-endian target");
+    }
+}
+
+#[inline]
+fn read_slice_le<T: rlx_ir::bytes::LeBytes + Default + Clone>(
+    bytes: &[u8],
+    count: usize,
+) -> anyhow::Result<(Vec<T>, &[u8])> {
+    let byte_len = count
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or_else(|| anyhow::anyhow!("RLXQ4SN1 slice length overflow"))?;
+    if bytes.len() < byte_len {
+        anyhow::bail!(
+            "RLXQ4SN1 truncated payload: expected {byte_len} bytes, got {}",
+            bytes.len()
+        );
+    }
+    let (head, rest) = bytes.split_at(byte_len);
+    if count == 0 {
+        return Ok((Vec::new(), rest));
+    }
+    #[cfg(target_endian = "little")]
+    {
+        let mut out = vec![T::default(); count];
+        // SAFETY: `head` has `byte_len` initialized bytes and `out` has
+        // exclusive storage of `byte_len` bytes; `copy_nonoverlapping` handles
+        // arbitrary 1-byte source alignment and `T: LeBytes` accepts all bits.
+        unsafe {
+            std::ptr::copy_nonoverlapping(head.as_ptr(), out.as_mut_ptr().cast::<u8>(), byte_len);
+        }
+        Ok((out, rest))
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        Ok((rlx_ir::bytes::decode_le_vec::<T>(head), rest))
+    }
+}
+
+#[inline]
+fn read_u8(bytes: &[u8]) -> anyhow::Result<(u8, &[u8])> {
+    let (&b, rest) = bytes
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("RLXQ4SN1 truncated u8"))?;
+    Ok((b, rest))
+}
+
+#[inline]
+fn read_u32_le(bytes: &[u8]) -> anyhow::Result<(u32, &[u8])> {
+    let (v, rest) = read_slice_le::<u32>(bytes, 1)?;
+    Ok((v[0], rest))
+}
+
+#[inline]
+fn read_u64_le(bytes: &[u8]) -> anyhow::Result<(u64, &[u8])> {
+    let (v, rest) = read_slice_le::<u64>(bytes, 1)?;
+    Ok((v[0], rest))
+}
+
+#[inline]
+fn push_str_bytes(out: &mut Vec<u8>, s: &str) {
+    let raw = s.as_bytes();
+    let len = u32::try_from(raw.len()).expect("RLXQ4SN1 string exceeds u32::MAX");
+    push_slice_le(out, &[len]);
+    out.extend_from_slice(raw);
+}
+
+#[inline]
+fn read_str_bytes(bytes: &[u8]) -> anyhow::Result<(String, &[u8])> {
+    let (len, rest) = read_u32_le(bytes)?;
+    let n = len as usize;
+    if rest.len() < n {
+        anyhow::bail!(
+            "RLXQ4SN1 truncated string: expected {n} bytes, got {}",
+            rest.len()
+        );
+    }
+    let (raw, tail) = rest.split_at(n);
+    let s = std::str::from_utf8(raw)
+        .map_err(|e| anyhow::anyhow!("RLXQ4SN1 invalid UTF-8 string: {e}"))?
+        .to_owned();
+    Ok((s, tail))
+}
+
+impl SessionSnapshot {
+    pub fn new(kv: crate::kv_cache::LayerKvCache, tokens: Vec<u32>) -> Self {
+        Self {
+            kv,
+            tokens,
+            extra: None,
+        }
+    }
+
+    pub fn with_extra(
+        kv: crate::kv_cache::LayerKvCache,
+        tokens: Vec<u32>,
+        extra: SessionExtraState,
+    ) -> Self {
+        Self {
+            kv,
+            tokens,
+            extra: Some(extra),
+        }
+    }
+
+    /// Approximate heap payload size in bytes across KV, token history, and auxiliary state.
+    pub fn byte_len(&self) -> usize {
+        let kv_elems: usize = self.kv.layers_k.iter().map(Vec::len).sum::<usize>()
+            + self.kv.layers_v.iter().map(Vec::len).sum::<usize>();
+        kv_elems * std::mem::size_of::<f32>()
+            + self.tokens.len() * std::mem::size_of::<u32>()
+            + self.extra.as_ref().map_or(0, SessionExtraState::byte_len)
+    }
+
+    /// Serialize this snapshot into raw uncompressed `RLXQ4SN1` binary wire framing
+    /// using contiguous little-endian bulk-slice copies.
+    pub fn to_wire_bytes(&self) -> Vec<u8> {
+        let n_layers = self.kv.layers_k.len();
+        assert_eq!(
+            self.kv.layers_v.len(),
+            n_layers,
+            "RLXQ4SN1 requires matching layers_k and layers_v lengths"
+        );
+        let n_kv_base = self.kv.layers_kv_base.len();
+        let has_extra = u32::from(self.extra.is_some());
+
+        let mut total_bytes = 8 + 4 * 4 + 2 * 8;
+        total_bytes += n_layers * 16;
+        total_bytes += self
+            .kv
+            .layers_k
+            .iter()
+            .zip(self.kv.layers_v.iter())
+            .map(|(k, v)| (k.len() + v.len()) * std::mem::size_of::<f32>())
+            .sum::<usize>();
+        total_bytes += n_kv_base * std::mem::size_of::<u64>();
+        total_bytes += self.tokens.len() * std::mem::size_of::<u32>();
+        if let Some(ref ex) = self.extra {
+            total_bytes += 13;
+            for (name, t) in &ex.tensors {
+                total_bytes += 4 + name.len() + 8 + t.len() * std::mem::size_of::<f32>();
+            }
+            for (name, v) in &ex.u32_vecs {
+                total_bytes += 4 + name.len() + 8 + v.len() * std::mem::size_of::<u32>();
+            }
+            for (name, _) in &ex.scalars {
+                total_bytes += 4 + name.len() + 8;
+            }
+            if let Some(ref l) = ex.last_logits {
+                total_bytes += 8 + l.len() * std::mem::size_of::<f32>();
+            }
+        }
+
+        let mut out = Vec::with_capacity(total_bytes);
+        out.extend_from_slice(SESSION_SNAPSHOT_WIRE_MAGIC);
+        let hdr_u32 = [
+            SESSION_SNAPSHOT_WIRE_VERSION,
+            has_extra,
+            u32::try_from(n_layers).expect("RLXQ4SN1 layer count exceeds u32::MAX"),
+            u32::try_from(n_kv_base).expect("RLXQ4SN1 kv_base count exceeds u32::MAX"),
+        ];
+        push_slice_le(&mut out, &hdr_u32);
+        let hdr_u64 = [self.kv.past_len as u64, self.tokens.len() as u64];
+        push_slice_le(&mut out, &hdr_u64);
+
+        for (k, v) in self.kv.layers_k.iter().zip(self.kv.layers_v.iter()) {
+            let kv_lens = [k.len() as u64, v.len() as u64];
+            push_slice_le(&mut out, &kv_lens);
+            push_slice_le(&mut out, k);
+            push_slice_le(&mut out, v);
+        }
+
+        let bases: Vec<u64> = self.kv.layers_kv_base.iter().map(|&x| x as u64).collect();
+        push_slice_le(&mut out, &bases);
+        push_slice_le(&mut out, &self.tokens);
+
+        if let Some(ref ex) = self.extra {
+            let counts = [
+                u32::try_from(ex.tensors.len()).expect("RLXQ4SN1 tensor count exceeds u32::MAX"),
+                u32::try_from(ex.u32_vecs.len()).expect("RLXQ4SN1 u32_vec count exceeds u32::MAX"),
+                u32::try_from(ex.scalars.len()).expect("RLXQ4SN1 scalar count exceeds u32::MAX"),
+            ];
+            push_slice_le(&mut out, &counts);
+            for (name, t) in &ex.tensors {
+                push_str_bytes(&mut out, name);
+                push_slice_le(&mut out, &[t.len() as u64]);
+                push_slice_le(&mut out, t);
+            }
+            for (name, v) in &ex.u32_vecs {
+                push_str_bytes(&mut out, name);
+                push_slice_le(&mut out, &[v.len() as u64]);
+                push_slice_le(&mut out, v);
+            }
+            for (name, val) in &ex.scalars {
+                push_str_bytes(&mut out, name);
+                push_slice_le(&mut out, &[*val]);
+            }
+            match ex.last_logits {
+                Some(ref logits) => {
+                    out.push(1);
+                    push_slice_le(&mut out, &[logits.len() as u64]);
+                    push_slice_le(&mut out, logits);
+                }
+                None => out.push(0),
+            }
+        }
+        out
+    }
+
+    /// Deserialize raw `RLXQ4SN1` binary wire framing into a [`SessionSnapshot`].
+    pub fn from_wire_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        if bytes.len() < 40 {
+            anyhow::bail!(
+                "RLXQ4SN1 header too short: expected >= 40 bytes, got {}",
+                bytes.len()
+            );
+        }
+        let (magic, rest) = bytes.split_at(8);
+        if magic != SESSION_SNAPSHOT_WIRE_MAGIC {
+            anyhow::bail!("RLXQ4SN1 bad magic: expected RLXQ4SN1, got {magic:?}");
+        }
+        let (hdr_u32, rest) = read_slice_le::<u32>(rest, 4)?;
+        let [version, flags, n_layers_u32, n_kv_base_u32] =
+            [hdr_u32[0], hdr_u32[1], hdr_u32[2], hdr_u32[3]];
+        if version != SESSION_SNAPSHOT_WIRE_VERSION {
+            anyhow::bail!("RLXQ4SN1 unsupported version {version}");
+        }
+        if flags > 1 {
+            anyhow::bail!("RLXQ4SN1 unsupported flags {flags:#x}");
+        }
+        let (hdr_u64, mut rest) = read_slice_le::<u64>(rest, 2)?;
+        let past_len = usize::try_from(hdr_u64[0])
+            .map_err(|_| anyhow::anyhow!("RLXQ4SN1 past_len overflow"))?;
+        let n_tokens = usize::try_from(hdr_u64[1])
+            .map_err(|_| anyhow::anyhow!("RLXQ4SN1 token count overflow"))?;
+        let n_layers = n_layers_u32 as usize;
+        let n_kv_base = n_kv_base_u32 as usize;
+
+        let mut layers_k = Vec::with_capacity(n_layers);
+        let mut layers_v = Vec::with_capacity(n_layers);
+        for _ in 0..n_layers {
+            let (kv_lens, r) = read_slice_le::<u64>(rest, 2)?;
+            let k_len = usize::try_from(kv_lens[0])
+                .map_err(|_| anyhow::anyhow!("RLXQ4SN1 k_len overflow"))?;
+            let v_len = usize::try_from(kv_lens[1])
+                .map_err(|_| anyhow::anyhow!("RLXQ4SN1 v_len overflow"))?;
+            let (k, r) = read_slice_le::<f32>(r, k_len)?;
+            let (v, r) = read_slice_le::<f32>(r, v_len)?;
+            layers_k.push(k);
+            layers_v.push(v);
+            rest = r;
+        }
+
+        let (bases_u64, r) = read_slice_le::<u64>(rest, n_kv_base)?;
+        let layers_kv_base: Vec<usize> = bases_u64
+            .into_iter()
+            .map(|x| usize::try_from(x).map_err(|_| anyhow::anyhow!("RLXQ4SN1 kv_base overflow")))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let (tokens, mut rest) = read_slice_le::<u32>(r, n_tokens)?;
+
+        let extra = if flags == 1 {
+            let (counts, r) = read_slice_le::<u32>(rest, 3)?;
+            let (n_tensors, n_u32_vecs, n_scalars) =
+                (counts[0] as usize, counts[1] as usize, counts[2] as usize);
+            rest = r;
+
+            let mut tensors = Vec::with_capacity(n_tensors);
+            for _ in 0..n_tensors {
+                let (name, r) = read_str_bytes(rest)?;
+                let (len, r) = read_u64_le(r)?;
+                let elem_len = usize::try_from(len)
+                    .map_err(|_| anyhow::anyhow!("RLXQ4SN1 tensor len overflow"))?;
+                let (vals, r) = read_slice_le::<f32>(r, elem_len)?;
+                tensors.push((name, vals));
+                rest = r;
+            }
+
+            let mut u32_vecs = Vec::with_capacity(n_u32_vecs);
+            for _ in 0..n_u32_vecs {
+                let (name, r) = read_str_bytes(rest)?;
+                let (len, r) = read_u64_le(r)?;
+                let elem_len = usize::try_from(len)
+                    .map_err(|_| anyhow::anyhow!("RLXQ4SN1 u32_vec len overflow"))?;
+                let (vals, r) = read_slice_le::<u32>(r, elem_len)?;
+                u32_vecs.push((name, vals));
+                rest = r;
+            }
+
+            let mut scalars = Vec::with_capacity(n_scalars);
+            for _ in 0..n_scalars {
+                let (name, r) = read_str_bytes(rest)?;
+                let (val, r) = read_u64_le(r)?;
+                scalars.push((name, val));
+                rest = r;
+            }
+
+            let (has_logits, r) = read_u8(rest)?;
+            let (last_logits, r) = match has_logits {
+                0 => (None, r),
+                1 => {
+                    let (len, r) = read_u64_le(r)?;
+                    let elem_len = usize::try_from(len)
+                        .map_err(|_| anyhow::anyhow!("RLXQ4SN1 logits len overflow"))?;
+                    let (vals, r) = read_slice_le::<f32>(r, elem_len)?;
+                    (Some(vals), r)
+                }
+                other => anyhow::bail!("RLXQ4SN1 invalid last_logits tag {other}"),
+            };
+            rest = r;
+
+            Some(SessionExtraState {
+                tensors,
+                u32_vecs,
+                scalars,
+                last_logits,
+            })
+        } else {
+            None
+        };
+
+        if !rest.is_empty() {
+            anyhow::bail!("RLXQ4SN1 trailing {} unparsed byte(s)", rest.len());
+        }
+
+        Ok(Self {
+            kv: crate::kv_cache::LayerKvCache {
+                past_len,
+                layers_k,
+                layers_v,
+                layers_kv_base,
+            },
+            tokens,
+            extra,
+        })
+    }
+
+    /// Extract and clear all `f32` buffers into `pool` (retaining capacity)
+    /// for park-buffer recycling.
+    pub fn recycle_buffers_into(self, pool: &mut Vec<Vec<f32>>) {
+        for mut v in self.kv.layers_k {
+            if v.capacity() > 0 {
+                v.clear();
+                pool.push(v);
+            }
+        }
+        for mut v in self.kv.layers_v {
+            if v.capacity() > 0 {
+                v.clear();
+                pool.push(v);
+            }
+        }
+        if let Some(extra) = self.extra {
+            extra.recycle_into(pool);
+        }
+    }
 }
 
 /// Minimal per-family runner interface used by `auto_dispatch` and
@@ -271,10 +701,29 @@ pub trait LmRunner: Send {
         None
     }
 
+    /// Snapshot this runner's decode session using recycled `f32` buffers from
+    /// `recycle` (popping suitable-capacity buffers before allocating) to avoid
+    /// first-touch page-fault stalls on large host snapshots.
+    fn export_session_into(&self, _recycle: &mut Vec<Vec<f32>>) -> Option<SessionSnapshot> {
+        self.export_session()
+    }
+
     /// Restore a previously exported session so generation resumes from a
     /// cached prefix. Returns `true` if applied.
     fn restore_session(&mut self, _snap: &SessionSnapshot) -> bool {
         false
+    }
+
+    /// Continue in-place from the runner's current live state when it already
+    /// holds the first `live_len` tokens of `prompt` (`0 < live_len < prompt.len()`).
+    /// Returns `Ok(Some(logits))` when continued without resetting or
+    /// re-restoring, or `Ok(None)` to fall back to snapshot reuse / full prefill.
+    fn continue_from_live(
+        &mut self,
+        _prompt: &[u32],
+        _live_len: usize,
+    ) -> anyhow::Result<Option<Vec<f32>>> {
+        Ok(None)
     }
 
     /// Long-context KV context-store occupancy `(blocks, tokens, disk_bytes)`
@@ -448,8 +897,20 @@ impl LmRunner for Box<dyn LmRunner> {
         (**self).export_session()
     }
 
+    fn export_session_into(&self, recycle: &mut Vec<Vec<f32>>) -> Option<SessionSnapshot> {
+        (**self).export_session_into(recycle)
+    }
+
     fn restore_session(&mut self, snap: &SessionSnapshot) -> bool {
         (**self).restore_session(snap)
+    }
+
+    fn continue_from_live(
+        &mut self,
+        prompt: &[u32],
+        live_len: usize,
+    ) -> anyhow::Result<Option<Vec<f32>>> {
+        (**self).continue_from_live(prompt, live_len)
     }
 
     fn kv_store_stats(&self) -> Option<(usize, usize, usize)> {
@@ -687,8 +1148,20 @@ impl<R: LmRunner> LmRunner for HostDriven<R> {
         self.inner.export_session()
     }
 
+    fn export_session_into(&self, recycle: &mut Vec<Vec<f32>>) -> Option<SessionSnapshot> {
+        self.inner.export_session_into(recycle)
+    }
+
     fn restore_session(&mut self, snap: &SessionSnapshot) -> bool {
         self.inner.restore_session(snap)
+    }
+
+    fn continue_from_live(
+        &mut self,
+        prompt: &[u32],
+        live_len: usize,
+    ) -> anyhow::Result<Option<Vec<f32>>> {
+        self.inner.continue_from_live(prompt, live_len)
     }
 
     fn kv_store_stats(&self) -> Option<(usize, usize, usize)> {
@@ -1465,5 +1938,100 @@ mod host_driven_tests {
             let want = (expect.iter().map(|&t| t as usize).sum::<usize>() + expect.len()) % 1024;
             assert_eq!(argmax_u32(&logits) as usize, want, "context: {expect:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_wire_tests {
+    use super::*;
+    use crate::kv_cache::LayerKvCache;
+
+    fn assert_f32_bits_eq(a: &[f32], b: &[f32]) {
+        assert_eq!(a.len(), b.len());
+        for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "f32 bit mismatch at {i}");
+        }
+    }
+
+    #[test]
+    fn roundtrip_bit_exact_with_extra_and_unaligned_decode() {
+        let kv = LayerKvCache {
+            past_len: 3,
+            layers_k: vec![
+                vec![1.0f32, -2.5, f32::from_bits(0x8000_0000), 6.25],
+                vec![0.25f32, -0.75],
+            ],
+            layers_v: vec![
+                vec![-1.0f32, 2.5, 42.0, f32::from_bits(0x7fc0_1234)],
+                vec![9.5f32, -8.25],
+            ],
+            layers_kv_base: vec![0, 1],
+        };
+        let extra = SessionExtraState {
+            tensors: vec![
+                ("gdn.scan".into(), vec![1.25f32, -3.5, 7.75]),
+                ("ple.conv".into(), vec![]),
+            ],
+            u32_vecs: vec![("ngram.hist".into(), vec![101, 202, 303, 404])],
+            scalars: vec![("position".into(), 3), ("ring_head".into(), 99)],
+            last_logits: Some(vec![0.1f32, 0.9, -4.2, 12.34]),
+        };
+        let snap = SessionSnapshot::with_extra(kv, vec![248045, 8678, 17], extra);
+        let wire = snap.to_wire_bytes();
+        assert_eq!(&wire[..8], b"RLXQ4SN1");
+
+        // Decode both aligned and deliberately 1-byte misaligned slices.
+        for skew in 0..4usize {
+            let mut buf = vec![0xAAu8; skew];
+            buf.extend_from_slice(&wire);
+            let decoded = SessionSnapshot::from_wire_bytes(&buf[skew..]).expect("decode");
+            assert_eq!(decoded.kv.past_len, snap.kv.past_len);
+            assert_eq!(decoded.kv.layers_kv_base, snap.kv.layers_kv_base);
+            assert_eq!(decoded.tokens, snap.tokens);
+            assert_eq!(decoded.kv.layers_k.len(), snap.kv.layers_k.len());
+            for i in 0..snap.kv.layers_k.len() {
+                assert_f32_bits_eq(&decoded.kv.layers_k[i], &snap.kv.layers_k[i]);
+                assert_f32_bits_eq(&decoded.kv.layers_v[i], &snap.kv.layers_v[i]);
+            }
+            let dex = decoded.extra.as_ref().expect("extra");
+            let oex = snap.extra.as_ref().expect("extra");
+            assert_eq!(dex.tensors.len(), oex.tensors.len());
+            for (d, o) in dex.tensors.iter().zip(oex.tensors.iter()) {
+                assert_eq!(d.0, o.0);
+                assert_f32_bits_eq(&d.1, &o.1);
+            }
+            assert_eq!(dex.u32_vecs, oex.u32_vecs);
+            assert_eq!(dex.scalars, oex.scalars);
+            assert_f32_bits_eq(
+                dex.last_logits.as_ref().unwrap(),
+                oex.last_logits.as_ref().unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn roundtrip_without_extra_and_rejects_bad_frames() {
+        let kv = LayerKvCache {
+            past_len: 0,
+            layers_k: vec![vec![]],
+            layers_v: vec![vec![]],
+            layers_kv_base: vec![0],
+        };
+        let snap = SessionSnapshot::new(kv, vec![]);
+        let wire = snap.to_wire_bytes();
+        let decoded = SessionSnapshot::from_wire_bytes(&wire).expect("decode empty");
+        assert_eq!(decoded.kv.past_len, 0);
+        assert!(decoded.tokens.is_empty());
+        assert!(decoded.extra.is_none());
+
+        let mut bad_magic = wire.clone();
+        bad_magic[0] = b'X';
+        assert!(SessionSnapshot::from_wire_bytes(&bad_magic).is_err());
+
+        assert!(SessionSnapshot::from_wire_bytes(&wire[..wire.len() - 1]).is_err());
+
+        let mut trailing = wire;
+        trailing.push(0);
+        assert!(SessionSnapshot::from_wire_bytes(&trailing).is_err());
     }
 }

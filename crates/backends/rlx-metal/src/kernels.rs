@@ -14266,6 +14266,7 @@ const SDPA_PREFILL_HD256: &str = r####"kernel void sdpa_prefill_hd256(
     for (uint ki = ki_start; ki < seq_k; ++ki) {
         if ((mask_kind == 1u || mask_kind == 4u) && ki > abs_q) break;
         if (mask_kind == 2u && M[bi * k_stride + ki] < 0.5f) continue;
+        if (mask_kind == 3u && M[bias_row_base + ki] <= -1e8f) continue;
         HD256_KV_STEP(ki)
     }
     #undef HD256_KV_STEP
@@ -15262,7 +15263,8 @@ pub fn msl_source() -> String {
             ),
         );
     format!(
-        "{core}\n{RLX_KERNELS_MSL_DEQUANT}\n{RLX_KERNELS_MSL_FFT_GPU}\n{RLX_KERNELS_MSL_SPLAT}\n{RLX_KERNELS_MSL_SPLAT_CONIC}\n{}\n{}",
+        "{core}\n{RLX_KERNELS_MSL_DEQUANT}\n{RLX_KERNELS_MSL_FFT_GPU}\n{RLX_KERNELS_MSL_SPLAT}\n{RLX_KERNELS_MSL_SPLAT_CONIC}\n{}\n{}\n{}",
+        crate::qwen4_prep::QWEN4_KERNELS_MSL,
         scalar_act_msl(),
         synth_matmul_msl()
     )
@@ -15599,6 +15601,10 @@ pub struct Kernels {
     pub fft_outer_r2_f32: ComputePipelineState,
     pub gated_delta_net: ComputePipelineState,
     pub gated_delta_net_sg: ComputePipelineState,
+    pub qwen4_gdn_lazy_fused3: ComputePipelineState,
+    pub qwen4_hc_collapse_q8_0: ComputePipelineState,
+    pub qwen4_hc_collapse_q6_k: ComputePipelineState,
+    pub qwen4_hc_combine_rms_norm_mix_q8_0: ComputePipelineState,
     pub gated_delta_net_backward: ComputePipelineState,
     pub selective_scan: ComputePipelineState,
     pub lstm: ComputePipelineState,
@@ -15625,6 +15631,7 @@ pub struct Kernels {
     /// Routed MoE GEMVs (expert per row read on the GPU).
     pub q8_0_mv_routed_f32: ComputePipelineState,
     pub nvfp4_mv_routed_f32: ComputePipelineState,
+    pub iq4_xs_mv_routed_f32: ComputePipelineState,
     /// Simdgroup IQ4_XS GEMV (m == 1).
     pub iq4_xs_mv_f32_sg: ComputePipelineState,
     /// BF16 `[n, k]` decode GEMV, weight at buffer 6 (arena or weight buffer).
@@ -15646,7 +15653,7 @@ pub struct Kernels {
     pub iq1_m_mv_routed_f32: ComputePipelineState,
     pub bf16_mv_routed_f32: ComputePipelineState,
     /// Fused Q1_0 (Bonsai-27B 1-bit) GEMV (decode) + GEMM (prefill): read the
-    /// packed weight directly, skipping the dequant-to-f32 scratch + MPS sgemm
+    /// packed weight directly, skipping the dequant-to-f32 staging + MPS sgemm
     /// path (whose shared scratch raced and zeroed large-n Q1_0 projections).
     pub q1_0_mv_f32: ComputePipelineState,
     /// Simdgroup-cooperative Q1_0 GEMV: 32 threads → 8 outputs via `simd_sum`
@@ -15706,6 +15713,21 @@ pub struct Kernels {
     /// RLX_METAL_Q8_0_SG_DISABLE.
     pub q6k_mv_f32_sg: ComputePipelineState,
     pub q8_0_mv_f32_sg: ComputePipelineState,
+    /// Native NVFP4 GEMMs: a small-M tile for 2..=8 rows (`tm4` / `tm8`, 64
+    /// threads, 8 columns per group) and a 64×64 `simdgroup_float8x8` tile
+    /// above 8 rows. Replaces dequant-to-f32 staging + MPS for those matmuls.
+    /// Off: `RLX_METAL_NVFP4_MM_OFF`.
+    pub nvfp4_mm_f32_tm4: ComputePipelineState,
+    pub nvfp4_mm_f32_tm8: ComputePipelineState,
+    pub nvfp4_mm_f32_sg: ComputePipelineState,
+    /// Token-grouped MoE prefill GEMM (`RLX_METAL_MOE_GEMM=1`): a routing count
+    /// pass, a scatter pass, then one 64×64 tile per (expert group, column
+    /// band) over a shared route buffer.
+    pub moe_route_count_u32: ComputePipelineState,
+    pub moe_route_scatter_u32: ComputePipelineState,
+    pub q8_0_mm_grouped_f32_sg: ComputePipelineState,
+    pub nvfp4_mm_grouped_f32_sg: ComputePipelineState,
+    pub iq4_xs_mm_grouped_f32_sg: ComputePipelineState,
     /// Simdgroup-cooperative `Fp8E4m3B128` decode GEMV (HF fp8 blocks).
     pub fp8b128_mv_f32_sg: ComputePipelineState,
     /// Simdgroup-cooperative Q4_0 / Q4_1 (32 threads → 4 rows) and Q3_K (one
@@ -15725,6 +15747,8 @@ pub struct Kernels {
     pub q8_0_mm_f32_xs: ComputePipelineState,
     /// Q8_0 GEMM on simdgroup matrices for large `m` (`dequant_gguf.msl`).
     pub q8_0_mm_f32_sg: ComputePipelineState,
+    /// IQ4_XS GEMM on 64x64 simdgroup matrices (`dequant_gguf.msl`).
+    pub iq4_xs_mm_f32_sg: ComputePipelineState,
     pub q6k_mm_f32: ComputePipelineState,
     /// Fused decode-layer MLP GEMVs (m == 1). Q4_K / Q5_0 gate+up + silu/gelu;
     /// Q4_K / Q5_0 / Q6_K down + residual. Produced by `fuse_decode_mlp*`
@@ -16430,6 +16454,10 @@ impl Kernels {
             fft_outer_r2_f32: pipeline("fft_outer_r2_f32"),
             gated_delta_net: pipeline("gated_delta_net"),
             gated_delta_net_sg: pipeline("gated_delta_net_sg"),
+            qwen4_gdn_lazy_fused3: pipeline("qwen4_gdn_lazy_fused3"),
+            qwen4_hc_collapse_q8_0: pipeline("qwen4_hc_collapse_q8_0"),
+            qwen4_hc_collapse_q6_k: pipeline("qwen4_hc_collapse_q6_k"),
+            qwen4_hc_combine_rms_norm_mix_q8_0: pipeline("qwen4_hc_combine_rms_norm_mix_q8_0"),
             gated_delta_net_backward: pipeline("gated_delta_net_backward"),
             selective_scan: pipeline("selective_scan"),
             lstm: pipeline("lstm"),
@@ -16443,6 +16471,14 @@ impl Kernels {
             q6k_mv_f32: pipeline("q6k_mv_f32"),
             q6k_mv_f32_sg: pipeline("q6k_mv_f32_sg"),
             q8_0_mv_f32_sg: pipeline("q8_0_mv_f32_sg"),
+            nvfp4_mm_f32_tm4: pipeline("nvfp4_mm_f32_tm4"),
+            nvfp4_mm_f32_tm8: pipeline("nvfp4_mm_f32_tm8"),
+            nvfp4_mm_f32_sg: pipeline("nvfp4_mm_f32_sg"),
+            moe_route_count_u32: pipeline("moe_route_count_u32"),
+            moe_route_scatter_u32: pipeline("moe_route_scatter_u32"),
+            q8_0_mm_grouped_f32_sg: pipeline("q8_0_mm_grouped_f32_sg"),
+            nvfp4_mm_grouped_f32_sg: pipeline("nvfp4_mm_grouped_f32_sg"),
+            iq4_xs_mm_grouped_f32_sg: pipeline("iq4_xs_mm_grouped_f32_sg"),
             fp8b128_mv_f32_sg: pipeline("fp8b128_mv_f32_sg"),
             q4_0_mv_f32_sg: pipeline("q4_0_mv_f32_sg"),
             q4_1_mv_f32_sg: pipeline("q4_1_mv_f32_sg"),
@@ -16464,6 +16500,7 @@ impl Kernels {
             nvfp4_mv_f32: pipeline("nvfp4_mv_f32"),
             q8_0_mv_routed_f32: pipeline("q8_0_mv_routed_f32"),
             nvfp4_mv_routed_f32: pipeline("nvfp4_mv_routed_f32"),
+            iq4_xs_mv_routed_f32: pipeline("iq4_xs_mv_routed_f32"),
             iq4_xs_mv_f32_sg: pipeline("iq4_xs_mv_f32_sg"),
             bf16_mv_f32_sg: pipeline("bf16_mv_f32_sg"),
             gather_elements_b32: pipeline("gather_elements_b32"),
@@ -16515,6 +16552,7 @@ impl Kernels {
             q6k_mm_f32_xs: pipeline("q6k_mm_f32_xs"),
             q8_0_mm_f32_xs: pipeline("q8_0_mm_f32_xs"),
             q8_0_mm_f32_sg: pipeline("q8_0_mm_f32_sg"),
+            iq4_xs_mm_f32_sg: pipeline("iq4_xs_mm_f32_sg"),
             q6k_mm_f32: pipeline("q6k_mm_f32"),
             q4k_swiglu_mv_f32: pipeline("q4k_swiglu_mv_f32"),
             q4k_swiglu_mv_f32_sg: pipeline("q4k_swiglu_mv_f32_sg"),

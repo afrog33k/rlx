@@ -27,6 +27,43 @@ pub struct RocmContext {
     pub runtime: Arc<HipRuntime>,
     pub ctx: HipCtx,
     pub default_stream: HipStream,
+    /// The ordinal this context was created on (`hipCtxCreate` is pinned to device 0).
+    /// HIP's device selection is thread-local, so a helper thread must select it again
+    /// before it touches a driver object.
+    pub ordinal: i32,
+    /// Lowercase PCI BDF (e.g. `"0000:c4:00.0"`) resolved via `hipDeviceGetPCIBusId`.
+    pub pci_bus_id: Option<String>,
+}
+
+impl RocmContext {
+    /// Physical VRAM occupancy from `/sys/bus/pci/devices/<bdf>/mem_info_vram_*`,
+    /// falling back to `None` when sysfs is unavailable.
+    pub fn sysfs_vram_info(&self) -> Option<rlx_ir::SysfsVramInfo> {
+        let bdf = self.pci_bus_id.as_deref()?;
+        rlx_ir::query_pci_vram(bdf)
+    }
+
+    /// Free physical VRAM in bytes: prefers Linux PCI sysfs (`mem_info_vram_total - used`)
+    /// so KFD GTT over-admission is detected accurately, falling back to `hipMemGetInfo`.
+    pub fn physical_vram_free_bytes(&self) -> Option<u64> {
+        if let Some(info) = self.sysfs_vram_info() {
+            return Some(info.free_bytes());
+        }
+        self.runtime.mem_get_info().map(|(free, _)| free as u64)
+    }
+
+    /// Guard an upcoming VRAM allocation against physical VRAM exhaustion / silent GTT spillover.
+    /// Controlled by `RLX_ROCM_VRAM_GUARD` (default ON; set `0` to disable).
+    pub fn check_vram_fit(&self, requested_bytes: u64, headroom_bytes: u64) -> Result<(), String> {
+        if rlx_ir::env::var("RLX_ROCM_VRAM_GUARD").as_deref() == Some("0") {
+            return Ok(());
+        }
+        rlx_ir::check_vram_fit(
+            self.pci_bus_id.as_deref(),
+            requested_bytes,
+            headroom_bytes,
+        )
+    }
 }
 
 unsafe impl Send for RocmContext {}
@@ -145,10 +182,13 @@ fn build_context() -> Option<Arc<RocmContext>> {
             return None;
         }
 
+        let pci_bus_id = runtime.device_pci_bus_id(0);
         Some(Arc::new(RocmContext {
             runtime,
             ctx,
             default_stream: stream,
+            ordinal: 0,
+            pci_bus_id,
         }))
     }
 }

@@ -8,7 +8,9 @@
 
 use super::elem_off_u32;
 use crate::arena::{
-    Arena, CastLower, HalfDtype, arena_lane_count, classify_cast, plan_f32_uniform,
+    Arena, CastLower, HalfDtype, arena_lane_count, classify_cast, elem_ceiling_bytes,
+    gguf_hoist_min_bytes, gguf_weight_params, place_gguf_params_high, plan_f32_uniform_excluding,
+    u32_reach_ok,
 };
 use crate::device::{RocmContext, rocm_blas, rocm_blas_lt, rocm_context, rocm_dnn};
 use crate::hip::{HipBuffer, HipDeviceptr};
@@ -104,47 +106,274 @@ impl RocmExecutable {
         let graph =
             rlx_opt::rlx_fusion::expand_partial_broadcast::ExpandPartialBatchBroadcast.run(graph);
 
-        let dequant_scratch = crate::gguf_gpu::dequant_gguf_scratch_bytes(&graph);
-        let mut plan = plan_f32_uniform(&graph, 16);
-        let dequant_scratch_off = if dequant_scratch > 0 {
+        let mut dequant_scratch = crate::gguf_gpu::dequant_gguf_scratch_bytes(&graph);
+        if graph.nodes().iter().any(|n| matches!(n.op, Op::MatMul)) {
+            dequant_scratch = dequant_scratch.max(1024 * 1024);
+        }
+        let gn_stats_scratch = group_norm_stats_bytes(&graph);
+        let topk_scratch = topk_split_scratch_bytes(&graph);
+        let gdn_lazy_count = graph
+            .nodes()
+            .iter()
+            .filter(|n| {
+                matches!(
+                    &n.op,
+                    Op::Custom { name, .. } if name == "rlx.qwen4_gdn_lazy"
+                )
+            })
+            .count();
+        let gdn_5l_cnt_bytes = 5 * 128 * 4;
+        let gdn_5l_scratch = if crate::gguf_gpu::gdn_fused3_5l_enabled() && gdn_lazy_count > 0 {
+            gdn_lazy_count * 12 * 8 + gdn_5l_cnt_bytes
+        } else {
+            0
+        };
+        // Shared parameters (`RLX_ROCM_SHARED_PARAMS=1` + non-zero `crate::vmem::scope()`):
+        // mirror `rlx-cuda/src/backend/compile.rs` so sibling graphs (prefill + decode)
+        // map one physical copy of the GGUF weights across independent private arenas.
+        let mut shared_param_offsets: HashMap<rlx_ir::NodeId, (usize, usize)> = HashMap::new();
+        let mut shared_skip_upload: std::collections::HashSet<rlx_ir::NodeId> =
+            std::collections::HashSet::new();
+        let mut shared_snapshot: Option<crate::vmem::RegionSnapshot> = None;
+        let mut vmem_params_high = false;
+        if crate::vmem::enabled() {
+            let mut total_param_bytes = 0usize;
+            for node in graph.nodes() {
+                if matches!(node.op, Op::Param { .. }) {
+                    total_param_bytes += node
+                        .shape
+                        .size_bytes()
+                        .unwrap_or_else(|| node.shape.num_elements().unwrap_or(0) * 4);
+                }
+            }
+            let existing_committed = crate::vmem::with_region(
+                &ctx.runtime,
+                ctx.ordinal,
+                crate::vmem::scope(),
+                |region| region.snapshot().committed,
+            )
+            .unwrap_or(0);
+            let high_gguf =
+                if existing_committed.saturating_add(total_param_bytes) > (12usize << 30) {
+                    vmem_params_high = true;
+                    Some(gguf_weight_params(&graph, gguf_hoist_min_bytes()))
+                } else {
+                    None
+                };
+            let mut carried_gdn_states: std::collections::HashSet<rlx_ir::NodeId> =
+                std::collections::HashSet::new();
+            for node in graph.nodes() {
+                if let Op::GatedDeltaNet {
+                    carry_state: true, ..
+                } = &node.op
+                    && let Some(&state_id) = node.inputs.get(5)
+                {
+                    carried_gdn_states.insert(state_id);
+                }
+            }
+            let mut params: Vec<(rlx_ir::NodeId, String, usize)> = Vec::new();
+            for node in graph.nodes() {
+                if let Op::Param { name } = &node.op {
+                    if carried_gdn_states.contains(&node.id) {
+                        continue;
+                    }
+                    if let Some(ref allow) = high_gguf
+                        && !allow.contains(&node.id)
+                    {
+                        continue;
+                    }
+                    let bytes = node
+                        .shape
+                        .size_bytes()
+                        .unwrap_or_else(|| node.shape.num_elements().unwrap_or(0) * 4);
+                    if bytes > 0 {
+                        params.push((node.id, name.clone(), bytes));
+                    }
+                }
+            }
+            if !params.is_empty() {
+                let built = crate::vmem::with_region(
+                    &ctx.runtime,
+                    ctx.ordinal,
+                    crate::vmem::scope(),
+                    |region| {
+                        let mut offs = HashMap::new();
+                        let mut skip = std::collections::HashSet::new();
+                        for (id, name, bytes) in &params {
+                            let off = region.slot(name, *bytes).ok()?;
+                            offs.insert(*id, (off, *bytes));
+                            if !region.claim_upload(name, *bytes) {
+                                skip.insert(*id);
+                            }
+                        }
+                        Some((offs, skip, region.snapshot()))
+                    },
+                );
+                if let Ok(Some((offs, skip, snap))) = built {
+                    shared_param_offsets = offs;
+                    shared_skip_upload = skip;
+                    shared_snapshot = Some(snap);
+                } else if rlx_ir::env::flag("RLX_ROCM_ARENA_DEBUG") {
+                    eprintln!("[rocm-arena] shared params unavailable — private arena");
+                }
+            }
+        }
+        if !shared_param_offsets.is_empty() {
+            let roots: std::collections::HashSet<rlx_ir::NodeId> =
+                shared_param_offsets.keys().copied().collect();
+            for (view, root) in crate::arena::view_alias_closure(&graph, &roots) {
+                if let Some(&(off, len)) = shared_param_offsets.get(&root) {
+                    shared_param_offsets.insert(view, (off, len));
+                }
+            }
+        }
+        let shared_ids: std::collections::HashSet<rlx_ir::NodeId> =
+            shared_param_offsets.keys().copied().collect();
+        let hoisted = if shared_ids.is_empty() {
+            gguf_weight_params(&graph, gguf_hoist_min_bytes())
+        } else {
+            std::collections::HashSet::new()
+        };
+        let mut low_exclude = shared_ids.clone();
+        low_exclude.extend(hoisted.iter().copied());
+        let mut plan = plan_f32_uniform_excluding(&graph, 16, &low_exclude);
+        let slots_end = plan.arena_size;
+        let mut dequant_scratch_off = if dequant_scratch > 0 {
             let aligned = plan.arena_size.div_ceil(16) * 16;
             plan.arena_size = aligned + dequant_scratch;
             aligned
         } else {
             0
         };
-        let gn_stats_scratch = group_norm_stats_bytes(&graph);
-        let gn_stats_scratch_off = if gn_stats_scratch > 0 {
+        let mut gn_stats_scratch_off = if gn_stats_scratch > 0 {
             let aligned = plan.arena_size.div_ceil(16) * 16;
             plan.arena_size = aligned + gn_stats_scratch;
             aligned
         } else {
             0
         };
-        // Arena addressing is 64-bit on the host side now: every `*_byte_off` in
-        // `Step` is `u64` and every construction site casts `arena.offset(..)`
-        // to `u64`, so nothing truncates before launch. That was the bug that
-        // cost a Qwen3.5 trunk its final two gated-delta-net layers — they came
-        // back as exact zeros while the first sixteen matched CPU to 1e-6, which
-        // reads as a layer-specific numerical bug rather than an addressing one.
-        //
-        // It is not sufficient on its own. The *shared* kernels are mixed: 115
-        // offset parameters are `unsigned long long` and 479 are still
-        // `unsigned int`. Most of those count f32 elements (`byte / 4`), so
-        // they reach 16 GiB, but some ops pass byte offsets, which wrap past
-        // 4 GiB inside the kernel signature no matter how wide the host field
-        // is. So an arena past 4 GiB is refused unless every scheduled step is
-        // one audited for element offsets (`Step::offsets_reach_16_gib`),
-        // checked once the schedule is built — silent corruption at the end
-        // of a graph is far worse than a stop.
-        let arena_past_4gib = plan.arena_size > u32::MAX as usize;
-        assert!(
-            plan.arena_size / 4 <= u32::MAX as usize,
-            "rlx-rocm: arena is {} bytes, past 16 GiB: f32-element offsets are \
-             `unsigned int` in the shared kernels. Split the graph.",
-            plan.arena_size
-        );
-        let mut arena = Arena::from_plan(&ctx, &plan);
+        let mut topk_scratch_off = if topk_scratch > 0 {
+            let aligned = plan.arena_size.div_ceil(16) * 16;
+            plan.arena_size = aligned + topk_scratch;
+            aligned
+        } else {
+            0
+        };
+        let mut gdn_5l_scratch_off = if gdn_5l_scratch > 0 {
+            let aligned = plan.arena_size.div_ceil(16) * 16;
+            plan.arena_size = aligned + gdn_5l_scratch;
+            aligned
+        } else {
+            0
+        };
+        let low_end = plan.arena_size;
+        place_gguf_params_high(&mut plan, &graph, &hoisted, 16);
+        if let Err((id, off, end, size)) = u32_reach_ok(&plan, &graph, &hoisted) {
+            panic!(
+                "rlx-rocm: node {id:?} occupies bytes {off}..{end} ({size} bytes) of a {:.3} GiB arena, \
+                 past the 16 GiB a 32-bit f32 element index reaches.",
+                plan.arena_size as f64 / (1u64 << 30) as f64,
+            );
+        }
+        if gn_stats_scratch > 0 && gn_stats_scratch_off + gn_stats_scratch > elem_ceiling_bytes() {
+            panic!(
+                "rlx-rocm: group-norm stats scratch at {}..{} leaves the 16 GiB range.",
+                gn_stats_scratch_off,
+                gn_stats_scratch_off + gn_stats_scratch
+            );
+        }
+        if topk_scratch > 0 && topk_scratch_off + topk_scratch > elem_ceiling_bytes() {
+            panic!(
+                "rlx-rocm: topk split scratch at {}..{} leaves the 16 GiB range.",
+                topk_scratch_off,
+                topk_scratch_off + topk_scratch
+            );
+        }
+        if vmem_params_high && plan.arena_size > elem_ceiling_bytes() {
+            panic!(
+                "rlx-rocm: low activation+param arena is {:.3} GiB with shared GGUF weights above it, \
+                 past the 16 GiB a 32-bit f32 element index reaches.",
+                plan.arena_size as f64 / (1u64 << 30) as f64,
+            );
+        }
+        if let Some(snap) = shared_snapshot.as_ref()
+            && !vmem_params_high
+            && snap.committed + low_end > elem_ceiling_bytes()
+        {
+            panic!(
+                "rlx-rocm: shared-param front region ({:.3} GiB) + low arena ({:.3} GiB) leaves the 16 GiB range.",
+                snap.committed as f64 / (1u64 << 30) as f64,
+                low_end as f64 / (1u64 << 30) as f64,
+            );
+        }
+        let mut arena = match shared_snapshot.as_ref() {
+            Some(snap) => Arena::from_plan_vmem(
+                &ctx,
+                &plan,
+                snap,
+                &shared_param_offsets,
+                shared_skip_upload,
+                vmem_params_high,
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "rlx-rocm: shared-param arena mapping failed ({e:?}); unset RLX_ROCM_SHARED_PARAMS"
+                )
+            }),
+            None => Arena::from_plan(&ctx, &plan),
+        };
+        let arena_act_base = arena.act_base();
+        if arena_act_base > 0 {
+            if dequant_scratch > 0 {
+                dequant_scratch_off += arena_act_base;
+            }
+            if gn_stats_scratch > 0 {
+                gn_stats_scratch_off += arena_act_base;
+            }
+            if topk_scratch > 0 {
+                topk_scratch_off += arena_act_base;
+            }
+            if gdn_5l_scratch > 0 {
+                gdn_5l_scratch_off += arena_act_base;
+            }
+        }
+        let non_hoisted_end = if shared_snapshot.is_some() {
+            if vmem_params_high {
+                slots_end
+            } else {
+                arena_act_base + low_end
+            }
+        } else {
+            low_end
+        };
+        let arena_past_4gib = non_hoisted_end > u32::MAX as usize;
+        if rlx_ir::env::flag("RLX_ROCM_ARENA_DEBUG") {
+            let gib = (1u64 << 30) as f64;
+            if let Some(snap) = shared_snapshot.as_ref() {
+                eprintln!(
+                    "[rocm-arena] shared vmem: params_high={vmem_params_high}, act_base={:.3} GiB, \
+                     shared_committed={:.3} GiB, slots_end={:.3} GiB, total={:.3} GiB",
+                    arena_act_base as f64 / gib,
+                    snap.committed as f64 / gib,
+                    slots_end as f64 / gib,
+                    arena.size as f64 / gib,
+                );
+            } else if !hoisted.is_empty() {
+                let hoisted_bytes: usize = hoisted
+                    .iter()
+                    .map(|id| plan.assignments.get(id).map_or(0, |s| s.size))
+                    .sum();
+                eprintln!(
+                    "[rocm-arena] slots_end={:.3} GiB, low_end={:.3} GiB, {} hoisted ({:.3} GiB), \
+                     total={:.3} GiB",
+                    slots_end as f64 / gib,
+                    low_end as f64 / gib,
+                    hoisted.len(),
+                    hoisted_bytes as f64 / gib,
+                    arena.size as f64 / gib,
+                );
+            }
+        }
         for node in graph.nodes() {
             let slot_bytes = node
                 .shape
@@ -336,8 +565,651 @@ impl RocmExecutable {
             .values()
             .flat_map(|f| f.folded.iter().copied())
             .collect();
+        let strided_plan = crate::strided_view::analyze(&graph);
+        let concat_multi = rlx_ir::env::var("RLX_ROCM_CONCAT_MULTI").as_deref() != Some("0");
+        let (concat_flat, concat_absorbed) = if concat_multi {
+            let flat = crate::concat_fold::flat_concat_inputs(&graph);
+            let absorbed = crate::concat_fold::absorbed_concat_nodes(&graph, &flat);
+            (flat, absorbed)
+        } else {
+            (HashMap::new(), std::collections::HashSet::new())
+        };
+        // Pass-2 Roofline FP16-edge peepholes (`ALLOW_INEXACT=1` & `KREG_RDNA4_WMMA!=0`):
+        let mut attn_out_f16 = std::collections::HashSet::<NodeId>::new();
+        let mut wo_in_f16 = std::collections::HashSet::<NodeId>::new();
+        let mut moe_w13_situ_folded = std::collections::HashSet::<NodeId>::new();
+        let mut moe_w13_situ_plan: HashMap<NodeId, Step> = HashMap::new();
+        let mut moe_w2_in_f16 = std::collections::HashSet::<NodeId>::new();
+        let mut moe_w2_out_f16 = std::collections::HashSet::<NodeId>::new();
+        let mut moe_combine_f16 = std::collections::HashSet::<NodeId>::new();
+        if crate::kreg_hook::wmma8_active() && crate::kreg_hook::capture_mode() {
+            let mut consumers_map: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+            for n in graph.nodes() {
+                for &inp in &n.inputs {
+                    consumers_map.entry(inp).or_default().push(n.id);
+                }
+            }
+            if crate::gqa_attn_hook::has_prompt_flash()
+                && std::env::var("INK2_ATTN_OUT_F16").as_deref() != Ok("0")
+            {
+                for node in graph.nodes() {
+                    let Op::Custom { name, attrs, .. } = &node.op else {
+                        continue;
+                    };
+                    if name != "ink2.gqa_prompt_attn" || attrs.len() < 36 {
+                        continue;
+                    }
+                    let hq = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                    let hd = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                    let flags = u32::from_le_bytes(attrs[32..36].try_into().unwrap());
+                    let rows =
+                        ((node.shape.num_elements().unwrap_or(0) as u32) / (hq * hd).max(1)).max(1);
+                    if rows < 64
+                        || (flags & crate::gqa_attn_hook::KREG_GQA_FLAG_FUSED_REL_BIAS) == 0
+                        || (flags & crate::gqa_attn_hook::KREG_GQA_FLAG_ROUND_BF16_OUT) != 0
+                    {
+                        continue;
+                    }
+                    let Some(uses) = consumers_map.get(&node.id) else {
+                        continue;
+                    };
+                    let [wo_id] = uses.as_slice() else { continue };
+                    let wo = graph.node(*wo_id);
+                    let Op::DequantMatMul { scheme } = &wo.op else {
+                        continue;
+                    };
+                    if !scheme.is_gguf() || wo.inputs.first().copied() != Some(node.id) {
+                        continue;
+                    }
+                    let out_total = wo.shape.num_elements().unwrap_or(0) as u32;
+                    let n = wo.shape.dim(wo.shape.rank() - 1).unwrap_static() as u32;
+                    let m = out_total / n.max(1);
+                    let x_total = graph.node(node.id).shape.num_elements().unwrap_or(0) as u32;
+                    let k = x_total / m.max(1);
+                    let scheme_id = crate::gguf_host::gguf_scheme_id(*scheme);
+                    if m >= 33
+                        && k.is_multiple_of(64)
+                        && crate::kreg_hook::serves_quant_step_dt(
+                            m,
+                            n,
+                            k,
+                            scheme_id,
+                            1,
+                            1,
+                            crate::kreg_hook::KREG_DT_F16,
+                            crate::kreg_hook::KREG_DT_F32,
+                        )
+                    {
+                        attn_out_f16.insert(node.id);
+                        wo_in_f16.insert(*wo_id);
+                    }
+                }
+            }
+            if crate::kreg_hook::has_w13_situ()
+                && std::env::var("INK2_MOE_W13_SITU_F16").as_deref() != Ok("0")
+            {
+                for node in graph.nodes() {
+                    let Op::DequantGroupedMatMul { scheme: w13_scheme } = &node.op else {
+                        continue;
+                    };
+                    let w13_scheme_id = crate::gguf_host::gguf_scheme_id(*w13_scheme);
+                    if w13_scheme_id != 11 {
+                        continue;
+                    }
+                    let in_id = node.inputs[0];
+                    let w_id = node.inputs[1];
+                    let idx_id = node.inputs[2];
+                    let in_dims = graph.node(in_id).shape.dims();
+                    let out_dims = node.shape.dims();
+                    let m = in_dims[0].unwrap_static() as u32;
+                    let k = in_dims[1].unwrap_static() as u32;
+                    let n_w13 = out_dims[out_dims.len() - 1].unwrap_static() as u32;
+                    let block_elems = w13_scheme.gguf_block_size() as usize;
+                    let block_bytes = w13_scheme.gguf_block_bytes() as usize;
+                    let slab_bytes = (k as usize * n_w13 as usize) / block_elems * block_bytes;
+                    let total_bytes = graph.node(w_id).shape.num_elements().unwrap_or(0);
+                    let num_experts = (total_bytes / slab_bytes.max(1)) as u32;
+                    let out_rows: u32 = out_dims[..out_dims.len() - 1]
+                        .iter()
+                        .map(|d| d.unwrap_static() as u32)
+                        .product();
+                    let n_used = (out_rows / m.max(1)).max(1);
+                    let pairs = m.saturating_mul(n_used);
+                    if m < 33
+                        || pairs <= 256
+                        || pairs > 4096
+                        || !k.is_multiple_of(64)
+                        || num_experts <= 1
+                        || num_experts > 512
+                    {
+                        continue;
+                    }
+                    let Some(w13_uses) = consumers_map.get(&node.id) else {
+                        continue;
+                    };
+                    let [sc_id] = w13_uses.as_slice() else {
+                        continue;
+                    };
+                    let sc = graph.node(*sc_id);
+                    let Op::Custom {
+                        name: sc_name,
+                        attrs: sc_attrs,
+                        ..
+                    } = &sc.op
+                    else {
+                        continue;
+                    };
+                    if sc_name != "ink2.softcap_swiglu"
+                        || sc.inputs.first().copied() != Some(node.id)
+                    {
+                        continue;
+                    }
+                    let inter = i32::from_le_bytes(sc_attrs[4..8].try_into().unwrap());
+                    let gate_cap = f32::from_le_bytes(sc_attrs[8..12].try_into().unwrap());
+                    let up_cap = f32::from_le_bytes(sc_attrs[12..16].try_into().unwrap());
+                    let round_bf16 = i32::from_le_bytes(sc_attrs[16..20].try_into().unwrap());
+                    let has_scale = sc.inputs.len() >= 3;
+                    if round_bf16 != 0 || inter < 64 || n_w13 != (2 * inter) as u32 {
+                        continue;
+                    }
+                    if has_scale && sc.inputs[2] != idx_id {
+                        continue;
+                    }
+                    let Some(sc_uses) = consumers_map.get(sc_id) else {
+                        continue;
+                    };
+                    let [w2_id] = sc_uses.as_slice() else {
+                        continue;
+                    };
+                    let w2 = graph.node(*w2_id);
+                    let Op::DequantGroupedMatMul { scheme: w2_scheme } = &w2.op else {
+                        continue;
+                    };
+                    if w2.inputs.first().copied() != Some(*sc_id) {
+                        continue;
+                    }
+                    let w2_scheme_id = crate::gguf_host::gguf_scheme_id(*w2_scheme);
+                    let w2_in_dims = graph.node(*sc_id).shape.dims();
+                    let w2_out_dims = w2.shape.dims();
+                    let m_w2 = w2_in_dims[0].unwrap_static() as u32;
+                    let k_w2 = w2_in_dims[1].unwrap_static() as u32;
+                    let n_w2 = w2_out_dims[w2_out_dims.len() - 1].unwrap_static() as u32;
+                    let w2_out_rows: u32 = w2_out_dims[..w2_out_dims.len() - 1]
+                        .iter()
+                        .map(|d| d.unwrap_static() as u32)
+                        .product();
+                    let n_used_w2 = (w2_out_rows / m_w2.max(1)).max(1);
+                    if !k_w2.is_multiple_of(64) || !n_w2.is_multiple_of(4) || n_used_w2 != 1 {
+                        continue;
+                    }
+                    let Some(w2_uses) = consumers_map.get(w2_id) else {
+                        continue;
+                    };
+                    let [comb_id] = w2_uses.as_slice() else {
+                        continue;
+                    };
+                    let comb = graph.node(*comb_id);
+                    let Op::Custom {
+                        name: comb_name, ..
+                    } = &comb.op
+                    else {
+                        continue;
+                    };
+                    if comb_name != "ink2.moe_combine"
+                        || comb.inputs.first().copied() != Some(*w2_id)
+                    {
+                        continue;
+                    }
+                    let comb_has_scale = comb.inputs.len() >= 4;
+                    let w2_out_f16 =
+                        !comb_has_scale && crate::fused_ops_hook::has_moe_combine_f16();
+                    let w2_out_dt = if w2_out_f16 {
+                        crate::kreg_hook::KREG_DT_F16
+                    } else {
+                        crate::kreg_hook::KREG_DT_F32
+                    };
+                    if !crate::kreg_hook::serves_quant_step_dt(
+                        m_w2,
+                        n_w2,
+                        k_w2,
+                        w2_scheme_id,
+                        num_experts,
+                        n_used_w2,
+                        crate::kreg_hook::KREG_DT_F16,
+                        w2_out_dt,
+                    ) {
+                        continue;
+                    }
+                    let sc_off = arena.offset(*sc_id);
+                    let sc_end = sc_off + arena.len_of(*sc_id);
+                    let overlaps_sc = |id: NodeId| -> bool {
+                        if !arena.has(id) {
+                            return false;
+                        }
+                        let o = arena.offset(id);
+                        let e = o + arena.len_of(id);
+                        o < sc_end && sc_off < e
+                    };
+                    if overlaps_sc(in_id)
+                        || overlaps_sc(idx_id)
+                        || (has_scale && overlaps_sc(sc.inputs[1]))
+                    {
+                        continue;
+                    }
+                    moe_w13_situ_folded.insert(node.id);
+                    moe_w13_situ_plan.insert(
+                        *sc_id,
+                        Step::Ink2MoeW13SituF16 {
+                            rows: m,
+                            inter: inter as u32,
+                            k,
+                            num_experts,
+                            n_used,
+                            gate_cap,
+                            up_cap,
+                            round_bf16,
+                            has_scale,
+                            x_byte_off: arena.offset(in_id) as u64,
+                            w_byte_off: arena.offset(w_id) as u64,
+                            idx_byte_off: arena.offset(idx_id) as u64,
+                            scale_byte_off: if has_scale {
+                                arena.offset(sc.inputs[1]) as u64
+                            } else {
+                                0
+                            },
+                            out_byte_off: arena.offset(*sc_id) as u64,
+                        },
+                    );
+                    moe_w2_in_f16.insert(*w2_id);
+                    if w2_out_f16 {
+                        moe_w2_out_f16.insert(*w2_id);
+                        moe_combine_f16.insert(*comb_id);
+                    }
+                }
+            }
+        }
+        // Pass-2 Wave-2 Gate fusion peephole (`ALLOW_INEXACT=1` & `has_gate_up_post_wmma()`):
+        let mut gate_folded = std::collections::HashSet::<NodeId>::new();
+        let mut gate_plan: HashMap<NodeId, Step> = HashMap::new();
+        if crate::kreg_hook::wmma8_active()
+            && crate::kreg_hook::capture_mode()
+            && crate::fused_ops_hook::has_gate_up_post_wmma()
+            && std::env::var("INK2_W2_GATE_FUSE").as_deref() != Ok("0")
+        {
+            let graph_outputs: std::collections::HashSet<NodeId> =
+                graph.outputs.iter().copied().collect();
+            let mut consumers_map: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+            for n in graph.nodes() {
+                for &inp in &n.inputs {
+                    consumers_map.entry(inp).or_default().push(n.id);
+                }
+            }
+            let single_use = |id: NodeId| -> bool {
+                !graph_outputs.contains(&id) && consumers_map.get(&id).is_some_and(|v| v.len() == 1)
+            };
+            let is_param_named = |mut id: NodeId, want: &str| -> bool {
+                while matches!(&graph.node(id).op, Op::Expand { .. } | Op::Reshape { .. }) {
+                    id = graph.node(id).inputs[0];
+                }
+                matches!(&graph.node(id).op, Op::Param { name, .. } if name == want)
+            };
+            let unwrap_single_expand = |id: NodeId| -> (NodeId, Option<NodeId>) {
+                if matches!(&graph.node(id).op, Op::Expand { .. }) && single_use(id) {
+                    (graph.node(id).inputs[0], Some(id))
+                } else {
+                    (id, None)
+                }
+            };
+            let bf_round = |id: NodeId| -> Option<(NodeId, [NodeId; 2])> {
+                if !single_use(id) {
+                    return None;
+                }
+                let r = consumers_map.get(&id)?[0];
+                if !matches!(
+                    graph.node(r).op,
+                    Op::Cast {
+                        to: rlx_ir::DType::BF16
+                    }
+                ) || !single_use(r)
+                {
+                    return None;
+                }
+                let f = consumers_map.get(&r)?[0];
+                if !matches!(
+                    graph.node(f).op,
+                    Op::Cast {
+                        to: rlx_ir::DType::F32
+                    }
+                ) {
+                    return None;
+                }
+                Some((f, [r, f]))
+            };
+            let range_overlaps = |a: NodeId, b: NodeId| -> bool {
+                if !arena.has(a) || !arena.has(b) {
+                    return true;
+                }
+                let a0 = arena.offset(a);
+                let a1 = a0 + arena.len_of(a);
+                let b0 = arena.offset(b);
+                let b1 = b0 + arena.len_of(b);
+                a0 < b1 && b0 < a1
+            };
+            let match_norm_mul = |out_id: NodeId| -> Option<(NodeId, bool, Vec<NodeId>)> {
+                let mut folded = Vec::new();
+                let (mul_id, is_bf) = match &graph.node(out_id).op {
+                    Op::Cast {
+                        to: rlx_ir::DType::F32,
+                    } => {
+                        if !single_use(out_id) {
+                            return None;
+                        }
+                        let bf_id = graph.node(out_id).inputs[0];
+                        if !matches!(
+                            graph.node(bf_id).op,
+                            Op::Cast {
+                                to: rlx_ir::DType::BF16
+                            }
+                        ) || !single_use(bf_id)
+                        {
+                            return None;
+                        }
+                        folded.push(out_id);
+                        folded.push(bf_id);
+                        (graph.node(bf_id).inputs[0], true)
+                    }
+                    _ => (out_id, false),
+                };
+                if !single_use(mul_id) {
+                    return None;
+                }
+                let mul_n = graph.node(mul_id);
+                let Op::Binary(rlx_ir::op::BinaryOp::Mul) = &mul_n.op else {
+                    return None;
+                };
+                folded.push(mul_id);
+                let try_pair = |x: NodeId, irms_in: NodeId| -> Option<Vec<NodeId>> {
+                    let (irms, exp_irms) = unwrap_single_expand(irms_in);
+                    if !single_use(irms) {
+                        return None;
+                    }
+                    let Op::Activation(rlx_ir::op::Activation::Recip) = &graph.node(irms).op else {
+                        return None;
+                    };
+                    let root = graph.node(irms).inputs[0];
+                    if !single_use(root) {
+                        return None;
+                    }
+                    let Op::Activation(rlx_ir::op::Activation::Sqrt) = &graph.node(root).op else {
+                        return None;
+                    };
+                    let s = graph.node(root).inputs[0];
+                    if !single_use(s) {
+                        return None;
+                    }
+                    let Op::Binary(rlx_ir::op::BinaryOp::Add) = &graph.node(s).op else {
+                        return None;
+                    };
+                    let s_in = &graph.node(s).inputs;
+                    let mean = if is_param_named(s_in[0], "k.eps") {
+                        s_in[1]
+                    } else if is_param_named(s_in[1], "k.eps") {
+                        s_in[0]
+                    } else {
+                        return None;
+                    };
+                    if !single_use(mean) {
+                        return None;
+                    }
+                    let Op::Binary(rlx_ir::op::BinaryOp::Div) = &graph.node(mean).op else {
+                        return None;
+                    };
+                    let m_in = &graph.node(mean).inputs;
+                    if !is_param_named(m_in[1], "k.hidden") {
+                        return None;
+                    }
+                    let ss = m_in[0];
+                    if !single_use(ss) {
+                        return None;
+                    }
+                    let Op::Reduce {
+                        op: rlx_ir::op::ReduceOp::Sum,
+                        ..
+                    } = &graph.node(ss).op
+                    else {
+                        return None;
+                    };
+                    let sq = graph.node(ss).inputs[0];
+                    if !single_use(sq) {
+                        return None;
+                    }
+                    let Op::Binary(rlx_ir::op::BinaryOp::Mul) = &graph.node(sq).op else {
+                        return None;
+                    };
+                    if graph.node(sq).inputs != [x, x] {
+                        return None;
+                    }
+                    let mut v = vec![irms, root, s, mean, ss, sq];
+                    if let Some(e) = exp_irms {
+                        v.push(e);
+                    }
+                    Some(v)
+                };
+                if let Some(extra) = try_pair(mul_n.inputs[0], mul_n.inputs[1]) {
+                    folded.extend(extra);
+                    Some((mul_n.inputs[0], is_bf, folded))
+                } else if let Some(extra) = try_pair(mul_n.inputs[1], mul_n.inputs[0]) {
+                    folded.extend(extra);
+                    Some((mul_n.inputs[1], is_bf, folded))
+                } else {
+                    None
+                }
+            };
+            for node in graph.nodes() {
+                if !matches!(&node.op, Op::MatMul) {
+                    continue;
+                }
+                let joined_id = node.inputs[0];
+                let z_dims = node.shape.dims();
+                if z_dims.len() < 2 {
+                    continue;
+                }
+                let r = z_dims[z_dims.len() - 1].unwrap_static();
+                let rows = (node.shape.num_elements().unwrap_or(0)) / r.max(1);
+                if rows < 33 || r == 0 || r > 128 {
+                    continue;
+                }
+                let zeta_id = bf_round(node.id).map(|(f, _)| f).unwrap_or(node.id);
+                let Some(z_uses) = consumers_map.get(&zeta_id) else {
+                    continue;
+                };
+                if z_uses.len() != 2 {
+                    continue;
+                }
+                let (m1, m2) = (z_uses[0], z_uses[1]);
+                if !matches!(&graph.node(m1).op, Op::MatMul)
+                    || !matches!(&graph.node(m2).op, Op::MatMul)
+                {
+                    continue;
+                }
+                if graph.node(m1).inputs.first().copied() != Some(zeta_id)
+                    || graph.node(m2).inputs.first().copied() != Some(zeta_id)
+                {
+                    continue;
+                }
+                let wf1 = graph.node(m1).inputs[1];
+                let wf2 = graph.node(m2).inputs[1];
+                if !single_use(m1) || !single_use(m2) {
+                    continue;
+                }
+                let t1 = consumers_map[&m1][0];
+                let t2 = consumers_map[&m2][0];
+                if !matches!(
+                    &graph.node(t1).op,
+                    Op::Activation(rlx_ir::op::Activation::Tanh)
+                ) || !matches!(
+                    &graph.node(t2).op,
+                    Op::Activation(rlx_ir::op::Activation::Tanh)
+                ) || !single_use(t1)
+                    || !single_use(t2)
+                {
+                    continue;
+                }
+                let match_post = |f_node: NodeId,
+                                  g_node: NodeId,
+                                  _wf: NodeId,
+                                  _wg: NodeId|
+                 -> Option<(NodeId, NodeId, NodeId, Vec<NodeId>)> {
+                    let keep = consumers_map.get(&f_node)?[0];
+                    let Op::Binary(rlx_ir::op::BinaryOp::Sub) = &graph.node(keep).op else {
+                        return None;
+                    };
+                    let k_in = &graph.node(keep).inputs;
+                    if k_in[1] != f_node || !is_param_named(k_in[0], "k.one") || !single_use(keep) {
+                        return None;
+                    }
+                    let old = consumers_map.get(&keep)?[0];
+                    let Op::Binary(rlx_ir::op::BinaryOp::Mul) = &graph.node(old).op else {
+                        return None;
+                    };
+                    let o_in = &graph.node(old).inputs;
+                    let h_id = if o_in[0] == keep {
+                        o_in[1]
+                    } else if o_in[1] == keep {
+                        o_in[0]
+                    } else {
+                        return None;
+                    };
+                    if !single_use(old) {
+                        return None;
+                    }
+                    let new = consumers_map.get(&g_node)?[0];
+                    let Op::Binary(rlx_ir::op::BinaryOp::Mul) = &graph.node(new).op else {
+                        return None;
+                    };
+                    let n_in = &graph.node(new).inputs;
+                    let m_id = if n_in[0] == g_node {
+                        n_in[1]
+                    } else if n_in[1] == g_node {
+                        n_in[0]
+                    } else {
+                        return None;
+                    };
+                    if !single_use(new) {
+                        return None;
+                    }
+                    let out = consumers_map.get(&old)?[0];
+                    if consumers_map.get(&new)?[0] != out {
+                        return None;
+                    }
+                    let Op::Binary(rlx_ir::op::BinaryOp::Add) = &graph.node(out).op else {
+                        return None;
+                    };
+                    let out_in = &graph.node(out).inputs;
+                    if !((out_in[0] == old && out_in[1] == new)
+                        || (out_in[0] == new && out_in[1] == old))
+                    {
+                        return None;
+                    }
+                    if graph.node(h_id).shape != graph.node(out).shape
+                        || graph.node(m_id).shape != graph.node(out).shape
+                    {
+                        return None;
+                    }
+                    Some((h_id, m_id, out, vec![m1, m2, t1, t2, keep, old, new]))
+                };
+                let matched = if let Some(res) = match_post(t1, t2, wf1, wf2) {
+                    Some((wf1, wf2, res))
+                } else {
+                    match_post(t2, t1, wf2, wf1).map(|res| (wf2, wf1, res))
+                };
+                let Some((wf_id, wg_id, (h_id, m_id, out_id, post_fold))) = matched else {
+                    continue;
+                };
+                let d_dims = graph.node(out_id).shape.dims();
+                let d = d_dims[d_dims.len() - 1].unwrap_static();
+                if (rows * d) != graph.node(out_id).shape.num_elements().unwrap_or(0) {
+                    continue;
+                }
+                let out_off = arena.offset(out_id);
+                let h_off = arena.offset(h_id);
+                let m_off = arena.offset(m_id);
+                if range_overlaps(out_id, zeta_id)
+                    || range_overlaps(out_id, wf_id)
+                    || range_overlaps(out_id, wg_id)
+                    || (out_off != h_off && range_overlaps(out_id, h_id))
+                    || (out_off != m_off && range_overlaps(out_id, m_id))
+                {
+                    continue;
+                }
+                for id in post_fold {
+                    gate_folded.insert(id);
+                }
+                gate_plan.insert(
+                    out_id,
+                    Step::Ink2FusedOp {
+                        kind: crate::fused_ops_hook::Ink2FusedKind::GateUpPostWmma {
+                            rows: rows as i32,
+                            d: d as i32,
+                            r: r as i32,
+                        },
+                        in_byte_offs: vec![
+                            arena.offset(h_id) as u64,
+                            arena.offset(m_id) as u64,
+                            arena.offset(zeta_id) as u64,
+                            arena.offset(wf_id) as u64,
+                            arena.offset(wg_id) as u64,
+                        ],
+                        out_byte_off: arena.offset(out_id) as u64,
+                    },
+                );
+                let joined_n = graph.node(joined_id);
+                if matches!(joined_n.op, Op::Concat { .. })
+                    && joined_n.inputs.len() == 2
+                    && single_use(joined_id)
+                    && !concat_absorbed.contains(&joined_id)
+                    && !range_overlaps(joined_id, h_id)
+                    && !range_overlaps(joined_id, m_id)
+                    && let (Some((xh, bfh, fh)), Some((xm, bfm, fm))) = (
+                        match_norm_mul(joined_n.inputs[0]),
+                        match_norm_mul(joined_n.inputs[1]),
+                    )
+                    && xh == h_id
+                    && xm == m_id
+                    && bfh == bfm
+                {
+                    for id in fh.into_iter().chain(fm.into_iter()) {
+                        gate_folded.insert(id);
+                    }
+                    gate_plan.insert(
+                        joined_id,
+                        Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::GatePre {
+                                rows: rows as i32,
+                                d: d as i32,
+                                eps: 1e-6f32,
+                                round_bf16: i32::from(bfh),
+                            },
+                            in_byte_offs: vec![
+                                arena.offset(h_id) as u64,
+                                arena.offset(m_id) as u64,
+                            ],
+                            out_byte_off: arena.offset(joined_id) as u64,
+                        },
+                    );
+                }
+            }
+        }
         for node in graph.nodes() {
-            if gn_act_folded.contains(&node.id) {
+            if gn_act_folded.contains(&node.id)
+                || concat_absorbed.contains(&node.id)
+                || moe_w13_situ_folded.contains(&node.id)
+                || gate_folded.contains(&node.id)
+            {
+                continue;
+            }
+            if let Some(step) = gate_plan.get(&node.id) {
+                schedule.push(step.clone());
                 continue;
             }
             let elems = node.shape.num_elements().unwrap_or(0) as u32;
@@ -361,6 +1233,8 @@ impl RocmExecutable {
                                 in_off: elem_off_u32(arena.offset(node.inputs[0])),
                                 out_off: elem_off_u32(arena.offset(node.id)),
                                 op,
+                                row_elems: 0,
+                                row_stride: 0,
                             });
                         }
                         CastLower::Complex(mode) => {
@@ -756,11 +1630,23 @@ impl RocmExecutable {
                     });
                 }
                 Op::Activation(act) => {
+                    let (in_off, row_elems, row_stride) =
+                        if let Some(sr) = strided_plan.unary_reads.get(&node.id) {
+                            (
+                                elem_off_u32(arena.offset(sr.parent_id)) + sr.elem_delta,
+                                sr.row_elems,
+                                sr.row_stride,
+                            )
+                        } else {
+                            (elem_off_u32(arena.offset(node.inputs[0])), 0, 0)
+                        };
                     schedule.push(Step::Unary {
                         n: elems,
-                        in_off: elem_off_u32(arena.offset(node.inputs[0])),
+                        in_off,
                         out_off: elem_off_u32(arena.offset(node.id)),
                         op: activation_op_id(*act),
+                        row_elems,
+                        row_stride,
                     });
                 }
                 Op::Compare(cop) => {
@@ -990,11 +1876,21 @@ impl RocmExecutable {
                         .map(|d| d.unwrap_static() as u32)
                         .product::<u32>()
                         .max(1);
+                    let (in_off, in_row_stride) =
+                        if let Some(sr) = strided_plan.softmax_reads.get(&node.id) {
+                            (
+                                elem_off_u32(arena.offset(sr.parent_id)) + sr.elem_delta,
+                                sr.in_row_stride,
+                            )
+                        } else {
+                            (elem_off_u32(arena.offset(in_id)), 0)
+                        };
                     schedule.push(Step::Softmax {
                         outer,
                         inner,
                         stride: 1,
-                        in_off: elem_off_u32(arena.offset(in_id)),
+                        in_row_stride,
+                        in_off,
                         out_off: elem_off_u32(arena.offset(node.id)),
                     });
                 }
@@ -1090,10 +1986,22 @@ impl RocmExecutable {
                     } else {
                         gamma_id
                     };
+                    let (in_off, group_rows, group_stride) =
+                        if let Some(sr) = strided_plan.norm_reads.get(&node.id) {
+                            (
+                                elem_off_u32(arena.offset(sr.parent_id)) + sr.elem_delta,
+                                sr.group_rows,
+                                sr.group_stride,
+                            )
+                        } else {
+                            (elem_off_u32(arena.offset(in_id)), 0, 0)
+                        };
                     schedule.push(Step::LayerNorm {
                         outer,
                         inner,
-                        in_off: elem_off_u32(arena.offset(in_id)),
+                        group_rows,
+                        group_stride,
+                        in_off,
                         out_off: elem_off_u32(arena.offset(node.id)),
                         gamma_off: elem_off_u32(arena.offset(gamma_id)),
                         beta_off: elem_off_u32(arena.offset(beta_id)),
@@ -1397,6 +2305,9 @@ impl RocmExecutable {
                     });
                 }
                 Op::Narrow { axis, start, len } => {
+                    if strided_plan.elided_narrows.contains(&node.id) {
+                        continue;
+                    }
                     let in_id = node.inputs[0];
                     let in_dims = graph.node(in_id).shape.dims();
                     // Complex packs `lanes` contiguous f32 per element. The lane
@@ -1421,6 +2332,11 @@ impl RocmExecutable {
                         .max(1)
                         * lanes;
                     let axis_in = in_dims[*axis].unwrap_static() as u32;
+                    let src_off = arena.offset(in_id) + *start * (inner / lanes) as usize * 4;
+                    if outer == 1 && src_off == arena.offset(node.id) {
+                        continue;
+                    }
+                    let sched_idx = schedule.len();
                     schedule.push(Step::Narrow {
                         total: elems * lanes,
                         outer,
@@ -1431,6 +2347,15 @@ impl RocmExecutable {
                         in_off: elem_off_u32(arena.offset(in_id)),
                         out_off: elem_off_u32(arena.offset(node.id)),
                     });
+                    if rlx_opt::memory::is_static_weight_tensor(
+                        &graph,
+                        node.id,
+                        &mut static_weight_memo,
+                    ) && arena.has(node.id)
+                        && offset_owner_count.get(&arena.offset(node.id)).copied() == Some(1)
+                    {
+                        static_once_steps.insert(sched_idx);
+                    }
                 }
                 Op::Transpose { perm } => {
                     let in_id = node.inputs[0];
@@ -1479,8 +2404,10 @@ impl RocmExecutable {
                     });
                 }
                 Op::Expand { target_shape } => {
-                    if elide_expand.contains(&node.id) {
-                        continue; // read through strides by its BinaryBroadcast readers
+                    if elide_expand.contains(&node.id)
+                        || strided_plan.elided_expands.contains(&node.id)
+                    {
+                        continue; // read through strides by its BinaryBroadcast or MoE readers
                     }
                     let in_id = node.inputs[0];
                     let in_shape = graph.node(in_id).shape.dims();
@@ -1554,14 +2481,10 @@ impl RocmExecutable {
                     });
                 }
                 Op::Concat { axis } => {
+                    if strided_plan.elided_concats.contains(&node.id) {
+                        continue;
+                    }
                     let sched_before = schedule.len();
-                    // Caller convention: one Step::Concat per input, copying
-                    // each input's slice into the output at the right axis offset.
-                    // Complex packs `lanes` contiguous f32 per element; the lane
-                    // axis is innermost, so `axis`/axis offsets stay element-
-                    // indexed and only the per-copy contiguous `inner` count (and
-                    // each input's total copy length) scale by lanes so whole
-                    // complex elements move as a group. lanes=1 ⇒ strict no-op.
                     let lanes: u32 = match node.shape.dtype() {
                         rlx_ir::DType::C64 => 2,
                         rlx_ir::DType::C128 => 4,
@@ -1581,25 +2504,58 @@ impl RocmExecutable {
                         .max(1)
                         * lanes;
                     let axis_out_size = out_dims[*axis].unwrap_static() as u32;
-                    for &in_id in &node.inputs {
-                        let in_dims = graph.node(in_id).shape.dims();
-                        let axis_in = in_dims[*axis].unwrap_static() as u32;
-                        let total: u32 = in_dims
-                            .iter()
-                            .map(|d| d.unwrap_static() as u32)
-                            .product::<u32>()
-                            * lanes;
-                        schedule.push(Step::Concat {
-                            total,
+                    if concat_multi {
+                        let leaves: &[NodeId] = match concat_flat.get(&node.id) {
+                            Some(l) => l,
+                            None => &node.inputs,
+                        };
+                        let mut in_lens = Vec::with_capacity(leaves.len());
+                        let mut leaf_offs = Vec::with_capacity(leaves.len());
+                        let mut span = 0u32;
+                        for &l in leaves {
+                            let len = graph.node(l).shape.dims()[*axis].unwrap_static() as u32;
+                            in_lens.push(len);
+                            leaf_offs.push(elem_off_u32(arena.offset(l)));
+                            span += len;
+                        }
+                        schedule.push(Step::ConcatMulti {
                             outer,
                             inner,
-                            axis_in_size: axis_in,
+                            span,
                             axis_out_size,
-                            start,
-                            in_off: elem_off_u32(arena.offset(in_id)),
+                            start: 0,
+                            in_lens,
+                            in_offs: leaf_offs,
                             out_off: elem_off_u32(arena.offset(node.id)),
                         });
-                        start += axis_in;
+                    } else {
+                        for group in node.inputs.chunks(4) {
+                            let mut ends = [0u32; 3];
+                            let mut in_offs = [0u32; 4];
+                            let mut span = 0u32;
+                            for (j, &in_id) in group.iter().enumerate() {
+                                span +=
+                                    graph.node(in_id).shape.dims()[*axis].unwrap_static() as u32;
+                                if j < 3 {
+                                    ends[j] = span;
+                                }
+                                in_offs[j] = elem_off_u32(arena.offset(in_id));
+                            }
+                            ends[group.len().min(3)..].fill(span);
+                            schedule.push(Step::Concat {
+                                total: outer * span * inner,
+                                inner,
+                                span,
+                                axis_out_size,
+                                start,
+                                ends,
+                                in_offs,
+                                n_in: group.len() as u32,
+                                out_off: elem_off_u32(arena.offset(node.id)),
+                                neg_mask: 0,
+                            });
+                            start += span;
+                        }
                     }
                     if rlx_opt::memory::is_static_weight_tensor(
                         &graph,
@@ -1630,8 +2586,8 @@ impl RocmExecutable {
                     let v_id = node.inputs[2];
                     let q_shape = graph.node(q_id).shape.dims();
                     let k_shape = graph.node(k_id).shape.dims();
-                    if q_shape.len() != 4 {
-                        panic!("rlx-rocm Attention: unfuse should have promoted to rank-4");
+                    if q_shape.len() < 3 || q_shape.len() > 4 {
+                        panic!("rlx-rocm Attention: expected rank 3 or 4 Q tensor");
                     }
                     let q_ir = graph.node(q_id).shape.clone();
                     let k_ir = graph.node(k_id).shape.clone();
@@ -1641,20 +2597,22 @@ impl RocmExecutable {
                     let seq_q = geom.seq_q as u32;
                     let seq_k = geom.seq_k as u32;
                     let hd = *head_dim as u32;
-                    // The op's own score scale: Gemma 4 sets 1.0 (Q is RMS-normed
-                    // per head), and the 1/sqrt(head_dim) default would crush its
-                    // scores. rlx-cuda reads it the same way.
                     let scale = score_scale.unwrap_or(1.0_f32 / (hd as f32).sqrt());
-                    // Gemma 2 attention logit soft-cap (0 = disabled). Applied
-                    // pre-mask in the kernel; matches rlx-cpu executor.rs and rlx-cuda.
                     let softcap_bits = attn_logit_softcap.unwrap_or(0.0).to_bits();
-                    let mask_shape = if matches!(mask_kind, MaskKind::Custom | MaskKind::Bias) {
-                        Some(graph.node(node.inputs[3]).shape.dims())
+                    let mask_node_id = if matches!(mask_kind, MaskKind::Custom | MaskKind::Bias) {
+                        Some(
+                            strided_plan
+                                .attn_mask_reads
+                                .get(&node.id)
+                                .copied()
+                                .unwrap_or(node.inputs[3]),
+                        )
                     } else {
                         None
                     };
+                    let mask_shape = mask_node_id.map(|id| graph.node(id).shape.dims());
                     let packed_parent = packed_bshd_attn.get(&node.id).copied();
-                    let st = if let Some((_, head_width)) = packed_parent {
+                    let mut st = if let Some((_, head_width)) = packed_parent {
                         let (qb, qh, qs) =
                             rlx_ir::packed_bshd_qkv_strides(head_width as usize, hd, seq_q);
                         let (ob, oh, os) =
@@ -1690,28 +2648,65 @@ impl RocmExecutable {
                             mask_shape,
                         )
                     };
-                    let (q_off, k_off, v_off) = if let Some((parent, head_width)) = packed_parent {
-                        let p = elem_off_u32(arena.offset(parent));
-                        (
-                            p,
-                            p.saturating_add(head_width),
-                            p.saturating_add(head_width * 2),
+                    let (mut q_off, mut k_off, mut v_off) =
+                        if let Some((parent, head_width)) = packed_parent {
+                            let p = elem_off_u32(arena.offset(parent));
+                            (
+                                p,
+                                p.saturating_add(head_width),
+                                p.saturating_add(head_width * 2),
+                            )
+                        } else {
+                            (
+                                elem_off_u32(arena.offset(q_id)),
+                                elem_off_u32(arena.offset(k_id)),
+                                elem_off_u32(arena.offset(v_id)),
+                            )
+                        };
+                    let mut kv_group_size = 1u32;
+                    let mut k_prefix_off = 0u32;
+                    let mut v_prefix_off = 0u32;
+                    let mut kv_prefix_len = 0u32;
+                    if packed_parent.is_none()
+                        && let (Some(kr), Some(vr)) = (
+                            strided_plan.attn_k_reads.get(&node.id),
+                            strided_plan.attn_v_reads.get(&node.id),
                         )
-                    } else {
-                        (
-                            elem_off_u32(arena.offset(q_id)),
-                            elem_off_u32(arena.offset(k_id)),
-                            elem_off_u32(arena.offset(v_id)),
-                        )
-                    };
+                    {
+                        kv_group_size = kr.kv_group_size;
+                        k_off = elem_off_u32(arena.offset(kr.src_id));
+                        v_off = elem_off_u32(arena.offset(vr.src_id));
+                        if let (Some((kp, kpl)), Some((vp, vpl))) = (kr.prefix, vr.prefix)
+                            && kpl == vpl
+                        {
+                            k_prefix_off = elem_off_u32(arena.offset(kp));
+                            v_prefix_off = elem_off_u32(arena.offset(vp));
+                            kv_prefix_len = kpl;
+                        }
+                        let (kb, kh, ks) = rlx_ir::strides_bshd(kr.in_heads, hd, seq_k);
+                        let (vb, vh, vs) = rlx_ir::strides_bshd(vr.in_heads, hd, seq_k);
+                        st.k_batch = kb;
+                        st.k_head = kh;
+                        st.k_seq = ks;
+                        st.v_batch = vb;
+                        st.v_head = vh;
+                        st.v_seq = vs;
+                    }
+                    let _ = &mut q_off;
                     let (mask_kind_id, mask_off, window) = match mask_kind {
                         MaskKind::None => (0u32, 0u32, 0u32),
                         MaskKind::Causal => (1u32, 0u32, 0u32),
-                        MaskKind::Custom => {
-                            (2u32, elem_off_u32(arena.offset(node.inputs[3])), 0u32)
-                        }
+                        MaskKind::Custom => (
+                            2u32,
+                            elem_off_u32(arena.offset(mask_node_id.unwrap())),
+                            0u32,
+                        ),
                         MaskKind::SlidingWindow(w) => (3u32, 0u32, *w as u32),
-                        MaskKind::Bias => (4u32, elem_off_u32(arena.offset(node.inputs[3])), 0u32),
+                        MaskKind::Bias => (
+                            4u32,
+                            elem_off_u32(arena.offset(mask_node_id.unwrap())),
+                            0u32,
+                        ),
                     };
                     schedule.push(Step::Attention {
                         batch,
@@ -1744,6 +2739,10 @@ impl RocmExecutable {
                         o_batch_stride: st.o_batch,
                         o_head_stride: st.o_head,
                         o_seq_stride: st.o_seq,
+                        kv_group_size,
+                        k_prefix_off,
+                        v_prefix_off,
+                        kv_prefix_len,
                     });
                 }
                 Op::AttentionBackward {
@@ -1922,12 +2921,18 @@ impl RocmExecutable {
                         .map(|d| d.unwrap_static() as u32)
                         .product::<u32>()
                         .max(1);
+                    let scratch_off = if topk_split_eligible(outer, inner, *k as u32) {
+                        elem_off_u32(topk_scratch_off)
+                    } else {
+                        0
+                    };
                     schedule.push(Step::TopK {
                         outer,
                         inner,
                         k: *k as u32,
                         in_off: elem_off_u32(arena.offset(in_id)),
                         out_off: elem_off_u32(arena.offset(node.id)),
+                        scratch_off,
                     });
                 }
                 Op::GroupedMatMul => {
@@ -2006,6 +3011,12 @@ impl RocmExecutable {
                             k,
                             n,
                             scheme_id: crate::gguf_host::gguf_scheme_id(*scheme),
+                            dtype_in: if wo_in_f16.contains(&node.id) {
+                                crate::kreg_hook::KREG_DT_F16
+                            } else {
+                                crate::kreg_hook::KREG_DT_F32
+                            },
+                            dtype_out: crate::kreg_hook::KREG_DT_F32,
                             x_byte_off: arena.offset(x_id) as u64,
                             w_byte_off: arena.offset(w_id) as u64,
                             out_byte_off: arena.offset(node.id) as u64,
@@ -2084,16 +3095,53 @@ impl RocmExecutable {
                     let slab_bytes = (k as usize * n as usize) / block_elems * block_bytes;
                     let total_bytes = graph.node(w_id).shape.num_elements().unwrap();
                     let ne = (total_bytes / slab_bytes.max(1)) as u32;
+                    let out_rows: u32 = out_dims[..out_dims.len() - 1]
+                        .iter()
+                        .map(|d| d.unwrap_static() as u32)
+                        .product();
+                    let n_used = (out_rows / m.max(1)).max(1);
+                    let dtype_in = if moe_w2_in_f16.contains(&node.id) {
+                        crate::kreg_hook::KREG_DT_F16
+                    } else {
+                        crate::kreg_hook::KREG_DT_F32
+                    };
+                    let dtype_out = if moe_w2_out_f16.contains(&node.id) {
+                        crate::kreg_hook::KREG_DT_F16
+                    } else {
+                        crate::kreg_hook::KREG_DT_F32
+                    };
+                    let (x_byte_off, x_row_div) =
+                        if let Some(xr) = strided_plan.grouped_gguf_x.get(&node.id) {
+                            (arena.offset(xr.src_id) as u64, xr.x_row_div)
+                        } else {
+                            (arena.offset(in_id) as u64, 1)
+                        };
+                    let (idx_byte_off, idx_width, idx_row_stride) =
+                        if let Some(ir) = strided_plan.grouped_gguf_idx.get(&node.id) {
+                            (
+                                arena.offset(ir.parent_id) as u64 + ir.byte_delta,
+                                ir.idx_width,
+                                ir.idx_row_stride,
+                            )
+                        } else {
+                            (arena.offset(idx_id) as u64, 1, 1)
+                        };
                     schedule.push(Step::DequantGroupedMatmulGguf {
                         m,
                         k,
                         n,
                         num_experts: ne,
                         scheme_id: crate::gguf_host::gguf_scheme_id(*scheme),
-                        x_byte_off: arena.offset(in_id) as u64,
+                        n_used,
+                        dtype_in,
+                        dtype_out,
+                        x_byte_off,
                         w_byte_off: arena.offset(w_id) as u64,
-                        idx_byte_off: arena.offset(idx_id) as u64,
+                        idx_byte_off,
                         out_byte_off: arena.offset(node.id) as u64,
+                        x_row_div,
+                        idx_width,
+                        idx_row_stride,
                     });
                 }
                 Op::DequantGroupedMatMulMlx { scheme } => {
@@ -2429,20 +3477,40 @@ impl RocmExecutable {
                     } else {
                         0
                     };
+                    let (batch, seq, heads) = (
+                        q_shape.dim(0).unwrap_static(),
+                        q_shape.dim(1).unwrap_static(),
+                        q_shape.dim(2).unwrap_static(),
+                    );
+                    let out_elems = batch * seq * heads * *state_size;
+                    let ckpt_elems = out_elems * *state_size;
+                    let save_checkpoints =
+                        *carry_state && node.shape.num_elements() == Some(out_elems + ckpt_elems);
+                    let (v_byte_off, v_row_stride) =
+                        if let Some(vr) = strided_plan.gdn_v_reads.get(&node.id) {
+                            (
+                                arena.offset(vr.parent_id) as u64 + vr.byte_delta,
+                                vr.v_row_stride,
+                            )
+                        } else {
+                            (arena.offset(node.inputs[2]) as u64, 0)
+                        };
                     schedule.push(Step::GatedDeltaNet {
                         q_byte_off: arena.offset(q_id) as u64,
                         k_byte_off: arena.offset(node.inputs[1]) as u64,
-                        v_byte_off: arena.offset(node.inputs[2]) as u64,
+                        v_byte_off,
                         g_byte_off: arena.offset(node.inputs[3]) as u64,
                         beta_byte_off: arena.offset(node.inputs[4]) as u64,
                         state_byte_off: state_off as u64,
                         dst_byte_off: arena.offset(node.id) as u64,
-                        batch: q_shape.dim(0).unwrap_static() as u32,
-                        seq: q_shape.dim(1).unwrap_static() as u32,
-                        heads: q_shape.dim(2).unwrap_static() as u32,
+                        batch: batch as u32,
+                        seq: seq as u32,
+                        heads: heads as u32,
                         state_size: *state_size as u32,
                         use_carry: *carry_state,
                         gate_per_channel: *gate_per_channel,
+                        save_checkpoints,
+                        v_row_stride,
                     });
                 }
                 Op::Lstm {
@@ -2702,6 +3770,803 @@ impl RocmExecutable {
                     }
                 }
                 Op::Custom { name, attrs, .. } => match name.as_str() {
+                    "ink2.rms_norm" => {
+                        let d = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let round_bf16 = i32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let has_w = node.inputs.len() >= 2;
+                        let rows = (node.shape.num_elements().unwrap_or(0) as i32) / d.max(1);
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::RmsNorm {
+                                rows,
+                                d,
+                                eps,
+                                round_bf16,
+                                has_w,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.l2_clip" => {
+                        let heads_lo = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let d = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let thr = f32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let round_bf16 = i32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let flags = u32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        let heads_28 = attrs
+                            .get(24..28)
+                            .and_then(|b| b.try_into().ok())
+                            .map(i32::from_le_bytes)
+                            .unwrap_or(0);
+                        let heads = if heads_28 > 0 { heads_28 } else { heads_lo };
+                        let rows = (node.shape.num_elements().unwrap_or(0) as i32) / d.max(1);
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::L2Clip {
+                                rows,
+                                heads,
+                                d,
+                                thr,
+                                eps,
+                                round_bf16,
+                                has_scale: (flags & 1) != 0,
+                                has_tau: (flags & 2) != 0,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.ar_mix" => {
+                        let n_src = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let d = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let res_scale = f32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let round_bf16 = i32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let has_norm = u32::from_le_bytes(attrs[20..24].try_into().unwrap()) != 0;
+                        let rows = (node.shape.num_elements().unwrap_or(0) as i32) / d.max(1);
+                        let q_broadcast =
+                            (graph.node(node.inputs[0]).shape.num_elements().unwrap_or(0) as i32)
+                                <= d;
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::ArMix {
+                                rows,
+                                n_src,
+                                d,
+                                eps,
+                                res_scale,
+                                round_bf16,
+                                has_norm,
+                                q_broadcast,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.ar_mix_4q" => {
+                        let d = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let res_scale = f32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let rows = (node.shape.num_elements().unwrap_or(0) as i32) / (4 * d.max(1));
+                        // Upstream `flow.rs` passes `[b0, out, q0, q1, q2, q3]`; provider expects
+                        // `[q0..q3, b0, out]`.
+                        let reordered = [
+                            node.inputs[2],
+                            node.inputs[3],
+                            node.inputs[4],
+                            node.inputs[5],
+                            node.inputs[0],
+                            node.inputs[1],
+                        ];
+                        let q_broadcast =
+                            (graph.node(reordered[0]).shape.num_elements().unwrap_or(0) as i32)
+                                <= d;
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::ArMixMulti {
+                                rows,
+                                n_src: 2,
+                                nq: 4,
+                                d,
+                                eps,
+                                res_scale,
+                                round_bf16: 0,
+                                has_norm: false,
+                                q_broadcast,
+                            },
+                            in_byte_offs: reordered
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.ar_mix_multi" => {
+                        let n_src = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let d = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let res_scale = f32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let round_bf16 = i32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let has_norm = u32::from_le_bytes(attrs[20..24].try_into().unwrap()) != 0;
+                        let nq = i32::from_le_bytes(attrs[24..28].try_into().unwrap());
+                        let rows = (node.shape.num_elements().unwrap_or(0) as i32)
+                            / (d.max(1) * nq.max(1));
+                        let q_broadcast =
+                            (graph.node(node.inputs[0]).shape.num_elements().unwrap_or(0) as i32)
+                                <= d;
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::ArMixMulti {
+                                rows,
+                                n_src,
+                                nq,
+                                d,
+                                eps,
+                                res_scale,
+                                round_bf16,
+                                has_norm,
+                                q_broadcast,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.rms_norm3" => {
+                        let d = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let round_bf16 = i32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let rows = (node.shape.num_elements().unwrap_or(0) as i32) / (3 * d.max(1));
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::RmsNorm3 {
+                                rows,
+                                d,
+                                eps,
+                                round_bf16,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.conv_buf" => {}
+                    "ink2.sconv4_y" => {
+                        let c = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let heads = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let round_bf16 = i32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let rows = (node.shape.num_elements().unwrap_or(0) as i32) / c.max(1);
+                        let upstream_flags = if attrs.len() == 20 {
+                            let f = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                            let exp_ins = 3 + usize::from((f & 1) != 0) + usize::from((f & 2) != 0);
+                            (f <= 3 && node.inputs.len() == exp_ins).then_some(f)
+                        } else {
+                            None
+                        };
+                        if let Some(f) = upstream_flags {
+                            let has_dyn = (f & 1) != 0;
+                            let has_res = (f & 2) != 0;
+                            let n_in = 3 + usize::from(has_dyn);
+                            let out_byte_off = arena.offset(node.id) as u64;
+                            schedule.push(Step::Ink2FusedOp {
+                                kind: crate::fused_ops_hook::Ink2FusedKind::Sconv4Y {
+                                    rows,
+                                    c,
+                                    heads,
+                                    round_bf16,
+                                    has_dyn,
+                                    hist_byte_off: u64::MAX,
+                                    state_byte_off: u64::MAX,
+                                    post_norm: 0,
+                                    tail: 0,
+                                    clip_thr: 0.0,
+                                },
+                                in_byte_offs: node.inputs[..n_in]
+                                    .iter()
+                                    .map(|&id| arena.offset(id) as u64)
+                                    .collect(),
+                                out_byte_off,
+                            });
+                            if has_res {
+                                let res_id = node.inputs[n_in];
+                                schedule.push(Step::Binary {
+                                    n: (rows as u32) * (c as u32),
+                                    a_off: elem_off_u32(out_byte_off as usize),
+                                    b_off: elem_off_u32(arena.offset(res_id)),
+                                    c_off: elem_off_u32(out_byte_off as usize),
+                                    op: 0,
+                                });
+                            }
+                        } else {
+                            let has_dyn = node.inputs.len() >= 4
+                                && graph.node(node.inputs[3]).shape.rank() == 4;
+                            let hist_row = if attrs.len() >= 16 {
+                                i32::from_le_bytes(attrs[12..16].try_into().unwrap())
+                            } else {
+                                -1
+                            };
+                            let hist_byte_off = if hist_row >= 0 {
+                                let buf = node.inputs[3 + usize::from(has_dyn)];
+                                arena.offset(buf) as u64
+                                    + hist_row as u64 * (3 + rows as u64) * c as u64 * 4
+                            } else {
+                                u64::MAX
+                            };
+                            let state_row = if attrs.len() >= 24 {
+                                i32::from_le_bytes(attrs[20..24].try_into().unwrap())
+                            } else {
+                                -1
+                            };
+                            let state_idx = 3 + usize::from(has_dyn) + usize::from(hist_row >= 0);
+                            let state_byte_off = if state_row >= 0 && node.inputs.len() > state_idx
+                            {
+                                arena.offset(node.inputs[state_idx]) as u64
+                                    + state_row as u64 * 3 * c as u64 * 4
+                            } else {
+                                u64::MAX
+                            };
+                            schedule.push(Step::Ink2FusedOp {
+                                kind: crate::fused_ops_hook::Ink2FusedKind::Sconv4Y {
+                                    rows,
+                                    c,
+                                    heads,
+                                    round_bf16,
+                                    has_dyn,
+                                    hist_byte_off,
+                                    state_byte_off,
+                                    post_norm: if attrs.len() >= 20 {
+                                        i32::from_le_bytes(attrs[16..20].try_into().unwrap())
+                                    } else {
+                                        0
+                                    },
+                                    tail: if attrs.len() >= 28 {
+                                        i32::from_le_bytes(attrs[24..28].try_into().unwrap())
+                                    } else if hist_row >= 0 {
+                                        1
+                                    } else {
+                                        0
+                                    },
+                                    clip_thr: if attrs.len() >= 32 {
+                                        f32::from_le_bytes(attrs[28..32].try_into().unwrap())
+                                    } else {
+                                        0.0
+                                    },
+                                },
+                                in_byte_offs: node.inputs[..3 + usize::from(has_dyn)]
+                                    .iter()
+                                    .map(|&id| arena.offset(id) as u64)
+                                    .collect(),
+                                out_byte_off: arena.offset(node.id) as u64,
+                            });
+                        }
+                    }
+                    "ink2.sconv4_shift" => {
+                        let c = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let seq = (graph.node(node.inputs[1]).shape.num_elements().unwrap_or(0)
+                            as i32)
+                            / c.max(1);
+                        let out_row = if attrs.len() >= 8 {
+                            i32::from_le_bytes(attrs[4..8].try_into().unwrap())
+                        } else {
+                            -1
+                        };
+                        let out_byte_off = if out_row >= 0 && node.inputs.len() >= 3 {
+                            arena.offset(node.inputs[2]) as u64 + out_row as u64 * 3 * c as u64 * 4
+                        } else {
+                            arena.offset(node.id) as u64
+                        };
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::Sconv4Shift { c, seq },
+                            in_byte_offs: node.inputs[..2]
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off,
+                        });
+                    }
+                    "ink2.softcap_swiglu" => {
+                        if let Some(step) = moe_w13_situ_plan.get(&node.id) {
+                            schedule.push(step.clone());
+                        } else {
+                            let inter = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                            let gate_cap = f32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                            let up_cap = f32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                            let round_bf16 = i32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                            let has_scale = node.inputs.len() >= 3;
+                            let rows =
+                                (node.shape.num_elements().unwrap_or(0) as i32) / inter.max(1);
+                            schedule.push(Step::Ink2FusedOp {
+                                kind: crate::fused_ops_hook::Ink2FusedKind::SoftcapSwiGlu {
+                                    rows,
+                                    inter,
+                                    gate_cap,
+                                    up_cap,
+                                    round_bf16,
+                                    has_scale,
+                                },
+                                in_byte_offs: node
+                                    .inputs
+                                    .iter()
+                                    .map(|&id| arena.offset(id) as u64)
+                                    .collect(),
+                                out_byte_off: arena.offset(node.id) as u64,
+                            });
+                        }
+                    }
+                    "ink2.gate_pre" => {
+                        let d = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let round_bf16 = i32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let m_off = attrs
+                            .get(12..16)
+                            .and_then(|b| b.try_into().ok())
+                            .map(u32::from_le_bytes)
+                            .unwrap_or(0) as u64;
+                        let rows = (node.shape.num_elements().unwrap_or(0) as i32) / (2 * d.max(1));
+                        let mut in_byte_offs: Vec<u64> = node
+                            .inputs
+                            .iter()
+                            .map(|&id| arena.offset(id) as u64)
+                            .collect();
+                        if in_byte_offs.len() >= 2 {
+                            in_byte_offs[1] += m_off * 4;
+                        }
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::GatePre {
+                                rows,
+                                d,
+                                eps,
+                                round_bf16,
+                            },
+                            in_byte_offs,
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.gate_post" => {
+                        let d = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::GatePost { d },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.moe_combine" => {
+                        let tk = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let h = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let wts_off = if attrs.len() >= 12 {
+                            i32::from_le_bytes(attrs[8..12].try_into().unwrap())
+                        } else {
+                            0
+                        };
+                        let has_scale = node.inputs.len() >= 4;
+                        let rows = (node.shape.num_elements().unwrap_or(0) as i32) / h.max(1);
+                        let kind = if moe_combine_f16.contains(&node.id) {
+                            crate::fused_ops_hook::Ink2FusedKind::MoeCombineF16 {
+                                rows,
+                                tk,
+                                h,
+                                wts_off,
+                                has_scale,
+                            }
+                        } else {
+                            crate::fused_ops_hook::Ink2FusedKind::MoeCombine {
+                                rows,
+                                tk,
+                                h,
+                                wts_off,
+                                has_scale,
+                            }
+                        };
+                        schedule.push(Step::Ink2FusedOp {
+                            kind,
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.f32_gemv_kn" => {
+                        let k = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let n = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let round_bf16 = i32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let scratch_ptr = crate::fused_ops_hook::ensure_scratch(&ctx);
+                        let rows = (node.shape.num_elements().unwrap_or(0) as i32) / n.max(1);
+                        let split_k = if k >= 4096 { 64 } else { 32 };
+                        debug_assert!(
+                            (rows as usize) * split_k * (n as usize) * 4
+                                <= crate::fused_ops_hook::FUSED_SCRATCH_BYTES,
+                            "ink2.f32_gemv_kn: {rows} rows need more than the fused scratch"
+                        );
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::F32GemvKn {
+                                rows,
+                                k,
+                                n,
+                                round_bf16,
+                                scratch_ptr,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.gate_up_post" => {
+                        let d = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let r = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let m_off = attrs
+                            .get(8..12)
+                            .and_then(|b| b.try_into().ok())
+                            .map(u32::from_le_bytes)
+                            .unwrap_or(0) as u64;
+                        let rows = (node.shape.num_elements().unwrap_or(0) as i32) / d.max(1);
+                        let mut in_byte_offs: Vec<u64> = node
+                            .inputs
+                            .iter()
+                            .map(|&id| arena.offset(id) as u64)
+                            .collect();
+                        if in_byte_offs.len() >= 2 {
+                            in_byte_offs[1] += m_off * 4;
+                        }
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::GateUpPost { rows, d, r },
+                            in_byte_offs,
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.gate_fused" => {
+                        let d = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let r = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let round_bf16 = i32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let rows = (node.shape.num_elements().unwrap_or(0) as i32) / d.max(1);
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::GateFused {
+                                rows,
+                                d,
+                                r,
+                                eps,
+                                round_bf16,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.gate_mc" => {
+                        let d = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let r = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let round_bf16 = i32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let rows = (node.shape.num_elements().unwrap_or(0) as i32) / d.max(1);
+                        let scratch_ptr = crate::fused_ops_hook::ensure_scratch(&ctx);
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::GateMc {
+                                rows,
+                                d,
+                                r,
+                                eps,
+                                round_bf16,
+                                scratch_ptr,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "dflash.gqa_attn" => {
+                        let batch = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let block = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let past = i32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let nh = i32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let nkv = i32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let dh = i32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        let split_k = if attrs.len() >= 28 {
+                            i32::from_le_bytes(attrs[24..28].try_into().unwrap())
+                        } else {
+                            0
+                        };
+                        if crate::fused_ops_hook::is_enabled() {
+                            let in_byte_offs: Vec<u64> = node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect();
+                            let out_byte_off = arena.offset(node.id) as u64;
+                            if split_k >= 2 {
+                                let rows = (batch.max(1) as usize)
+                                    * (nh.max(1) as usize)
+                                    * (block.max(1) as usize);
+                                let _ = crate::fused_ops_hook::gqa_splitk_scratch_bytes(
+                                    rows,
+                                    dh.max(0) as usize,
+                                    split_k as usize,
+                                )
+                                .unwrap_or_else(|| {
+                                    panic!(
+                                        "dflash.gqa_attn: split-K {split_k} of {rows} rows x dh {dh} \
+                                         does not fit the fused scratch"
+                                    )
+                                });
+                                let scratch_ptr = crate::fused_ops_hook::ensure_scratch(&ctx);
+                                schedule.push(Step::Ink2FusedOp {
+                                    kind:
+                                        crate::fused_ops_hook::Ink2FusedKind::DflashGqaAttnSplitK {
+                                            batch,
+                                            block,
+                                            past,
+                                            nh,
+                                            nkv,
+                                            dh,
+                                            split_k,
+                                            scratch_ptr,
+                                        },
+                                    in_byte_offs,
+                                    out_byte_off,
+                                });
+                            } else {
+                                schedule.push(Step::Ink2FusedOp {
+                                    kind: crate::fused_ops_hook::Ink2FusedKind::DflashGqaAttn {
+                                        batch,
+                                        block,
+                                        past,
+                                        nh,
+                                        nkv,
+                                        dh,
+                                    },
+                                    in_byte_offs,
+                                    out_byte_off,
+                                });
+                            }
+                        } else {
+                            let rows = (batch.max(1) as usize)
+                                * (nh.max(1) as usize)
+                                * (block.max(1) as usize);
+                            let sk = if split_k >= 2 {
+                                split_k
+                            } else if past + block >= 256 {
+                                4
+                            } else {
+                                1
+                            };
+                            let _ = crate::fused_ops_hook::gqa_native_splitk_scratch_bytes(
+                                rows,
+                                dh.max(0) as usize,
+                                sk as usize,
+                            )
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "dflash.gqa_attn: native split-K {sk} of {rows} rows x dh {dh} \
+                                     does not fit scratch"
+                                )
+                            });
+                            let scratch_ptr = crate::fused_ops_hook::ensure_scratch(&ctx);
+                            schedule.push(Step::DflashGqaAttnSplitK {
+                                q_off: elem_off_u32(arena.offset(node.inputs[0])),
+                                pk_off: elem_off_u32(arena.offset(node.inputs[1])),
+                                pv_off: elem_off_u32(arena.offset(node.inputs[2])),
+                                bk_off: elem_off_u32(arena.offset(node.inputs[3])),
+                                bv_off: elem_off_u32(arena.offset(node.inputs[4])),
+                                mask_off: elem_off_u32(arena.offset(node.inputs[5])),
+                                out_off: elem_off_u32(arena.offset(node.id)),
+                                scratch_ptr,
+                                batch: batch.max(1) as u32,
+                                block: block.max(1) as u32,
+                                past: past.max(0) as u32,
+                                nh: nh.max(1) as u32,
+                                nkv: nkv.max(1) as u32,
+                                dh: dh.max(1) as u32,
+                                split_k: sk as u32,
+                            });
+                        }
+                    }
+                    "dflash.dyn_conv" => {
+                        let b = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let s = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let h = i32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let k = i32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let gsz = i32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let side = i32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::DflashDynConv {
+                                b,
+                                s,
+                                h,
+                                k,
+                                gsz,
+                                side,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "dflash.top16" => {
+                        let k = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let inner = (graph.node(node.inputs[0]).shape.num_elements().unwrap_or(0)
+                            as i32)
+                            / (node.shape.num_elements().unwrap_or(0) as i32 / k.max(1)).max(1);
+                        let rows = (node.shape.num_elements().unwrap_or(0) as i32) / k.max(1);
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::DflashTop16 {
+                                rows,
+                                inner,
+                                k,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.moe_router" => {
+                        let k = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let e = i32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let tk = i32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let route_scale = f32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let scratch_ptr = crate::fused_ops_hook::ensure_scratch(&ctx);
+                        let rows =
+                            (node.shape.num_elements().unwrap_or(0) as i32) / (2 * tk.max(1));
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::MoeRouter {
+                                rows,
+                                k,
+                                e,
+                                tk,
+                                route_scale,
+                                scratch_ptr,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.argmax" => {
+                        let n = i32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let rows = (node.shape.num_elements().unwrap_or(0) as i32).max(1);
+                        let scratch_ptr = crate::fused_ops_hook::ensure_scratch(&ctx);
+                        schedule.push(Step::Ink2FusedOp {
+                            kind: crate::fused_ops_hook::Ink2FusedKind::Argmax {
+                                n,
+                                rows,
+                                scratch_ptr,
+                            },
+                            in_byte_offs: node
+                                .inputs
+                                .iter()
+                                .map(|&id| arena.offset(id) as u64)
+                                .collect(),
+                            out_byte_off: arena.offset(node.id) as u64,
+                        });
+                    }
+                    "ink2.gqa_decode_attn" | "ink2.gqa_verify_attn" | "ink2.gqa_prompt_attn" => {
+                        let hq = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let hkv = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let hd = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let ring_last_slot = i32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let bias_stride = i32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let rel_extent = i32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        let window = i32::from_le_bytes(attrs[24..28].try_into().unwrap());
+                        let qk_scale = f32::from_le_bytes(attrs[28..32].try_into().unwrap());
+                        let mut flags = u32::from_le_bytes(attrs[32..36].try_into().unwrap());
+                        if attn_out_f16.contains(&node.id) {
+                            flags |= crate::gqa_attn_hook::KREG_GQA_FLAG_OUT_F16;
+                        }
+                        let rows = ((node.shape.num_elements().unwrap_or(0) as u32)
+                            / (hq * hd).max(1))
+                        .max(1);
+                        let splits = crate::gqa_attn_hook::splits_for_rows(rows);
+                        let (scratch_ptr, scratch_bytes) = if rows > 1 {
+                            crate::gqa_attn_hook::ensure_scratch_rows(&ctx, splits, hq, hd, rows)
+                        } else {
+                            crate::gqa_attn_hook::ensure_scratch(&ctx, splits, hq, hd)
+                        };
+                        let past_row = if rows > 1 {
+                            attrs
+                                .get(36..40)
+                                .and_then(|b| b.try_into().ok())
+                                .map(i32::from_le_bytes)
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        let k_ring_off = if rows > 1 {
+                            let dims = graph.node(node.inputs[1]).shape.dims();
+                            let slots = dims[1].unwrap_static() as u64;
+                            let width = dims[2].unwrap_static() as u64;
+                            arena.offset(node.inputs[1]) as u64
+                                + past_row.max(0) as u64 * slots * width * 4
+                        } else {
+                            arena.offset(node.inputs[1]) as u64
+                        };
+                        let v_ring_off = if rows > 1 {
+                            let dims = graph.node(node.inputs[2]).shape.dims();
+                            let slots = dims[1].unwrap_static() as u64;
+                            let width = dims[2].unwrap_static() as u64;
+                            arena.offset(node.inputs[2]) as u64
+                                + past_row.max(0) as u64 * slots * width * 4
+                        } else {
+                            arena.offset(node.inputs[2]) as u64
+                        };
+                        let (k_new_off, v_new_off) = if rows > 1 {
+                            (
+                                arena.offset(node.inputs[7]) as u64,
+                                arena.offset(node.inputs[8]) as u64,
+                            )
+                        } else {
+                            (0u64, 0u64)
+                        };
+                        let rel_proj_byte_off =
+                            if (flags & crate::gqa_attn_hook::KREG_GQA_FLAG_ONTHEFLY_REL_PROJ) != 0
+                                && node.inputs.len() >= 10
+                            {
+                                arena.offset(node.inputs[9]) as u64
+                            } else {
+                                0u64
+                            };
+                        schedule.push(Step::FusedGqaDecodeAttn {
+                            q_byte_off: arena.offset(node.inputs[0]) as u64,
+                            k_ring_byte_off: k_ring_off,
+                            v_ring_byte_off: v_ring_off,
+                            rel_tab_byte_off: arena.offset(node.inputs[3]) as u64,
+                            rel_proj_byte_off,
+                            sink_byte_off: arena.offset(node.inputs[4]) as u64,
+                            gate_byte_off: arena.offset(node.inputs[5]) as u64,
+                            kv_len_byte_off: arena.offset(node.inputs[6]) as u64,
+                            out_byte_off: arena.offset(node.id) as u64,
+                            scratch_ptr,
+                            scratch_bytes,
+                            hq,
+                            hkv,
+                            hd,
+                            rows,
+                            k_new_byte_off: k_new_off,
+                            v_new_byte_off: v_new_off,
+                            ring_last_slot,
+                            bias_stride,
+                            rel_extent,
+                            window,
+                            qk_scale,
+                            flags,
+                        });
+                    }
                     "llada2.group_limited_gate" => {
                         let sig_id = node.inputs[0];
                         let route_id = node.inputs[1];
@@ -2715,6 +4580,459 @@ impl RocmExecutable {
                             out_off: elem_off_u32(arena.offset(node.id)),
                             n_elems,
                             attrs: attr_buf,
+                        });
+                    }
+                    "rlx.causal_conv_residual" => {
+                        let t = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let c = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let k = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let heads = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let has_dyn = u32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let scale = f32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        let dyn_off = if has_dyn != 0 {
+                            elem_off_u32(arena.offset(node.inputs[2]))
+                        } else {
+                            0
+                        };
+                        schedule.push(Step::CausalConvResidual {
+                            xx_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            w_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            dyn_off,
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            t,
+                            c,
+                            k,
+                            heads,
+                            has_dyn,
+                            scale,
+                        });
+                    }
+                    "rlx.l2_row_clip" => {
+                        let rows = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let d = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let heads = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let has_scale = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let thr = f32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        let scale_off = if has_scale != 0 {
+                            elem_off_u32(arena.offset(node.inputs[1]))
+                        } else {
+                            0
+                        };
+                        schedule.push(Step::L2RowClip {
+                            x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            scale_off,
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            rows,
+                            d,
+                            heads,
+                            has_scale,
+                            thr,
+                            eps,
+                        });
+                    }
+                    "rlx.softcap_swiglu" => {
+                        let rows = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let inter = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let gate_cap = f32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let up_cap = f32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        schedule.push(Step::SoftcapSwiGlu {
+                            y_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            rows,
+                            inter,
+                            gate_cap,
+                            up_cap,
+                        });
+                    }
+                    "rlx.tanh_gate_blend" => {
+                        let n = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        schedule.push(Step::TanhGateBlend {
+                            cur_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            msg_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            forget_off: elem_off_u32(arena.offset(node.inputs[2])),
+                            gain_off: elem_off_u32(arena.offset(node.inputs[3])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            n,
+                        });
+                    }
+                    "rlx.qwen4_hc_grouped_rms_norm" => {
+                        let hc = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let d = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let total_elems =
+                            graph.node(node.inputs[0]).shape.num_elements().unwrap() as u32;
+                        let outer = total_elems / d.max(1);
+                        schedule.push(Step::Qwen4HcGroupedRmsNorm {
+                            x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            gamma_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            outer,
+                            hc,
+                            d,
+                            eps,
+                        });
+                    }
+                    "rlx.qwen4_hc_lo_silu" => {
+                        let inv_hc = f32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let n = node.shape.num_elements().unwrap() as u32;
+                        schedule.push(Step::Qwen4HcLoSilu {
+                            lo_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            n,
+                            inv_hc,
+                        });
+                    }
+                    "rlx.qwen4_hc_mix_collapse" => {
+                        let s = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let hc = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let d = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        schedule.push(Step::Qwen4HcMixCollapse {
+                            xn_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            gate_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            s,
+                            hc,
+                            d,
+                        });
+                    }
+                    "rlx.qwen4_hc_combine" => {
+                        let s = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let hc = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let d = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let inv_hc = f32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        schedule.push(Step::Qwen4HcCombine {
+                            res_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            y_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            inject_off: elem_off_u32(arena.offset(node.inputs[2])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            s,
+                            hc,
+                            d,
+                            inv_hc,
+                        });
+                    }
+                    "rlx.qwen4_swiglu2" => {
+                        let n = node.shape.num_elements().unwrap() as u32;
+                        schedule.push(Step::Qwen4SwiGlu2 {
+                            gate_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            up_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            n,
+                        });
+                    }
+                    "rlx.qwen4_moe_combine" => {
+                        let s = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let top_k = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let d = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let (probs_off, probs_stride) =
+                            if let Some(pr) = strided_plan.moe_combine_probs.get(&node.id) {
+                                (
+                                    elem_off_u32(arena.offset(pr.parent_id)) + pr.elem_delta,
+                                    pr.stride,
+                                )
+                            } else {
+                                (elem_off_u32(arena.offset(node.inputs[1])), top_k)
+                            };
+                        let (sgate_off, sgate_stride) =
+                            if let Some(sr) = strided_plan.moe_combine_sgate.get(&node.id) {
+                                (
+                                    elem_off_u32(arena.offset(sr.parent_id)) + sr.elem_delta,
+                                    sr.stride,
+                                )
+                            } else {
+                                (elem_off_u32(arena.offset(node.inputs[3])), 1)
+                            };
+                        schedule.push(Step::Qwen4MoeCombine {
+                            down_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            probs_off,
+                            shared_off: elem_off_u32(arena.offset(node.inputs[2])),
+                            sgate_off,
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            s,
+                            top_k,
+                            d,
+                            probs_stride,
+                            sgate_stride,
+                        });
+                    }
+                    "rlx.qwen4_carried_conv1d" | "rlx.qwen4_carried_conv1d_shift" => {
+                        let seq = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let channels = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let k = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let dilation = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let flags = u32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let shift_off = if (flags & 2) != 0 && node.inputs.len() >= 4 {
+                            elem_off_u32(arena.offset(node.inputs[3]))
+                        } else {
+                            0
+                        };
+                        schedule.push(Step::Qwen4CarriedConv1d {
+                            x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            state_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            w_off: elem_off_u32(arena.offset(node.inputs[2])),
+                            shift_off,
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            seq,
+                            channels,
+                            k,
+                            dilation,
+                            flags,
+                        });
+                    }
+                    "rlx.qwen4_carried_conv1d_ring" => {
+                        let seq = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let channels = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let k = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let dilation = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let flags = u32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let ring_slots = u32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        schedule.push(Step::Qwen4CarriedConv1dRing {
+                            x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            conv_ring_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            w_off: elem_off_u32(arena.offset(node.inputs[2])),
+                            ctrl_off: elem_off_u32(arena.offset(node.inputs[3])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            seq,
+                            channels,
+                            k,
+                            dilation,
+                            flags,
+                            ring_slots,
+                        });
+                    }
+                    "rlx.qwen4_gdn_lazy" => {
+                        let state_size = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let gate_per_channel = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let ring_slots = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let q_id = node.inputs[0];
+                        let q_shape = &graph.node(q_id).shape;
+                        let batch = q_shape.dim(0).unwrap_static() as u32;
+                        let seq = q_shape.dim(1).unwrap_static() as u32;
+                        let heads = q_shape.dim(2).unwrap_static() as u32;
+                        let (v_byte_off, v_row_stride) =
+                            if let Some(vr) = strided_plan.gdn_v_reads.get(&node.id) {
+                                (
+                                    arena.offset(vr.parent_id) as u64 + vr.byte_delta,
+                                    vr.v_row_stride,
+                                )
+                            } else {
+                                (arena.offset(node.inputs[2]) as u64, heads * state_size)
+                            };
+                        schedule.push(Step::Qwen4GdnLazy {
+                            q_byte_off: arena.offset(q_id) as u64,
+                            k_byte_off: arena.offset(node.inputs[1]) as u64,
+                            v_byte_off,
+                            g_byte_off: arena.offset(node.inputs[3]) as u64,
+                            beta_byte_off: arena.offset(node.inputs[4]) as u64,
+                            state_byte_off: arena.offset(node.inputs[5]) as u64,
+                            ring_byte_off: arena.offset(node.inputs[6]) as u64,
+                            ctrl_byte_off: arena.offset(node.inputs[7]) as u64,
+                            dst_byte_off: arena.offset(node.id) as u64,
+                            batch,
+                            seq,
+                            heads,
+                            state_size,
+                            gate_per_channel,
+                            v_row_stride,
+                            ring_slots,
+                        });
+                    }
+                    "rlx.qwen4_gdn_prep" | "rlx.qwen4_gdn_prep_masked" => {
+                        let s = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let nk = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let nv = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let state = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let conv_dim = u32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        let has_pad = u32::from_le_bytes(attrs[24..28].try_into().unwrap());
+                        let pad_off = if has_pad != 0 && node.inputs.len() >= 6 {
+                            elem_off_u32(arena.offset(node.inputs[5]))
+                        } else {
+                            0
+                        };
+                        schedule.push(Step::Qwen4GdnPrep {
+                            conv_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            alpha_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            beta_off: elem_off_u32(arena.offset(node.inputs[2])),
+                            ssm_a_off: elem_off_u32(arena.offset(node.inputs[3])),
+                            dt_bias_off: elem_off_u32(arena.offset(node.inputs[4])),
+                            pad_off,
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            s,
+                            nk,
+                            nv,
+                            state,
+                            conv_dim,
+                            eps,
+                            has_pad,
+                        });
+                    }
+                    "rlx.qwen4_gdn_gated_rms_norm" => {
+                        let n = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let use_sigmoid = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let total = graph.node(node.inputs[0]).shape.num_elements().unwrap() as u32;
+                        let outer = total / n.max(1);
+                        schedule.push(Step::Qwen4GdnGatedRmsNorm {
+                            scan_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            z_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            gamma_off: elem_off_u32(arena.offset(node.inputs[2])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            outer,
+                            n,
+                            eps,
+                            use_sigmoid,
+                        });
+                    }
+                    "rlx.qwen4_qsa_append_and_select" => {
+                        let s = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let r = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let nh_idx = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let hd_idx = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let rot_half = u32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let k_sel = u32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        let max_blocks_past = u32::from_le_bytes(attrs[24..28].try_into().unwrap());
+                        let b_new_max = u32::from_le_bytes(attrs[28..32].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[32..36].try_into().unwrap());
+                        let rope_half = graph
+                            .node(node.inputs[5])
+                            .shape
+                            .dims()
+                            .last()
+                            .map(|d| d.unwrap_static() as u32)
+                            .unwrap_or(rot_half);
+                        let max_sel = k_sel * r + r.saturating_sub(1);
+                        let sel_stride = (1 + max_sel).div_ceil(4) * 4;
+                        schedule.push(Step::Qwen4QsaAppendAndSelect {
+                            idx_pooled_byte_off: arena.offset(node.inputs[0]) as u64,
+                            idx_tail_byte_off: arena.offset(node.inputs[1]) as u64,
+                            q_idx_byte_off: arena.offset(node.inputs[2]) as u64,
+                            k_raw_byte_off: arena.offset(node.inputs[3]) as u64,
+                            k_gain_byte_off: arena.offset(node.inputs[4]) as u64,
+                            cos_b_byte_off: arena.offset(node.inputs[5]) as u64,
+                            sin_b_byte_off: arena.offset(node.inputs[6]) as u64,
+                            ctrl_byte_off: arena.offset(node.inputs[7]) as u64,
+                            out_byte_off: arena.offset(node.id) as u64,
+                            s,
+                            r,
+                            nh_idx,
+                            hd_idx,
+                            rope_half,
+                            rot_half,
+                            k_sel,
+                            max_blocks_past,
+                            b_new_max,
+                            sel_stride,
+                            eps,
+                        });
+                    }
+                    "rlx.qwen4_kv_q8_quantize" => {
+                        let s = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let n_kv = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let head_dim = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let group_size = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        schedule.push(Step::Qwen4KvQuantizeQ8 {
+                            k_cur_byte_off: arena.offset(node.inputs[0]) as u64,
+                            v_cur_byte_off: arena.offset(node.inputs[1]) as u64,
+                            stage_byte_off: arena.offset(node.id) as u64,
+                            s,
+                            n_kv,
+                            head_dim,
+                            group_size,
+                        });
+                    }
+                    "rlx.qwen4_kv_q8_attend" => {
+                        let heads = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let n_kv = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let seq_q = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let head_dim = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let group_size = u32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let sel_stride = u32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        let has_qsa = u32::from_le_bytes(attrs[24..28].try_into().unwrap());
+                        let is_int8 = u32::from_le_bytes(attrs[28..32].try_into().unwrap());
+                        let max_cells = u32::from_le_bytes(attrs[32..36].try_into().unwrap());
+                        let scale_bits = u32::from_le_bytes(attrs[36..40].try_into().unwrap());
+                        schedule.push(Step::Qwen4KvQ8Attend {
+                            q_byte_off: arena.offset(node.inputs[0]) as u64,
+                            past_k_byte_off: arena.offset(node.inputs[1]) as u64,
+                            past_v_byte_off: arena.offset(node.inputs[2]) as u64,
+                            k_aux_byte_off: arena.offset(node.inputs[3]) as u64,
+                            v_aux_byte_off: arena.offset(node.inputs[4]) as u64,
+                            stage_byte_off: arena.offset(node.inputs[5]) as u64,
+                            sel_byte_off: arena.offset(node.inputs[6]) as u64,
+                            ctrl_byte_off: arena.offset(node.inputs[7]) as u64,
+                            out_byte_off: arena.offset(node.id) as u64,
+                            heads,
+                            n_kv,
+                            seq_q,
+                            head_dim,
+                            group_size,
+                            sel_stride,
+                            has_qsa,
+                            is_int8,
+                            max_cells,
+                            scale_bits,
+                        });
+                    }
+                    "rlx.qwen4_per_head_rms_rope" => {
+                        let seq = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let heads = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let head_dim = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let rot_half = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let in_row_stride = u32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let eps = f32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        let cos_id = node.inputs[2];
+                        let half = graph
+                            .node(cos_id)
+                            .shape
+                            .dims()
+                            .last()
+                            .map(|d| d.unwrap_static() as u32)
+                            .unwrap_or(head_dim / 2);
+                        schedule.push(Step::Qwen4PerHeadRmsRope {
+                            x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            gamma_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            cos_off: elem_off_u32(arena.offset(cos_id)),
+                            sin_off: elem_off_u32(arena.offset(node.inputs[3])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            seq,
+                            heads,
+                            head_dim,
+                            half,
+                            rot_half,
+                            in_row_stride,
+                            eps,
+                        });
+                    }
+                    "rlx.dflash_dyn_conv" => {
+                        let b = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let s = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        let h = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                        let k = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                        let gsz = u32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                        let side = u32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                        schedule.push(Step::DflashDynConv {
+                            x_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            delta_off: elem_off_u32(arena.offset(node.inputs[1])),
+                            base_off: elem_off_u32(arena.offset(node.inputs[2])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            b,
+                            s,
+                            h,
+                            k,
+                            gsz,
+                            side,
+                        });
+                    }
+                    "rlx.dflash_swiglu_split" => {
+                        let rows = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                        let inter = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                        schedule.push(Step::DflashSwiGluSplit {
+                            gu_off: elem_off_u32(arena.offset(node.inputs[0])),
+                            out_off: elem_off_u32(arena.offset(node.id)),
+                            rows,
+                            inter,
                         });
                     }
                     "umap.knn" => {
@@ -4407,14 +6725,48 @@ impl RocmExecutable {
         }
 
         // The static packs' steps, where fusing leaves them.
-        let concats = concat_positions(&schedule);
+        let packs = static_pack_positions(&schedule);
         let schedule = fuse_elementwise_chains(schedule);
-        let static_once_steps = concats
+        let static_once_steps: std::collections::HashSet<usize> = packs
             .into_iter()
-            .zip(concat_positions(&schedule))
+            .zip(static_pack_positions(&schedule))
             .filter(|(was, _)| static_once_steps.contains(was))
             .map(|(_, now)| now)
             .collect();
+        let (schedule, static_once_steps) = if gdn_5l_scratch > 0 {
+            fold_gdn_lazy_fused3_5l_pass(
+                &ctx,
+                arena_ptr,
+                gdn_5l_scratch_off,
+                gdn_lazy_count * 12 * 8,
+                gdn_5l_cnt_bytes,
+                schedule,
+                static_once_steps,
+            )
+        } else {
+            (schedule, static_once_steps)
+        };
+        if rlx_ir::env::flag("RLX_ROCM_ARENA_DEBUG") {
+            let mut concat_static_miss = 0usize;
+            for node in graph.nodes() {
+                if matches!(node.op, Op::Concat { .. })
+                    && rlx_opt::memory::is_static_weight_tensor(
+                        &graph,
+                        node.id,
+                        &mut static_weight_memo,
+                    )
+                    && (!arena.has(node.id)
+                        || offset_owner_count.get(&arena.offset(node.id)).copied() != Some(1))
+                {
+                    concat_static_miss += 1;
+                }
+            }
+            eprintln!(
+                "[rocm-static-pack] static_once_steps={} concat_static_miss={}",
+                static_once_steps.len(),
+                concat_static_miss
+            );
+        }
         let blas = rocm_blas();
         let blas_lt = rocm_blas_lt();
         let blas_lt_workspace = if blas_lt.is_some() {
@@ -4502,6 +6854,21 @@ impl RocmExecutable {
                 input_slots.push((off, len));
             }
         }
+        let mut in_place_handles = std::collections::HashSet::new();
+        for node in graph.nodes() {
+            let slots: &[usize] = match &node.op {
+                Op::Custom { name, .. } if name == "rlx.qwen4_carried_conv1d_ring" => &[1],
+                Op::Custom { name, .. } if name == "rlx.qwen4_gdn_lazy" => &[5, 6],
+                _ => &[],
+            };
+            for &s in slots {
+                if let Some(&inp_id) = node.inputs.get(s)
+                    && let Op::Input { name } = &graph.node(inp_id).op
+                {
+                    in_place_handles.insert(name.clone());
+                }
+            }
+        }
 
         let mut host_total = 0usize;
         let mut output_slots = Vec::new();
@@ -4511,6 +6878,53 @@ impl RocmExecutable {
             host_total += n;
         }
         let host_arena = vec![0.0f32; host_total];
+
+        if exec_mode == ExecMode::Graph {
+            let rng_on_device = matches!(
+                rng.backend,
+                rlx_ir::RngBackend::Philox | rlx_ir::RngBackend::Zero
+            );
+            let mut blocked: std::collections::BTreeMap<&'static str, usize> = Default::default();
+            for step in &schedule {
+                if !step.graph_capture_safe(rng_on_device) {
+                    *blocked
+                        .entry(crate::backend::step::step_name(step))
+                        .or_default() += 1;
+                }
+            }
+            if blocked.is_empty() {
+                eprintln!(
+                    "[rocm-graph] schedule is capture-safe ({} steps)",
+                    schedule.len()
+                );
+            } else {
+                let n: usize = blocked.values().sum();
+                eprintln!(
+                    "[rocm-graph] {n} of {} steps are not capture-safe ({blocked:?}); this schedule runs eager",
+                    schedule.len()
+                );
+            }
+        }
+        let qsa_scores_elems = schedule
+            .iter()
+            .filter_map(|st| match st {
+                Step::Qwen4QsaAppendAndSelect {
+                    s,
+                    max_blocks_past,
+                    b_new_max,
+                    ..
+                } => Some((*s as usize) * ((*max_blocks_past as usize) + (*b_new_max as usize))),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let qsa_scores_scratch = (qsa_scores_elems > 0).then(|| {
+            HipBuffer::<f32>::alloc_zeros(&ctx.runtime, qsa_scores_elems)
+                .expect("rlx-rocm: allocate QSA scores scratch")
+        });
+        if !rlx_ir::env::flag("RLX_ROCM_DISABLE_PREWARM") {
+            prewarm_schedule(&ctx, blas.as_ref(), &schedule);
+        }
 
         Self {
             ctx,
@@ -4533,14 +6947,17 @@ impl RocmExecutable {
             exec_mode,
             half_act_scratch: None,
             captured_graph: None,
+            capture_warm_done: false,
             streams,
             active_extent: None,
             output_staging,
             input_staging,
             gpu_handles: HashMap::new(),
+            gpu_byte_handles: HashMap::new(),
             gpu_handle_feeds: HashMap::new(),
             kv_row_feeds: HashMap::new(),
             gpu_handle_resident: std::collections::HashSet::new(),
+            in_place_handles,
             pending_read_indices: None,
             input_slot_names,
             input_slots,
@@ -4549,6 +6966,8 @@ impl RocmExecutable {
             rng: std::sync::Arc::new(std::sync::RwLock::new(rng)),
             moe_resident_layers: None,
             moe_resident_merged: None,
+            kv_slot_desc_cache: None,
+            qsa_scores_scratch,
         }
     }
 
@@ -4594,3 +7013,743 @@ fn group_norm_stats_bytes(graph: &rlx_ir::Graph) -> usize {
 
 /// `GN_CHUNK` in `group_norm.cu`: elements of a group one block reduces.
 pub(crate) const GN_CHUNK: u32 = 8192;
+
+pub(crate) const TOPK_SPLIT_COUNT: u32 = 64;
+
+fn topk_split_eligible(outer: u32, inner: u32, k: u32) -> bool {
+    outer > 0 && outer <= 16 && inner >= 32768 && k > 0 && k <= 64
+}
+
+fn topk_split_scratch_bytes(graph: &rlx_ir::Graph) -> usize {
+    graph
+        .nodes()
+        .iter()
+        .filter_map(|node| match node.op {
+            rlx_ir::Op::TopK { k } => {
+                let dims = graph.node(node.inputs[0]).shape.dims();
+                let inner = dims
+                    .last()?
+                    .is_static()
+                    .then(|| dims.last().unwrap().unwrap_static() as u32)?;
+                let outer = dims[..dims.len() - 1]
+                    .iter()
+                    .filter(|d| d.is_static())
+                    .map(|d| d.unwrap_static() as u32)
+                    .product::<u32>()
+                    .max(1);
+                if topk_split_eligible(outer, inner, k as u32) {
+                    Some(outer as usize * TOPK_SPLIT_COUNT as usize * k * 8)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Pre-warm all `.hsaco` modules (and once-per-context rocBLAS sgemm state)
+/// needed by `schedule` during `compile`/`bind`, so the first forward avoids
+/// lazy `hipModuleLoadData` stalls.
+fn prewarm_schedule(
+    ctx: &Arc<RocmContext>,
+    blas: Option<&Arc<Mutex<HipblasContext>>>,
+    schedule: &[Step],
+) {
+    use crate::kernels::*;
+    use rlx_gpu_dispatch::indexing::KernelKind as IndexingNdKind;
+
+    let mut did_binary = false;
+    let mut did_binary_bcast = false;
+    let mut did_unary = false;
+    let mut did_compare = false;
+    let mut did_where = false;
+    let mut did_fma = false;
+    let mut did_fbu = false;
+    let mut did_elem_region = false;
+    let mut did_batch_elem_region = false;
+    let mut did_reduce = false;
+    let mut did_reduce_rows = false;
+    let mut did_softmax = false;
+    let mut did_argmax = false;
+    let mut did_topk = false;
+    let mut did_gather = false;
+    let mut did_gather_axis = false;
+    let mut did_kv_append = false;
+    let mut did_narrow = false;
+    let mut did_concat = false;
+    let mut did_transpose = false;
+    let mut did_expand = false;
+    let mut did_rope = false;
+    let mut did_copy_sanitize = false;
+    let mut did_gather_nd = false;
+    let mut did_gather_elements = false;
+    let mut did_scatter_elements = false;
+    let mut did_scatter_nd = false;
+    let mut did_matmul = false;
+    let mut did_fused_ops = false;
+    let mut did_gqa_attn = false;
+    let mut did_kreg = false;
+    let mut did_gguf_gemv_m1 = false;
+    let mut did_gguf_gemv_rows = false;
+    let mut did_gguf_dequant = false;
+    let mut did_grouped_gguf = false;
+
+    for step in schedule {
+        match step {
+            Step::Binary { .. } if !did_binary => {
+                did_binary = true;
+                let _ = binary_kernel(ctx);
+            }
+            Step::BinaryBroadcast { .. } if !did_binary_bcast => {
+                did_binary_bcast = true;
+                let _ = binary_broadcast_kernel(ctx);
+            }
+            Step::Unary { row_stride, .. } => {
+                if *row_stride != 0 {
+                    let _ = unary_strided_kernel(ctx);
+                } else if !did_unary {
+                    did_unary = true;
+                    let _ = unary_kernel(ctx);
+                }
+            }
+            Step::Compare { .. } if !did_compare => {
+                did_compare = true;
+                let _ = compare_kernel(ctx);
+            }
+            Step::Where { .. } if !did_where => {
+                did_where = true;
+                let _ = where_kernel(ctx);
+            }
+            Step::Fma { .. } if !did_fma => {
+                did_fma = true;
+                let _ = fma_kernel(ctx);
+            }
+            Step::FusedBinaryUnary { .. } if !did_fbu => {
+                did_fbu = true;
+                let _ = fused_binary_unary_kernel(ctx);
+            }
+            Step::ElementwiseRegion { .. } if !did_elem_region => {
+                did_elem_region = true;
+                let _ = elementwise_region_kernel(ctx);
+            }
+            Step::BatchElementwiseRegion { .. } if !did_batch_elem_region => {
+                did_batch_elem_region = true;
+                let _ = batch_elementwise_region_kernel(ctx);
+            }
+            Step::Reduce { inner, .. } => {
+                if *inner <= super::run::REDUCE_ROWS_MAX {
+                    if !did_reduce_rows {
+                        did_reduce_rows = true;
+                        let _ = reduce_rows_kernel(ctx);
+                    }
+                } else if !did_reduce {
+                    did_reduce = true;
+                    let _ = reduce_kernel(ctx);
+                }
+            }
+            Step::Softmax { in_row_stride, .. } => {
+                if *in_row_stride != 0 {
+                    let _ = softmax_strided_kernel(ctx);
+                } else if !did_softmax {
+                    did_softmax = true;
+                    let _ = softmax_kernel(ctx);
+                }
+            }
+            Step::Argmax { inner, .. } => {
+                if *inner >= 256 {
+                    let _ = argmax_block_kernel(ctx);
+                } else if !did_argmax {
+                    did_argmax = true;
+                    let _ = argmax_kernel(ctx);
+                }
+            }
+            Step::TopK { scratch_off, .. } => {
+                if *scratch_off != 0 {
+                    let _ = topk_split_part1_kernel(ctx);
+                    let _ = topk_split_part2_kernel(ctx);
+                } else if !did_topk {
+                    did_topk = true;
+                    let _ = topk_kernel(ctx);
+                }
+            }
+            Step::Gather { .. } if !did_gather => {
+                did_gather = true;
+                let _ = gather_kernel(ctx);
+            }
+            Step::GatherAxis { .. } if !did_gather_axis => {
+                did_gather_axis = true;
+                let _ = gather_axis_kernel(ctx);
+            }
+            Step::KvAppend { .. } if !did_kv_append => {
+                did_kv_append = true;
+                let _ = kv_append_kernel(ctx);
+            }
+            Step::Narrow { .. } if !did_narrow => {
+                did_narrow = true;
+                let _ = narrow_kernel(ctx);
+            }
+            Step::Concat { .. } | Step::ConcatMulti { .. } if !did_concat => {
+                did_concat = true;
+                let _ = concat_group_kernel(ctx);
+            }
+            Step::Transpose { .. } if !did_transpose => {
+                did_transpose = true;
+                let _ = transpose_kernel(ctx);
+            }
+            Step::Expand { .. } if !did_expand => {
+                did_expand = true;
+                let _ = expand_kernel(ctx);
+            }
+            Step::Rope { .. } if !did_rope => {
+                did_rope = true;
+                let _ = rope_kernel(ctx);
+            }
+            Step::IndexingNd { kind, prologue, .. } => {
+                if prologue.is_some() && !did_copy_sanitize {
+                    did_copy_sanitize = true;
+                    let _ = copy_sanitize_kernel(ctx);
+                }
+                match kind {
+                    IndexingNdKind::GatherNd { .. } if !did_gather_nd => {
+                        did_gather_nd = true;
+                        let _ = gather_nd_kernel(ctx);
+                    }
+                    IndexingNdKind::GatherElements { .. } if !did_gather_elements => {
+                        did_gather_elements = true;
+                        let _ = gather_elements_kernel(ctx);
+                    }
+                    IndexingNdKind::ScatterElements { .. } if !did_scatter_elements => {
+                        did_scatter_elements = true;
+                        let _ = scatter_elements_kernel(ctx);
+                    }
+                    IndexingNdKind::ScatterNd { .. } if !did_scatter_nd => {
+                        did_scatter_nd = true;
+                        let _ = scatter_nd_reduce_kernel(ctx);
+                    }
+                    _ => {}
+                }
+            }
+            Step::RocmGpuKernel { name, .. } => {
+                if let Some(gk) = crate::rocm_gpu_kernels::lookup(name) {
+                    let _ = crate::rocm_gpu_kernels::get_or_build(ctx, &*gk);
+                }
+            }
+            Step::Matmul {
+                m,
+                k,
+                n,
+                batch,
+                a_off_f32,
+                b_off_f32,
+                c_off_f32,
+                has_bias,
+                act_id,
+                ..
+            } => {
+                did_matmul = true;
+                if *has_bias != 0 || *act_id != 0xFFFFu32 {
+                    let _ = matmul_epilogue_kernel(ctx);
+                }
+                if *m == 1 && super::run::rdna_decode_gemv() {
+                    let _ = rms_norm_bwd_zero_kernel(ctx);
+                    let _ = gemv_splitk_kernel(ctx);
+                }
+                if *batch == 1
+                    && *has_bias == 0
+                    && *act_id == 0xFFFFu32
+                    && (2..=10).contains(&(*m as usize))
+                    && (*k as usize).is_multiple_of(32)
+                    && (*n as usize).is_multiple_of(32)
+                    && (*a_off_f32 & 3 == 0)
+                    && (*b_off_f32 & 3 == 0)
+                    && (*c_off_f32 & 3 == 0)
+                {
+                    let _ = matmul_f32_skinny_splitk_kernel(ctx);
+                    let _ = matmul_f32_skinny_reduce_kernel(ctx);
+                }
+            }
+            Step::DequantMatmulGguf {
+                m, k, scheme_id, ..
+            } => {
+                if crate::kreg_hook::enabled() {
+                    did_kreg = true;
+                } else if crate::gguf_gpu::gguf_fused_gemv_m1_supported(
+                    *scheme_id,
+                    *m as usize,
+                    *k as usize,
+                ) {
+                    if !did_gguf_gemv_m1 {
+                        did_gguf_gemv_m1 = true;
+                        let _ = dequant_matmul_gguf_gemv_elem_kernel(ctx);
+                        let _ = dequant_matmul_gguf_q4k_gemv_kernel(ctx);
+                    }
+                    match *scheme_id {
+                        1 => {
+                            let _ = dequant_matmul_gguf_gemv_q5_k_kernel(ctx);
+                        }
+                        20 => {
+                            let _ = dequant_matmul_gguf_gemv_q8_0_col_kernel(ctx);
+                            let _ = dequant_matmul_gguf_gemv_q8_0_splitk_kernel(ctx);
+                            let _ = dequant_matmul_gguf_splitk_reduce_kernel(ctx);
+                        }
+                        _ => {}
+                    }
+                } else if crate::gguf_gpu::gguf_gemv_rows_supported(
+                    *scheme_id,
+                    *m as usize,
+                    *k as usize,
+                ) {
+                    if !did_gguf_gemv_rows {
+                        did_gguf_gemv_rows = true;
+                        let _ = dequant_matmul_gguf_gemv_rows_kernel(ctx);
+                    }
+                    match *scheme_id {
+                        1 => {
+                            let _ = dequant_matmul_gguf_gemv_rows_q5_k_kernel(ctx);
+                        }
+                        20 => {
+                            let _ = dequant_matmul_gguf_gemv_rows_q8_0_col_kernel(ctx);
+                            let _ = dequant_matmul_gguf_gemv_rows_q8_0_splitk_kernel(ctx);
+                            let _ = dequant_matmul_gguf_splitk_reduce_kernel(ctx);
+                        }
+                        _ => {}
+                    }
+                } else if !did_gguf_dequant {
+                    did_gguf_dequant = true;
+                    let _ = dequant_gguf_kernel(ctx);
+                    did_matmul = true;
+                }
+            }
+            Step::DequantMatmulGgufMulti {
+                k,
+                scheme_id,
+                mode,
+                ns,
+                ..
+            } => {
+                if *mode == 1 {
+                    let _ = dequant_matmul_gguf_q8_0_col_swiglu_kernel(ctx);
+                } else {
+                    let total_n = ns[0] + ns[1] + ns[2];
+                    if *scheme_id == 20 && total_n <= 512 && (*k as usize).is_multiple_of(2048) {
+                        let _ = dequant_matmul_gguf_q8_0_col_multi_kernel(ctx);
+                    } else if *scheme_id == 20 {
+                        let _ = dequant_matmul_gguf_q8_0_multi_kernel(ctx);
+                    } else if *scheme_id == 1 {
+                        let _ = dequant_matmul_gguf_q5_k_multi_kernel(ctx);
+                        let _ = dequant_matmul_gguf_q5_k_multi_tiled_fast_kernel(ctx);
+                    }
+                }
+            }
+            Step::DequantMatmulGgufHcCollapse { scheme_id, .. } => {
+                if *scheme_id == 2 {
+                    let _ = dequant_matmul_gguf_hc_collapse_q6_k_k256_kernel(ctx);
+                    let _ = dequant_matmul_gguf_hc_collapse_q6_k_k256_tiled_fast_kernel(ctx);
+                } else if *scheme_id == 20 {
+                    let _ = dequant_matmul_gguf_hc_collapse_q8_0_k256_kernel(ctx);
+                }
+            }
+            Step::DequantGroupedSwiGluGguf { m, .. } => {
+                let _ = dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_strided_kernel(ctx);
+                if *m > 8 && *m <= 128 {
+                    let _ = moe_dedup_bucket_kernel(ctx);
+                    let _ = dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_dedup_kernel(ctx);
+                }
+            }
+            Step::DequantGroupedSwiGluRideQ8Gguf { m, .. } => {
+                if *m > 8 && *m <= 128 {
+                    let _ = moe_dedup_bucket_kernel(ctx);
+                    let _ =
+                        dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_ride_q8_dedup_kernel(ctx);
+                } else {
+                    let _ = dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_ride_q8_strided_kernel(
+                        ctx,
+                    );
+                }
+            }
+            Step::DequantGroupedMoeCombineGguf { .. } => {
+                let _ = dequant_grouped_matmul_gguf_routed_q4_k_k512_combine_kernel(ctx);
+            }
+            Step::DequantGroupedMoeCombineRideQ8Gguf { .. } => {
+                let _ =
+                    dequant_grouped_matmul_gguf_routed_q4_k_k512_combine_with_shared_q8_kernel(ctx);
+            }
+            Step::DequantGroupedMatmulRideQ8Gguf { .. } => {
+                let _ = moe_dedup_bucket_kernel(ctx);
+                let _ = dequant_grouped_matmul_gguf_routed_q4_k_k512_ride_q8_dedup_kernel(ctx);
+            }
+            Step::DequantLmHeadQ4ScreenArgmaxGguf { .. } => {
+                let _ = dequant_q6_k_to_q4_64_kernel(ctx);
+                let _ = dequant_q6_k_to_q4_64_with_norms_kernel(ctx);
+                let _ = dequant_lmhead_finalize_row_norms_kernel(ctx);
+                let _ = dequant_matmul_gguf_lmhead_q4_64_screen_kernel(ctx);
+                let _ = dequant_matmul_gguf_lmhead_x_norms_kernel(ctx);
+                let _ = dequant_matmul_gguf_lmhead_cert_bounds_p1_kernel(ctx);
+                let _ = dequant_matmul_gguf_lmhead_cert_bounds_p2_kernel(ctx);
+                let _ = dequant_matmul_gguf_lmhead_cert_filter_kernel(ctx);
+                let _ = dequant_matmul_gguf_lmhead_pick_top2_kernel(ctx);
+                let _ = dequant_matmul_gguf_lmhead_q6_k_verify_kernel(ctx);
+                let _ = dequant_matmul_gguf_lmhead_q6_k_verify_cert_kernel(ctx);
+                let _ = dequant_matmul_gguf_lmhead_final_argmax_kernel(ctx);
+                let _ = argmax_block_kernel(ctx);
+            }
+            Step::DequantGroupedMatmulGguf {
+                m, k, n, scheme_id, ..
+            } => {
+                if *scheme_id == 0 && *k == 512 && *n >= 16 && *m > 8 && *m <= 128 {
+                    let _ = moe_dedup_bucket_kernel(ctx);
+                    let _ = dequant_grouped_matmul_gguf_routed_q4_k_k512_dedup_kernel(ctx);
+                }
+                if crate::kreg_hook::enabled() {
+                    did_kreg = true;
+                } else if !did_grouped_gguf {
+                    did_grouped_gguf = true;
+                    let _ = dequant_gguf_indexed_kernel(ctx);
+                    let _ = dequant_gguf_kernel(ctx);
+                    did_matmul = true;
+                }
+            }
+            Step::Ink2MoeW13SituF16 { .. } => {
+                did_kreg = true;
+            }
+            Step::Ink2FusedOp { .. } => {
+                did_fused_ops = true;
+            }
+            Step::FusedGqaDecodeAttn { .. } => {
+                did_gqa_attn = true;
+            }
+            Step::FusedResidualRmsNorm { .. } => {
+                let _ = fused_residual_rms_norm_kernel(ctx);
+            }
+            Step::FusedSwiGLU { .. } => {
+                let _ = fused_swiglu_kernel(ctx);
+            }
+            Step::LayerNorm { group_stride, .. } => {
+                if *group_stride != 0 {
+                    let _ = layernorm_strided_kernel(ctx);
+                } else {
+                    let _ = layernorm_kernel(ctx);
+                }
+            }
+            Step::GatedDeltaNet {
+                use_carry,
+                state_size,
+                save_checkpoints,
+                v_row_stride,
+                ..
+            } if *v_row_stride != 0 && super::step::gdn_on_device(*use_carry, *state_size) => {
+                if *save_checkpoints {
+                    let _ = gated_delta_net_ckpt_strided_kernel(ctx);
+                } else {
+                    let _ = gated_delta_net_strided_kernel(ctx);
+                }
+            }
+            Step::Qwen4HcGroupedRmsNorm { .. } => {
+                let _ = qwen4_hc_grouped_rms_norm_kernel(ctx);
+            }
+            Step::Qwen4HcLoSilu { .. } => {
+                let _ = qwen4_hc_lo_silu_kernel(ctx);
+            }
+            Step::Qwen4HcMixCollapse { .. } => {
+                let _ = qwen4_hc_mix_collapse_kernel(ctx);
+            }
+            Step::Qwen4HcCombine { .. } => {
+                let _ = qwen4_hc_combine_kernel(ctx);
+            }
+            Step::Qwen4SwiGlu2 { .. } => {
+                let _ = qwen4_swiglu2_kernel(ctx);
+            }
+            Step::Qwen4MoeCombine {
+                top_k,
+                probs_stride,
+                sgate_stride,
+                ..
+            } => {
+                if *probs_stride != *top_k || *sgate_stride != 1 {
+                    let _ = qwen4_moe_combine_strided_kernel(ctx);
+                } else {
+                    let _ = qwen4_moe_combine_kernel(ctx);
+                }
+            }
+            Step::GroupedMatmul { .. } => {
+                let _ = grouped_matmul_kernel(ctx);
+            }
+            Step::Attention { kv_group_size, .. } if *kv_group_size > 1 => {
+                let _ = attention_warp_gqa_kernel(ctx);
+                let _ = attention_warp_split_gqa_kernel(ctx);
+            }
+            Step::Qwen4HcCombineRmsNorm { .. } => {
+                let _ = qwen4_hc_combine_rms_norm_kernel(ctx);
+            }
+            Step::Qwen4HcCombineRmsNormMixQ8Gguf { .. } => {
+                let _ = dequant_matmul_gguf_hc_combine_rms_norm_mix_q8_0_kernel(ctx);
+            }
+            Step::Qwen4MoeRouter { .. } => {
+                let _ = qwen4_moe_router_kernel(ctx);
+            }
+            Step::Qwen4MoeRouterProj { .. } => {
+                let _ = qwen4_moe_router_proj_kernel(ctx);
+                let _ = qwen4_router_splitk_f32_kernel(ctx);
+                let _ = qwen4_router_reduce_topk_kernel(ctx);
+            }
+            Step::Qwen4SigmoidMul { .. } => {
+                let _ = qwen4_sigmoid_mul_kernel(ctx);
+            }
+            Step::Qwen4CarriedConv1d { .. } => {
+                let _ = qwen4_carried_conv1d_kernel(ctx);
+            }
+            Step::Qwen4CarriedConv1dRing { .. } => {
+                let _ = qwen4_carried_conv1d_ring_kernel(ctx);
+            }
+            Step::Qwen4GdnLazy { .. } => {
+                let _ = gated_delta_net_lazy_strided_kernel(ctx);
+            }
+            Step::Qwen4GdnPrep { .. } => {
+                let _ = qwen4_gdn_prep_kernel(ctx);
+            }
+            Step::Qwen4GdnGatedRmsNorm { .. } => {
+                let _ = qwen4_gdn_gated_rms_norm_kernel(ctx);
+            }
+            Step::Qwen4GdnGatedRmsNormMatmulQ8Gguf { .. } => {
+                let _ = dequant_matmul_gguf_gdn_gated_rms_norm_q8_0_kernel(ctx);
+            }
+            Step::Qwen4CarriedConv1dGdnPrep { .. } => {
+                let _ = qwen4_carried_conv1d_gdn_prep_kernel(ctx);
+            }
+            Step::Qwen4CarriedConv1dRingGdnPrep { .. } => {
+                let _ = qwen4_carried_conv1d_ring_gdn_prep_kernel(ctx);
+            }
+            Step::Qwen4GdnLazyFused3 { .. } => {
+                let _ = qwen4_gdn_lazy_fused3_kernel(ctx);
+            }
+            Step::Qwen4GdnLazyFused35l { .. } => {
+                let _ = qwen4_gdn_lazy_fused3_5l_kernel(ctx);
+            }
+            Step::Qwen4GdnFused3M1 { .. } => {
+                let _ = qwen4_gdn_fused3_m1_kernel(ctx);
+            }
+            Step::Qwen4PerHeadRmsRope { .. } => {
+                let _ = qwen4_per_head_rms_rope_kernel(ctx);
+            }
+            Step::Qwen4QsaAppendAndSelect { .. } => {
+                let _ = qwen4_qsa_pool_blocks_kernel(ctx);
+                let _ = qwen4_qsa_score_blocks_kernel(ctx);
+                let _ = qwen4_qsa_select_topk_kernel(ctx);
+                let _ = qwen4_qsa_commit_tail_kernel(ctx);
+            }
+            Step::Qwen4KvQuantizeQ8 { .. } => {
+                let _ = qwen4_kv_quantize_q8_kernel(ctx);
+            }
+            Step::Qwen4KvQ8Attend { .. } => {
+                let _ = qwen4_kv_attend_q8_warp_kernel(ctx);
+                let _ = qwen4_kv_attend_q8_split_kernel(ctx);
+                if crate::gguf_gpu::qsa_wmma_quad_enabled() {
+                    let _ = qwen4_kv_attend_q8_wmma_quad_f16_kernel(ctx);
+                    let _ = qwen4_kv_attend_q8_warp_tail_kernel(ctx);
+                }
+            }
+            Step::DflashDynConv { .. } => {
+                let _ = dflash_dyn_conv_kernel(ctx);
+            }
+            Step::DflashSwiGluSplit { .. } => {
+                let _ = dflash_swiglu_split_kernel(ctx);
+            }
+            Step::DflashGqaAttnSplitK { .. } => {
+                let _ = dflash_gqa_attn_splitk_kernel(ctx);
+                if crate::gguf_gpu::dflash_lds_attn_enabled() {
+                    let _ = dflash_gqa_attn_splitk_lds_kernel(ctx);
+                }
+                let _ = dflash_gqa_attn_combine_kernel(ctx);
+            }
+            _ => {}
+        }
+    }
+
+    if did_fused_ops {
+        crate::fused_ops_hook::prewarm(ctx);
+    }
+    if did_gqa_attn {
+        crate::gqa_attn_hook::prewarm(ctx);
+    }
+    if did_kreg {
+        crate::kreg_hook::prewarm(ctx);
+    }
+    if did_matmul
+        && let Some(blas_arc) = blas
+        && !rlx_ir::env::flag("RLX_ROCM_NO_VENDOR_GEMM")
+    {
+        static BLAS_WARMED: std::sync::OnceLock<Mutex<std::collections::HashSet<usize>>> =
+            std::sync::OnceLock::new();
+        let set = BLAS_WARMED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+        let key = ctx.ctx as usize;
+        if !set.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+            if let Ok(buf) = HipBuffer::<f32>::alloc_zeros(&ctx.runtime, 16 * 16 * 3) {
+                let a = buf.ptr as *const f32;
+                let b = (buf.ptr + 16 * 16 * 4) as *const f32;
+                let c = (buf.ptr + 2 * 16 * 16 * 4) as *mut f32;
+                let alpha = 1.0f32;
+                let beta = 0.0f32;
+                if let Ok(guard) = blas_arc.lock() {
+                    unsafe {
+                        let _ = guard.set_stream(ctx.default_stream);
+                        let _ = (guard.runtime.sgemm)(
+                            guard.handle,
+                            HipblasOperation::N,
+                            HipblasOperation::N,
+                            16,
+                            16,
+                            16,
+                            &alpha,
+                            a,
+                            16,
+                            b,
+                            16,
+                            &beta,
+                            c,
+                            16,
+                        );
+                    }
+                }
+                unsafe {
+                    let _ = (ctx.runtime.hip_stream_sync)(ctx.default_stream);
+                }
+            }
+            set.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+        }
+    }
+}
+
+/// Folds runs of up to 5 compatible `Qwen4GdnLazyFused3` (`1 <= s <= 4`,
+/// `1 <= nk <= 128`) steps into `Qwen4GdnLazyFused35l` and uploads the
+/// descriptors plus zeroed counters once into the pre-reserved arena region.
+fn fold_gdn_lazy_fused3_5l_pass(
+    ctx: &Arc<RocmContext>,
+    arena_ptr: u64,
+    scratch_off: usize,
+    desc_cap_bytes: usize,
+    cnt_bytes: usize,
+    schedule: Vec<Step>,
+    static_once_steps: std::collections::HashSet<usize>,
+) -> (Vec<Step>, std::collections::HashSet<usize>) {
+    let mut descs_f32: Vec<f32> = Vec::new();
+    let mut out: Vec<Step> = Vec::with_capacity(schedule.len());
+    let mut new_static: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let counters_byte_off = (scratch_off + desc_cap_bytes) as u64;
+
+    let mut i = 0usize;
+    while i < schedule.len() {
+        if let Step::Qwen4GdnLazyFused3 {
+            s,
+            nk,
+            nv,
+            conv_ring_slots,
+            ring_slots,
+            has_pad,
+            eps,
+            ..
+        } = &schedule[i]
+            && (1..=4).contains(s)
+            && *nk > 0
+            && *nk <= 128
+            && *nv > 0
+            && (*nv).is_multiple_of(*nk)
+            && *conv_ring_slots > 0
+            && *ring_slots > 0
+            && (descs_f32.len() / 24 + 1) * 96 <= desc_cap_bytes
+        {
+            let key = (
+                *s,
+                *nk,
+                *nv,
+                *conv_ring_slots,
+                *ring_slots,
+                *has_pad,
+                eps.to_bits(),
+            );
+            let desc_byte_off = (scratch_off + descs_f32.len() * 4) as u64;
+            let mut n_layers = 0u32;
+            while i < schedule.len()
+                && n_layers < 5
+                && !static_once_steps.contains(&i)
+                && (descs_f32.len() / 24 + 1) * 96 <= desc_cap_bytes
+            {
+                let Step::Qwen4GdnLazyFused3 {
+                    x_off,
+                    conv_ring_off,
+                    conv_w_off,
+                    ctrl_off,
+                    alpha_off,
+                    beta_off,
+                    ssm_a_off,
+                    dt_bias_off,
+                    pad_off,
+                    state_off,
+                    ring_off,
+                    dst_off,
+                    s: s2,
+                    nk: nk2,
+                    nv: nv2,
+                    conv_ring_slots: crs2,
+                    ring_slots: rs2,
+                    has_pad: hp2,
+                    eps: eps2,
+                } = &schedule[i]
+                else {
+                    break;
+                };
+                if (*s2, *nk2, *nv2, *crs2, *rs2, *hp2, eps2.to_bits()) != key {
+                    break;
+                }
+                let fields: [u64; 12] = [
+                    *x_off as u64,
+                    *conv_ring_off as u64,
+                    *conv_w_off as u64,
+                    *ctrl_off as u64,
+                    *alpha_off as u64,
+                    *beta_off as u64,
+                    *ssm_a_off as u64,
+                    *dt_bias_off as u64,
+                    *pad_off as u64,
+                    *state_off as u64,
+                    *ring_off as u64,
+                    *dst_off as u64,
+                ];
+                for v in fields {
+                    descs_f32.push(f32::from_bits(v as u32));
+                    descs_f32.push(f32::from_bits((v >> 32) as u32));
+                }
+                n_layers += 1;
+                i += 1;
+            }
+            if n_layers > 0 {
+                out.push(Step::Qwen4GdnLazyFused35l {
+                    desc_byte_off,
+                    counters_byte_off,
+                    n_layers,
+                    s: key.0,
+                    nk: key.1,
+                    nv: key.2,
+                    conv_ring_slots: key.3,
+                    ring_slots: key.4,
+                    has_pad: key.5,
+                    eps: f32::from_bits(key.6),
+                });
+                continue;
+            }
+        }
+        if static_once_steps.contains(&i) {
+            new_static.insert(out.len());
+        }
+        out.push(schedule[i].clone());
+        i += 1;
+    }
+
+    if !descs_f32.is_empty() {
+        upload_to_arena(ctx, arena_ptr, scratch_off / 4, &descs_f32);
+        let zeros = vec![0.0f32; cnt_bytes / 4];
+        upload_to_arena(ctx, arena_ptr, (counters_byte_off as usize) / 4, &zeros);
+    }
+    (out, new_static)
+}

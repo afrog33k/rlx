@@ -141,6 +141,26 @@ impl ExecutableGraph for MetalExecutableWrapper {
         self.inner.set_gpu_handle_feed(handle_name, output_index);
         true
     }
+    fn copy_output_to_handle(
+        &mut self,
+        input_name: &str,
+        output_index: usize,
+        src_elem: usize,
+        dst_elem: usize,
+        elem_len: usize,
+    ) -> bool {
+        self.inner
+            .copy_output_to_handle(input_name, output_index, src_elem, dst_elem, elem_len)
+    }
+    fn copy_gpu_handles_from(&mut self, src: &dyn ExecutableGraph, names: &[&str]) -> bool {
+        let Some(src_any) = src.executable_as_any() else {
+            return false;
+        };
+        let Some(src_wrap) = src_any.downcast_ref::<MetalExecutableWrapper>() else {
+            return false;
+        };
+        self.inner.copy_gpu_handles_from(&src_wrap.inner, names)
+    }
     fn read_gpu_handle(&self, name: &str) -> Option<Vec<f32>> {
         self.inner.read_gpu_handle(name)
     }

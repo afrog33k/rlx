@@ -86,6 +86,11 @@ pub struct IcbKernels {
     pub fused_residual_ln: ComputePipelineState,
     pub narrow_lastax: ComputePipelineState,
     pub rope: ComputePipelineState,
+    pub gated_delta_net_sg: ComputePipelineState,
+    pub qwen4_gdn_lazy_fused3: ComputePipelineState,
+    pub qwen4_hc_collapse_q8_0: ComputePipelineState,
+    pub qwen4_hc_collapse_q6_k: ComputePipelineState,
+    pub qwen4_hc_combine_rms_norm_mix_q8_0: ComputePipelineState,
 }
 
 unsafe impl Send for IcbKernels {}
@@ -120,6 +125,11 @@ impl IcbKernels {
             fused_residual_ln: make("fused_residual_ln"),
             narrow_lastax: make("narrow_lastax"),
             rope: make("rope"),
+            gated_delta_net_sg: make("gated_delta_net_sg"),
+            qwen4_gdn_lazy_fused3: make("qwen4_gdn_lazy_fused3"),
+            qwen4_hc_collapse_q8_0: make("qwen4_hc_collapse_q8_0"),
+            qwen4_hc_collapse_q6_k: make("qwen4_hc_collapse_q6_k"),
+            qwen4_hc_combine_rms_norm_mix_q8_0: make("qwen4_hc_combine_rms_norm_mix_q8_0"),
         }
     }
 }
@@ -154,6 +164,11 @@ pub struct IcbSegment {
     /// Backing buffer for kernels' inline constants (m, n, len, eps, ...).
     /// Kept alive for the lifetime of the segment.
     pub constants: Buffer,
+    /// Device buffers the recorded commands bind besides the arena and the
+    /// constants buffer (a process-wide buffer a kernel writes). Declared to
+    /// the executing encoder with `useResource:` — without it the GPU is not
+    /// told the ICB will touch them.
+    pub resources: Vec<&'static Buffer>,
 }
 
 unsafe impl Send for IcbSegment {}
@@ -184,7 +199,12 @@ impl IcbSegment {
             let _: () = msg_send![enc, useResource: arena_ref
                 usage: (RESOURCE_USAGE_READ | RESOURCE_USAGE_WRITE)];
             let _: () = msg_send![enc, useResource: const_ref
-                usage: RESOURCE_USAGE_READ];
+                usage: (RESOURCE_USAGE_READ)];
+            for r in &self.resources {
+                let r_ref: &crate::mtl::BufferRef = r;
+                let _: () = msg_send![enc, useResource: r_ref
+                    usage: (RESOURCE_USAGE_READ | RESOURCE_USAGE_WRITE)];
+            }
             let range = NSRange {
                 location: 0,
                 length: self.command_count,
@@ -219,6 +239,10 @@ fn thunk_kind(t: &Thunk) -> &'static str {
         Thunk::Attention { .. } => "Attention",
         Thunk::Rope { .. } => "Rope",
         Thunk::FusedResidualLN { .. } => "FusedResidualLN",
+        Thunk::GatedDeltaNet { .. } => "GatedDeltaNet",
+        Thunk::Qwen4GdnLazyFused3 { .. } => "Qwen4GdnLazyFused3",
+        Thunk::Qwen4HcCollapse { .. } => "Qwen4HcCollapse",
+        Thunk::Qwen4HcCombineRmsNormMix { .. } => "Qwen4HcCombineRmsNormMix",
         _ => "Other",
     }
 }
@@ -230,10 +254,10 @@ fn thunk_kind(t: &Thunk) -> &'static str {
 /// Currently F32 only — IcbKernels holds f32 pipelines. f16 thunks return
 /// false so they take the per-op path where the dt-aware encoder picks
 /// the `_h` kernel variant. Adding f16 ICB pipelines is a follow-up.
-fn is_icb_compatible(t: &Thunk) -> bool {
+pub(crate) fn is_icb_compatible(t: &Thunk) -> bool {
     use crate::thunk::HalfFlag;
     let f32_dt = |dt: &HalfFlag| matches!(dt, HalfFlag::F32);
-    match t {
+    let kind_ok = match t {
         Thunk::BiasAdd { dt, .. } => f32_dt(dt),
         Thunk::ActivationInPlace { dt, .. } => f32_dt(dt),
         Thunk::BinaryFull { dt, .. } => f32_dt(dt),
@@ -242,13 +266,61 @@ fn is_icb_compatible(t: &Thunk) -> bool {
         Thunk::FusedResidualLN { dt, .. } => f32_dt(dt),
         Thunk::Narrow { dt, .. } => f32_dt(dt),
         Thunk::Rope { dt, .. } => f32_dt(dt),
+        Thunk::GatedDeltaNet {
+            state_size, f16, ..
+        } => crate::qwen4_prep::gdn_supports_icb(*state_size as usize, *f16),
+        Thunk::Qwen4GdnLazyFused3 { args } => {
+            (args.seq as usize) <= crate::qwen4_prep::QWEN4_GDN_FUSED3_MAX_SEQ
+                && crate::qwen4_prep::Qwen4MetalKernelKind::GdnLazyFused3.is_apple8_safe()
+        }
+        Thunk::Qwen4HcCollapse {
+            m, k, scheme_id, ..
+        } => {
+            (*m as usize) <= crate::qwen4_prep::QWEN4_HC_COLLAPSE_MAX_M
+                && (*k as usize) == crate::qwen4_prep::QWEN4_HC_COLLAPSE_K
+                && matches!(*scheme_id, 2 | 20)
+                && crate::qwen4_prep::Qwen4MetalKernelKind::HcCollapseQ8_0.is_apple8_safe()
+        }
+        Thunk::Qwen4HcCombineRmsNormMix { args, .. } => {
+            args.hc == 4
+                && args.d == 2048
+                && args.n0 > 0
+                && args.n0 + args.n1 <= 512
+                && crate::qwen4_prep::Qwen4MetalKernelKind::HcCombineRmsNormMixQ8_0.is_apple8_safe()
+        }
         _ => false,
+    };
+    kind_ok && icb_offsets_ok(t)
+}
+
+/// An `MTLIndirectComputeCommand` binds a buffer with a **32-bit** offset, so a
+/// tensor at or past 4 GiB would truncate. Every arm above binds its arena
+/// operands that way, so such a thunk must take the per-op encoder (which
+/// passes `ulong` offsets) instead of being recorded into a segment.
+fn icb_offsets_ok(t: &Thunk) -> bool {
+    let off_ok = |off: &usize| crate::thunk::raw_off(*off) < (1usize << 32);
+    match t {
+        Thunk::BiasAdd { src, dst, .. } => off_ok(src) && off_ok(dst),
+        Thunk::ActivationInPlace { data, .. } => off_ok(data),
+        Thunk::BinaryFull { lhs, rhs, dst, .. } => off_ok(lhs) && off_ok(rhs) && off_ok(dst),
+        Thunk::Copy { src, dst, .. } => off_ok(src) && off_ok(dst),
+        Thunk::LayerNorm { src, g, b, dst, .. } => {
+            off_ok(src) && off_ok(g) && off_ok(b) && off_ok(dst)
+        }
+        Thunk::FusedResidualLN {
+            x, res, g, b, out, ..
+        } => off_ok(x) && off_ok(res) && off_ok(g) && off_ok(b) && off_ok(out),
+        Thunk::Narrow { src, dst, .. } => off_ok(src) && off_ok(dst),
+        Thunk::Rope {
+            src, cos, sin, dst, ..
+        } => off_ok(src) && off_ok(cos) && off_ok(sin) && off_ok(dst),
+        _ => true,
     }
 }
 
 /// Estimate how many bytes the constants buffer needs for `n` ICB commands.
-/// We give each command 64 B of slack — enough for up to 16 u32 args.
-const CONSTANTS_BYTES_PER_CMD: usize = 64;
+/// We give each command 128 B of slack — enough for packed Qwen4 args structs.
+const CONSTANTS_BYTES_PER_CMD: usize = 128;
 
 /// One ICB segment plus the index range in the original schedule it replaces.
 /// `start..end` is the half-open range of thunk indices the segment covers
@@ -414,6 +486,9 @@ fn build_segment(icb_thunks: &[&Thunk], arena: &Buffer, dev: &Device) -> Option<
         icb,
         command_count: n,
         constants,
+        // A thunk whose kernel writes a process-wide buffer names it here; the
+        // current arms bind only the arena and the constants buffer.
+        resources: Vec::new(),
     })
 }
 
@@ -824,6 +899,162 @@ fn encode_thunk_into_icb(
                 depth: 1,
             };
             cmd.concurrent_dispatch_threads(grid, tg);
+        }
+        Thunk::GatedDeltaNet {
+            q,
+            k: k_off,
+            v,
+            g,
+            beta,
+            state,
+            dst,
+            batch,
+            seq,
+            heads,
+            state_size,
+            gate_per_channel,
+            carry_state,
+            ..
+        } => {
+            let f32_idx = |byte_off: usize| -> u64 { (byte_off / 4) as u64 };
+            write_u64s(&[
+                f32_idx(*q),
+                f32_idx(*k_off),
+                f32_idx(*v),
+                f32_idx(*g),
+                f32_idx(*beta),
+                f32_idx(*state),
+                f32_idx(*dst),
+            ]);
+            write_u32_at(56, *batch);
+            write_u32_at(60, *seq);
+            write_u32_at(64, *heads);
+            write_u32_at(68, *state_size);
+            write_u32_at(72, u32::from(*carry_state));
+            write_u32_at(76, u32::from(*gate_per_channel));
+            cmd.set_compute_pipeline_state(&k.gated_delta_net_sg);
+            cmd.set_kernel_buffer(0, Some(&**arena), 0);
+            for slot in 0..7usize {
+                cmd.set_kernel_buffer(1 + slot as u64, Some(&**constants_buf), cb_u64(slot));
+            }
+            cmd.set_kernel_buffer(8, Some(&**constants_buf), cb_at(56));
+            cmd.set_kernel_buffer(9, Some(&**constants_buf), cb_at(72));
+            cmd.set_kernel_buffer(10, Some(&**constants_buf), cb_at(76));
+            let nsg = 4u64;
+            cmd.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: (*state_size as u64).div_ceil(nsg),
+                    height: *heads as u64,
+                    depth: *batch as u64,
+                },
+                MTLSize {
+                    width: 32,
+                    height: nsg,
+                    depth: 1,
+                },
+            );
+        }
+        Thunk::Qwen4GdnLazyFused3 { args } => {
+            unsafe {
+                let p = constants_buf.contents() as *mut u8;
+                std::ptr::write(
+                    p.add(cb_off) as *mut crate::qwen4_prep::Qwen4GdnFused3Args,
+                    *args,
+                );
+            }
+            cmd.set_compute_pipeline_state(&k.qwen4_gdn_lazy_fused3);
+            cmd.set_kernel_buffer(0, Some(&**arena), 0);
+            cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+            let tiles_per_head = if args.seq <= 4 { 2u64 } else { 1u64 };
+            cmd.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: args.nv as u64 * tiles_per_head,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 256,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        }
+        Thunk::Qwen4HcCollapse {
+            x,
+            w_q,
+            xn,
+            out,
+            m,
+            k: kk,
+            d,
+            hc,
+            scheme_id,
+        } => {
+            let args = crate::qwen4_prep::Qwen4HcCollapseArgs {
+                x_off: (*x / 4) as u64,
+                w_byte_off: crate::thunk::raw_off(*w_q) as u64,
+                xn_off: (*xn / 4) as u64,
+                out_off: (*out / 4) as u64,
+                m: *m,
+                k: *kk,
+                d: *d,
+                hc: *hc,
+            };
+            unsafe {
+                let p = constants_buf.contents() as *mut u8;
+                std::ptr::write(
+                    p.add(cb_off) as *mut crate::qwen4_prep::Qwen4HcCollapseArgs,
+                    args,
+                );
+            }
+            let pipe = if *scheme_id == 2 {
+                &k.qwen4_hc_collapse_q6_k
+            } else {
+                &k.qwen4_hc_collapse_q8_0
+            };
+            cmd.set_compute_pipeline_state(pipe);
+            cmd.set_kernel_buffer(0, Some(&**arena), 0);
+            cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+            cmd.set_kernel_buffer(2, Some(&**arena), 0);
+            cmd.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: (*d as u64).div_ceil(8),
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 256,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        }
+        Thunk::Qwen4HcCombineRmsNormMix { args, .. } => {
+            unsafe {
+                let p = constants_buf.contents() as *mut u8;
+                std::ptr::write(
+                    p.add(cb_off) as *mut crate::qwen4_prep::Qwen4HcCombineMixArgs,
+                    *args,
+                );
+            }
+            cmd.set_compute_pipeline_state(&k.qwen4_hc_combine_rms_norm_mix_q8_0);
+            cmd.set_kernel_buffer(0, Some(&**arena), 0);
+            cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+            cmd.set_kernel_buffer(2, Some(&**arena), 0);
+            cmd.set_kernel_buffer(3, Some(&**arena), 0);
+            let total_n = (args.n0 + args.n1) as u64;
+            cmd.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: total_n.div_ceil(4),
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 256,
+                    height: 1,
+                    depth: 1,
+                },
+            );
         }
         _ => {} // Caller filtered via is_icb_compatible.
     }

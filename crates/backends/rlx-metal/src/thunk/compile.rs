@@ -5085,6 +5085,129 @@ impl ThunkSchedule {
                     }
                 }
 
+                Op::Custom { name, attrs, .. }
+                    if name == crate::qwen4_prep::OP_METAL_GDN_LAZY_FUSED3 =>
+                {
+                    let spec = crate::qwen4_prep::GdnLazyFused3Spec::from_attrs(attrs)
+                        .expect("valid Qwen4GdnLazyFused3 attrs");
+                    let mut idx = 6usize;
+                    let conv_in_off = if spec.has_conv_carry {
+                        let o = (off(node.inputs[idx]) / 4) as u64;
+                        idx += 1;
+                        o
+                    } else {
+                        0
+                    };
+                    let state_off = if spec.use_scan_carry {
+                        let o = (off(node.inputs[idx]) / 4) as u64;
+                        idx += 1;
+                        o
+                    } else {
+                        0
+                    };
+                    let pad_off = if spec.has_pad {
+                        (off(node.inputs[idx]) / 4) as u64
+                    } else {
+                        0
+                    };
+                    let dst_byte = off(node.id);
+                    let dst_off = (dst_byte / 4) as u64;
+                    let conv_out_off = if spec.write_conv_out {
+                        dst_off
+                            + (spec.seq * spec.nv * crate::qwen4_prep::QWEN4_GDN_STATE_SIZE) as u64
+                    } else {
+                        0
+                    };
+                    Thunk::Qwen4GdnLazyFused3 {
+                        args: crate::qwen4_prep::Qwen4GdnFused3Args {
+                            x_off: (off(node.inputs[0]) / 4) as u64,
+                            conv_in_off,
+                            conv_w_off: (off(node.inputs[1]) / 4) as u64,
+                            conv_out_off,
+                            alpha_off: (off(node.inputs[2]) / 4) as u64,
+                            beta_off: (off(node.inputs[3]) / 4) as u64,
+                            ssm_a_off: (off(node.inputs[4]) / 4) as u64,
+                            dt_bias_off: (off(node.inputs[5]) / 4) as u64,
+                            pad_off,
+                            state_off,
+                            dst_off,
+                            seq: spec.seq as u32,
+                            nk: spec.nk as u32,
+                            nv: spec.nv as u32,
+                            has_conv_carry: u32::from(spec.has_conv_carry),
+                            write_conv_out: u32::from(spec.write_conv_out),
+                            use_scan_carry: u32::from(spec.use_scan_carry),
+                            has_pad: u32::from(spec.has_pad),
+                            eps: spec.eps,
+                        },
+                    }
+                }
+
+                Op::Custom { name, attrs, .. }
+                    if name == crate::qwen4_prep::OP_METAL_HC_COLLAPSE =>
+                {
+                    let spec = crate::qwen4_prep::HcCollapseSpec::from_attrs(attrs)
+                        .expect("valid Qwen4HcCollapse attrs");
+                    Thunk::Qwen4HcCollapse {
+                        x: off(node.inputs[0]),
+                        w_q: off(node.inputs[1]),
+                        xn: off(node.inputs[2]),
+                        out: off(node.id),
+                        m: spec.m as u32,
+                        k: spec.k as u32,
+                        d: spec.d as u32,
+                        hc: spec.hc as u32,
+                        scheme_id: spec.scheme_id,
+                    }
+                }
+
+                Op::Custom { name, attrs, .. }
+                    if name == crate::qwen4_prep::OP_METAL_HC_COMBINE_RMS_NORM_MIX =>
+                {
+                    let spec = crate::qwen4_prep::HcCombineRmsNormMixSpec::from_attrs(attrs)
+                        .expect("valid Qwen4HcCombineRmsNormMix attrs");
+                    let out_base = (off(node.id) / 4) as u64;
+                    let hc_d = (spec.hc * spec.d) as u64;
+                    let w0_q = off(node.inputs[4]);
+                    let w1_q = if spec.n1 > 0 {
+                        off(node.inputs[5])
+                    } else {
+                        w0_q
+                    };
+                    Thunk::Qwen4HcCombineRmsNormMix {
+                        args: crate::qwen4_prep::Qwen4HcCombineMixArgs {
+                            res_off: (off(node.inputs[0]) / 4) as u64,
+                            y_off: (off(node.inputs[1]) / 4) as u64,
+                            inject_off: (off(node.inputs[2]) / 4) as u64,
+                            gamma_off: (off(node.inputs[3]) / 4) as u64,
+                            combine_out_off: out_base,
+                            norm_out_off: out_base + hc_d,
+                            w0_byte_off: crate::thunk::raw_off(w0_q) as u64,
+                            w1_byte_off: if spec.n1 > 0 {
+                                crate::thunk::raw_off(w1_q) as u64
+                            } else {
+                                0
+                            },
+                            out0_off: out_base + 2 * hc_d,
+                            out1_off: if spec.n1 > 0 {
+                                out_base + 2 * hc_d + spec.n0 as u64
+                            } else {
+                                0
+                            },
+                            n0: spec.n0 as u32,
+                            n1: spec.n1 as u32,
+                            hc: spec.hc as u32,
+                            d: spec.d as u32,
+                            inv_hc: spec.inv_hc,
+                            eps: spec.eps,
+                            silu_scale0: spec.silu_scale0,
+                            _pad: 0,
+                        },
+                        w0_q,
+                        w1_q,
+                    }
+                }
+
                 // Fused VQ has a native on-GPU MSL kernel — bypass the (slow,
                 // copy-bound) host-callback custom-op path.
                 Op::Custom { name, attrs, .. } if name == "rlx.vq_assign" => {

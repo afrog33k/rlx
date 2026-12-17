@@ -185,6 +185,9 @@ impl MetalExecutable {
         // fused onto matmul→bias (O(1) divergence); split it into matmul+bias
         // and a standalone (correct) GELU. No-op unless such a node exists.
         let fused = split_erf_gelu_fmba_for_metal(fused);
+        // Lower Qwen4 pure-IR GDN & HC subgraphs into Apple8-safe ICB-native
+        // fused ops before memory planning and hybrid segmentation.
+        let fused = crate::qwen4_prep::lower_qwen4_pure_ir(fused);
 
         // Metal is an f32-arena backend: every compute kernel (compare, cast,
         // gather, transpose/expand, elementwise, matmul) reads and writes f32.
@@ -1729,6 +1732,7 @@ fn is_shareable_gguf_weight(graph: &rlx_ir::Graph, param: &rlx_ir::Node) -> bool
                     | Q::GgufQ5K
                     | Q::GgufQ3K
                     | Q::GgufIQ4NL
+                    | Q::GgufIQ4XS
                     | Q::GgufQ2_0G64
                     | Q::GgufIQ2XXS
                     | Q::GgufIQ2XS

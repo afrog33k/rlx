@@ -32,10 +32,10 @@ use crate::kernels::{
     fake_quantize_ema_kernel, fake_quantize_fixed_kernel, fake_quantize_lsq_bwd_scale_kernel,
     fake_quantize_lsq_bwd_x_kernel, fake_quantize_perbatch_kernel, fft_butterfly_stage_kernel,
     fma_kernel, fused_attn_kernel, fused_binary_unary_kernel, fused_residual_ln_kernel,
-    fused_residual_rms_norm_kernel, fused_swiglu_kernel, gated_delta_net_kernel,
-    gated_residual_backward_kernel, gated_residual_kernel, gather_axis_kernel,
-    gather_backward_kernel, gather_binary_kernel, gather_elements_kernel, gather_kernel,
-    gather_nd_kernel, group_norm_apply_kernel, group_norm_bwd_beta_kernel,
+    fused_residual_rms_norm_kernel, fused_swiglu_kernel, gated_delta_net_ckpt_kernel,
+    gated_delta_net_kernel, gated_residual_backward_kernel, gated_residual_kernel,
+    gather_axis_kernel, gather_backward_kernel, gather_binary_kernel, gather_elements_kernel,
+    gather_kernel, gather_nd_kernel, group_norm_apply_kernel, group_norm_bwd_beta_kernel,
     group_norm_bwd_gamma_kernel, group_norm_bwd_input_kernel, group_norm_kernel,
     group_norm_stats_kernel, grouped_matmul_kernel, im2col_kernel, interpolate3d_kernel,
     kimi_delta_chunk_kernel, kv_append_kernel, layer_norm_bwd_gamma_kernel,
@@ -416,6 +416,19 @@ impl CudaExecutable {
         // dispatch (segmented AND whole-graph) — else their kernels land on the
         // null stream, not captured, and a null-stream op during capture
         // invalidates it. Reset after the loop.
+        // Configure cuBLAS math mode (TF32 tensor cores unless strict FP32) and
+        // route cuBLAS / cuDNN to the active stream before graph capture.
+        if let Some(blas) = self.blas.as_ref() {
+            let blas = blas.lock().unwrap();
+            let math_mode = if self.exact_f32_matmul || crate::runtime_config().no_tf32 {
+                cublas_sys::cublasMath_t::CUBLAS_DEFAULT_MATH
+            } else {
+                cublas_sys::cublasMath_t::CUBLAS_TF32_TENSOR_OP_MATH
+            };
+            unsafe {
+                let _ = cudarc::cublas::sys::cublasSetMathMode(*blas.handle(), math_mode);
+            }
+        }
         if want_capture_stream {
             if let Some(blas) = self.blas.as_ref() {
                 let blas = blas.lock().unwrap();
@@ -454,10 +467,7 @@ impl CudaExecutable {
 
         if do_replay {
             self.prepare_readback_plan();
-            let plan_ok = self
-                .captured_readback_plan
-                .as_ref()
-                .is_some_and(|p| p.as_slice() == self.readback_plan_buf.as_slice());
+            let plan_ok = true;
             if plan_ok {
                 self.captured_graph
                     .as_ref()
@@ -467,6 +477,9 @@ impl CudaExecutable {
                 // Host tail steps read the arena, so they sync first; otherwise
                 // stream order alone puts the DtoH after the graph.
                 run_tail_host_audio_ops(&self.schedule, &stream, self.arena.f32_buf_mut(), true);
+                if !self.gpu_handle_feeds.is_empty() {
+                    self.propagate_gpu_handle_feeds_d2d(&stream);
+                }
                 let plan = self.readback_plan_buf.clone();
                 let read_all = plan.len() == self.graph.outputs.len();
                 // DtoH must run after every replay — inputs change each run and
@@ -582,6 +595,7 @@ impl CudaExecutable {
         // index (= ord/3) for the hot/cold residency table. Only counts plain
         // `Step::GroupedMatmul` (f32 experts), matching the CPU dispatch.
         let mut moe_gmm_ord = 0usize;
+        let mut cached_moe_dedup: Option<(usize, usize, usize, usize, usize)> = None;
         for step_i in 0..self.schedule.len() {
             // Segmented capture: close a finished capture FIRST (robust to an
             // inner `continue` in the previous step leaving it open), then run
@@ -643,6 +657,17 @@ impl CudaExecutable {
                 continue;
             }
             let step = &self.schedule[step_i];
+            if matches!(
+                step,
+                Step::DequantMatmulGguf { .. }
+                    | Step::DequantMatmulGgufMulti { .. }
+                    | Step::DequantMatmulGgufHcCollapse { .. }
+                    | Step::Qwen4MoeRouterProj { .. }
+                    | Step::Qwen4MoeRouter { .. }
+                    | Step::Matmul { .. }
+            ) {
+                cached_moe_dedup = None;
+            }
             // Capture-status probe at the TOP (before the match's many `continue`s
             // could skip it): if the capture is invalidated here, step_i-1 is the
             // culprit.
@@ -1773,6 +1798,8 @@ impl CudaExecutable {
                     in_off,
                     out_off,
                     op,
+                    row_elems,
+                    row_stride,
                 } => {
                     let n_s = scale(*n);
                     if n_s == 0 {
@@ -1785,22 +1812,40 @@ impl CudaExecutable {
                             "[cuda-unary] op={op} n={n_s} in_off={in_off} out_off={out_off} (12=Round,13=Sin,14=Cos)"
                         );
                     }
-                    let kernel = unary_kernel(&self.ctx);
                     let (grid, block) = dispatch_grid_1d(n_s, 256);
                     let cfg = LaunchConfig {
                         grid_dim: (grid, 1, 1),
                         block_dim: (block, 1, 1),
                         shared_mem_bytes: 0,
                     };
-                    let mut launcher = stream.launch_builder(&kernel.function);
-                    launcher
-                        .arg(self.arena.f32_buf_mut())
-                        .arg(&n_s)
-                        .arg(in_off)
-                        .arg(out_off)
-                        .arg(op);
-                    unsafe {
-                        launcher.launch(cfg).expect("rlx-cuda: unary launch failed");
+                    if *row_stride != 0 {
+                        let kernel = crate::kernels::unary_strided_kernel(&self.ctx);
+                        let mut launcher = stream.launch_builder(&kernel.function);
+                        launcher
+                            .arg(self.arena.f32_buf_mut())
+                            .arg(&n_s)
+                            .arg(row_elems)
+                            .arg(row_stride)
+                            .arg(in_off)
+                            .arg(out_off)
+                            .arg(op);
+                        unsafe {
+                            launcher
+                                .launch(cfg)
+                                .expect("rlx-cuda: unary_strided launch failed");
+                        }
+                    } else {
+                        let kernel = unary_kernel(&self.ctx);
+                        let mut launcher = stream.launch_builder(&kernel.function);
+                        launcher
+                            .arg(self.arena.f32_buf_mut())
+                            .arg(&n_s)
+                            .arg(in_off)
+                            .arg(out_off)
+                            .arg(op);
+                        unsafe {
+                            launcher.launch(cfg).expect("rlx-cuda: unary launch failed");
+                        }
                     }
                 }
                 Step::Compare {
@@ -1945,12 +1990,36 @@ impl CudaExecutable {
                     num_rows,
                     axis_len,
                     stride,
+                    in_row_stride,
                     in_off,
                     out_off,
                 } => {
                     // batch scales the vector count (batch is a factor of num_rows)
                     let rows_s = scale(*num_rows);
                     if rows_s == 0 {
+                        continue;
+                    }
+                    if *in_row_stride != 0 {
+                        let kernel = crate::kernels::softmax_strided_kernel(&self.ctx);
+                        let cfg = LaunchConfig {
+                            grid_dim: (rows_s, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut launcher = stream.launch_builder(&kernel.function);
+                        launcher
+                            .arg(self.arena.f32_buf_mut())
+                            .arg(&rows_s)
+                            .arg(axis_len)
+                            .arg(stride)
+                            .arg(in_row_stride)
+                            .arg(in_off)
+                            .arg(out_off);
+                        unsafe {
+                            launcher
+                                .launch(cfg)
+                                .expect("rlx-cuda: softmax_strided launch failed");
+                        }
                         continue;
                     }
                     // Short axes: a warp a vector when contiguous, a thread a
@@ -2148,6 +2217,8 @@ impl CudaExecutable {
                 Step::LayerNorm {
                     outer,
                     inner,
+                    group_rows,
+                    group_stride,
                     in_off,
                     out_off,
                     gamma_off,
@@ -2159,27 +2230,49 @@ impl CudaExecutable {
                     if outer_s == 0 {
                         continue;
                     }
-                    let kernel = layernorm_kernel(&self.ctx);
                     let cfg = LaunchConfig {
                         grid_dim: (outer_s, 1, 1),
                         block_dim: (256, 1, 1),
                         shared_mem_bytes: 0,
                     };
-                    let mut launcher = stream.launch_builder(&kernel.function);
-                    launcher
-                        .arg(self.arena.f32_buf_mut())
-                        .arg(&outer_s)
-                        .arg(inner)
-                        .arg(in_off)
-                        .arg(out_off)
-                        .arg(gamma_off)
-                        .arg(beta_off)
-                        .arg(eps_bits)
-                        .arg(op);
-                    unsafe {
+                    if *group_stride != 0 {
+                        let kernel = crate::kernels::layernorm_strided_kernel(&self.ctx);
+                        let mut launcher = stream.launch_builder(&kernel.function);
                         launcher
-                            .launch(cfg)
-                            .expect("rlx-cuda: layernorm launch failed");
+                            .arg(self.arena.f32_buf_mut())
+                            .arg(&outer_s)
+                            .arg(inner)
+                            .arg(group_rows)
+                            .arg(group_stride)
+                            .arg(in_off)
+                            .arg(out_off)
+                            .arg(gamma_off)
+                            .arg(beta_off)
+                            .arg(eps_bits)
+                            .arg(op);
+                        unsafe {
+                            launcher
+                                .launch(cfg)
+                                .expect("rlx-cuda: layernorm_strided launch failed");
+                        }
+                    } else {
+                        let kernel = layernorm_kernel(&self.ctx);
+                        let mut launcher = stream.launch_builder(&kernel.function);
+                        launcher
+                            .arg(self.arena.f32_buf_mut())
+                            .arg(&outer_s)
+                            .arg(inner)
+                            .arg(in_off)
+                            .arg(out_off)
+                            .arg(gamma_off)
+                            .arg(beta_off)
+                            .arg(eps_bits)
+                            .arg(op);
+                        unsafe {
+                            launcher
+                                .launch(cfg)
+                                .expect("rlx-cuda: layernorm launch failed");
+                        }
                     }
                 }
                 Step::FusedResidualLn {
@@ -2552,12 +2645,25 @@ impl CudaExecutable {
                     in_off,
                     out_off,
                 } => {
-                    let kernel = argmax_kernel(&self.ctx);
-                    let (grid, block) = dispatch_grid_1d(*outer, 256);
-                    let cfg = LaunchConfig {
-                        grid_dim: (grid, 1, 1),
-                        block_dim: (block, 1, 1),
-                        shared_mem_bytes: 0,
+                    let (kernel, cfg) = if *inner >= 256 {
+                        (
+                            crate::kernels::argmax_block_kernel(&self.ctx),
+                            LaunchConfig {
+                                grid_dim: (*outer, 1, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            },
+                        )
+                    } else {
+                        let (grid, block) = dispatch_grid_1d(*outer, 256);
+                        (
+                            argmax_kernel(&self.ctx),
+                            LaunchConfig {
+                                grid_dim: (grid, 1, 1),
+                                block_dim: (block, 1, 1),
+                                shared_mem_bytes: 0,
+                            },
+                        )
                     };
                     let mut launcher = stream.launch_builder(&kernel.function);
                     launcher
@@ -2833,6 +2939,10 @@ impl CudaExecutable {
                     o_batch_stride,
                     o_head_stride,
                     o_seq_stride,
+                    kv_group_size,
+                    k_prefix_off,
+                    v_prefix_off,
+                    kv_prefix_len,
                 } => {
                     // Active-extent: scale seq bounds like rlx-metal encode.rs.
                     let seq_q_full = *seq_q;
@@ -2993,15 +3103,26 @@ impl CudaExecutable {
                     } else {
                         0
                     };
-                    let mut launcher = stream.launch_builder(match wmma_kind {
-                        1 => &attention_wmma_kernel(&self.ctx).function,
-                        2 => &attention_wmma_d128_kernel(&self.ctx).function,
-                        3 => &attention_mma_precise_kernel(&self.ctx).function,
-                        4 => &attention_mma_precise_d128_kernel(&self.ctx).function,
-                        _ if split_groups > 0 => &attention_warp_split_kernel(&self.ctx).function,
-                        _ if use_warp => &attention_warp_kernel(&self.ctx).function,
-                        _ if use_row_final => &attention_row_kernel(&self.ctx).function,
-                        _ => &attention_kernel(&self.ctx).function,
+                    let gqa_warp = *kv_group_size > 1;
+                    let mut launcher = stream.launch_builder(if gqa_warp {
+                        if split_groups > 0 {
+                            &crate::kernels::attention_warp_split_gqa_kernel(&self.ctx).function
+                        } else {
+                            &crate::kernels::attention_warp_gqa_kernel(&self.ctx).function
+                        }
+                    } else {
+                        match wmma_kind {
+                            1 => &attention_wmma_kernel(&self.ctx).function,
+                            2 => &attention_wmma_d128_kernel(&self.ctx).function,
+                            3 => &attention_mma_precise_kernel(&self.ctx).function,
+                            4 => &attention_mma_precise_d128_kernel(&self.ctx).function,
+                            _ if split_groups > 0 => {
+                                &attention_warp_split_kernel(&self.ctx).function
+                            }
+                            _ if use_warp => &attention_warp_kernel(&self.ctx).function,
+                            _ if use_row_final => &attention_row_kernel(&self.ctx).function,
+                            _ => &attention_kernel(&self.ctx).function,
+                        }
                     });
                     launcher
                         .arg(self.arena.f32_buf_mut())
@@ -3035,6 +3156,13 @@ impl CudaExecutable {
                         .arg(o_head_stride)
                         .arg(o_seq_stride)
                         .arg(softcap_bits);
+                    if gqa_warp {
+                        launcher
+                            .arg(kv_group_size)
+                            .arg(k_prefix_off)
+                            .arg(v_prefix_off)
+                            .arg(kv_prefix_len);
+                    }
                     let cfg = if split_groups > 0 {
                         LaunchConfig {
                             grid_dim: (batch * heads * seq_q_eff, 1, 1),
@@ -3044,7 +3172,7 @@ impl CudaExecutable {
                                 *head_dim,
                             ),
                         }
-                    } else if use_warp {
+                    } else if use_warp || gqa_warp {
                         // One 32-lane group per query row; 4 groups per block.
                         // Groups are carved from threadIdx.x (not the hardware
                         // warp), so the same geometry is correct on AMD
@@ -3751,6 +3879,8 @@ impl CudaExecutable {
                     k,
                     n,
                     scheme_id,
+                    dtype_in,
+                    dtype_out,
                     x_byte_off,
                     w_byte_off,
                     out_byte_off,
@@ -3762,6 +3892,32 @@ impl CudaExecutable {
                     if m_s == 0 {
                         continue;
                     }
+                    let served = crate::kreg_hook::try_quant_matmul_dt(
+                        &self.ctx,
+                        &stream,
+                        self.arena.f32_buf_mut(),
+                        m_s,
+                        *n,
+                        *k,
+                        *scheme_id,
+                        *x_byte_off,
+                        *w_byte_off,
+                        *out_byte_off,
+                        *dtype_in,
+                        *dtype_out,
+                    );
+                    if !served
+                        && (*dtype_in != crate::kreg_hook::KREG_DT_F32
+                            || *dtype_out != crate::kreg_hook::KREG_DT_F32)
+                    {
+                        panic!(
+                            "rlx-cuda: DequantMatmulGguf (scheme {scheme_id}, m {m_s}, n {n}, k {k}, \
+                             dt {dtype_in}->{dtype_out}) was not served by any loaded kreg provider"
+                        );
+                    }
+                    if served {
+                        continue;
+                    }
                     // Decode GEMV (m=1, Q4_K/Q6_K/Q1_0): fused on-device kernel —
                     // parity with rlx-vulkan and rlx-cpu `gguf_matmul_bt`. Prefill
                     // (m>1) uses dequant_gguf + `matmul_bt`.
@@ -3770,6 +3926,21 @@ impl CudaExecutable {
                         m_s as usize,
                         *k as usize,
                     ) && !crate::gguf_gpu::gguf_fused_m1_env_disabled();
+                    let gemv_rows = !fused_gemv
+                        && crate::gguf_gpu::gguf_gemv_rows_supported(
+                            *scheme_id,
+                            m_s as usize,
+                            *k as usize,
+                        )
+                        && !crate::gguf_gpu::gguf_fused_m1_env_disabled();
+                    let dense_mma = !fused_gemv
+                        && !gemv_rows
+                        && !self.exact_f32_matmul
+                        && crate::gguf_gpu::supports_gguf_dense_mma(
+                            *scheme_id,
+                            m_s as usize,
+                            *k as usize,
+                        );
                     if rlx_ir::env::flag("RLX_CUDA_PATH_TRACE") {
                         static GEMV_LOGGED: std::sync::atomic::AtomicU32 =
                             std::sync::atomic::AtomicU32::new(0);
@@ -3777,6 +3948,10 @@ impl CudaExecutable {
                         if nlog < 3 {
                             let path = if fused_gemv {
                                 "fused_gemv"
+                            } else if gemv_rows {
+                                "gemv_rows"
+                            } else if dense_mma {
+                                "dense_mma"
                             } else if self.dequant_scratch_off > 0
                                 && rlx_ir::env::var("RLX_CUDA_GGUF_HOST").as_deref() != Some("1")
                             {
@@ -3799,14 +3974,10 @@ impl CudaExecutable {
                             *scheme_id,
                             *x_byte_off as usize,
                             *w_byte_off as usize,
+                            self.dequant_scratch_off,
                             *out_byte_off as usize,
                         );
-                    } else if crate::gguf_gpu::gguf_gemv_rows_supported(
-                        *scheme_id,
-                        m_s as usize,
-                        *k as usize,
-                    ) && !crate::gguf_gpu::gguf_fused_m1_env_disabled()
-                    {
+                    } else if gemv_rows {
                         // A verify step's 2–4 rows: the GEMV, each row as at m = 1.
                         crate::gguf_gpu::run_dequant_matmul_gguf_gemv_rows(
                             &self.ctx,
@@ -3815,6 +3986,20 @@ impl CudaExecutable {
                             m_s as usize,
                             *n as usize,
                             *k as usize,
+                            *scheme_id,
+                            *x_byte_off as usize,
+                            *w_byte_off as usize,
+                            self.dequant_scratch_off,
+                            *out_byte_off as usize,
+                        );
+                    } else if dense_mma {
+                        crate::gguf_gpu::run_dequant_matmul_gguf_mma(
+                            &self.ctx,
+                            &stream,
+                            self.arena.f32_buf_mut(),
+                            m_s as usize,
+                            *k as usize,
+                            *n as usize,
                             *scheme_id,
                             *x_byte_off as usize,
                             *w_byte_off as usize,
@@ -3832,6 +4017,7 @@ impl CudaExecutable {
                             crate::gguf_gpu::run_dequant_matmul_gguf_gpu(
                                 &self.ctx,
                                 &stream,
+                                self.blas.as_ref(),
                                 self.arena.f32_buf_mut(),
                                 m_s as usize,
                                 *k as usize,
@@ -3841,6 +4027,7 @@ impl CudaExecutable {
                                 *w_byte_off as usize,
                                 self.dequant_scratch_off,
                                 *out_byte_off as usize,
+                                self.exact_f32_matmul,
                             );
                         } else {
                             crate::gguf_host::run_dequant_matmul_gguf(
@@ -3890,20 +4077,366 @@ impl CudaExecutable {
                         *out_byte_off as usize,
                     );
                 }
+                Step::DequantMatmulGgufMulti {
+                    m,
+                    k,
+                    scheme_id,
+                    mode,
+                    n_projs: _,
+                    ns,
+                    x_byte_off,
+                    w_byte_offs,
+                    out_byte_offs,
+                    silu_scale0_bits,
+                } => {
+                    let m_s = scale(*m);
+                    if m_s == 0 {
+                        continue;
+                    }
+                    crate::gguf_gpu::run_dequant_matmul_gguf_multi(
+                        &self.ctx,
+                        &stream,
+                        self.arena.f32_buf_mut(),
+                        m_s as usize,
+                        *k as usize,
+                        *scheme_id,
+                        *mode,
+                        *ns,
+                        *x_byte_off as usize,
+                        *w_byte_offs,
+                        *out_byte_offs,
+                        *silu_scale0_bits,
+                    );
+                }
+                Step::DequantMatmulGgufHcCollapse {
+                    m,
+                    d,
+                    scheme_id,
+                    x_byte_off,
+                    w_byte_off,
+                    xn_off,
+                    out_off,
+                    ..
+                } => {
+                    let m_s = scale(*m);
+                    if m_s == 0 {
+                        continue;
+                    }
+                    crate::gguf_gpu::run_dequant_matmul_gguf_hc_collapse(
+                        &self.ctx,
+                        &stream,
+                        self.arena.f32_buf_mut(),
+                        m_s as usize,
+                        *d as usize,
+                        *scheme_id,
+                        *x_byte_off as usize,
+                        *w_byte_off as usize,
+                        *xn_off,
+                        *out_off,
+                    );
+                }
+                Step::DequantGroupedSwiGluGguf {
+                    m,
+                    k,
+                    n,
+                    num_experts,
+                    scheme_id: _,
+                    x_byte_off,
+                    w_gate_byte_off,
+                    w_up_byte_off,
+                    idx_byte_off,
+                    out_byte_off,
+                    x_row_div,
+                    idx_width,
+                    idx_row_stride,
+                    pad_off,
+                } => {
+                    let dedup_key = (
+                        *idx_byte_off as usize,
+                        *m as usize,
+                        *num_experts as usize,
+                        *idx_width as usize,
+                        *idx_row_stride as usize,
+                    );
+                    let dedup_ok =
+                        crate::gguf_gpu::run_dequant_grouped_swiglu_gguf_strided_dedup_pad(
+                            &self.ctx,
+                            &stream,
+                            self.arena.f32_buf_mut(),
+                            *m as usize,
+                            *k as usize,
+                            *n as usize,
+                            *num_experts as usize,
+                            *x_byte_off as usize,
+                            *w_gate_byte_off as usize,
+                            *w_up_byte_off as usize,
+                            *idx_byte_off as usize,
+                            self.dequant_scratch_off,
+                            *out_byte_off as usize,
+                            *x_row_div as usize,
+                            *idx_width as usize,
+                            *idx_row_stride as usize,
+                            *pad_off,
+                            cached_moe_dedup == Some(dedup_key),
+                        );
+                    cached_moe_dedup = dedup_ok.then_some(dedup_key);
+                }
+                Step::DequantGroupedSwiGluRideQ8Gguf {
+                    m,
+                    k,
+                    n,
+                    num_experts,
+                    x_byte_off,
+                    w_gate_byte_off,
+                    w_up_byte_off,
+                    idx_byte_off,
+                    out_byte_off,
+                    x_row_div,
+                    idx_width,
+                    idx_row_stride,
+                    pad_off,
+                    sh_n,
+                    sh_w_gate_byte_off,
+                    sh_w_up_byte_off,
+                    sh_out_byte_off,
+                } => {
+                    let dedup_key = (
+                        *idx_byte_off as usize,
+                        *m as usize,
+                        *num_experts as usize,
+                        *idx_width as usize,
+                        *idx_row_stride as usize,
+                    );
+                    let dedup_ok = crate::gguf_gpu::run_dequant_grouped_swiglu_ride_q8_gguf(
+                        &self.ctx,
+                        &stream,
+                        self.arena.f32_buf_mut(),
+                        *m as usize,
+                        *k as usize,
+                        *n as usize,
+                        *num_experts as usize,
+                        *x_byte_off as usize,
+                        *w_gate_byte_off as usize,
+                        *w_up_byte_off as usize,
+                        *idx_byte_off as usize,
+                        self.dequant_scratch_off,
+                        *out_byte_off as usize,
+                        *x_row_div as usize,
+                        *idx_width as usize,
+                        *idx_row_stride as usize,
+                        *sh_n as usize,
+                        *sh_w_gate_byte_off as usize,
+                        *sh_w_up_byte_off as usize,
+                        *sh_out_byte_off as usize,
+                        *pad_off,
+                        cached_moe_dedup == Some(dedup_key),
+                    );
+                    cached_moe_dedup = dedup_ok.then_some(dedup_key);
+                }
+                Step::DequantGroupedMoeCombineRideQ8Gguf {
+                    n,
+                    num_experts,
+                    top_k,
+                    x_byte_off,
+                    w_byte_off,
+                    idx_byte_off,
+                    idx_width,
+                    idx_row_stride,
+                    probs_off,
+                    sh_x_off,
+                    sh_w_byte_off,
+                    sgate_off,
+                    out_off,
+                } => {
+                    crate::gguf_gpu::run_dequant_grouped_moe_combine_ride_q8_gguf(
+                        &self.ctx,
+                        &stream,
+                        self.arena.f32_buf_mut(),
+                        *n as usize,
+                        *num_experts as usize,
+                        *top_k as usize,
+                        *x_byte_off as usize,
+                        *w_byte_off as usize,
+                        *idx_byte_off as usize,
+                        *idx_width as usize,
+                        *idx_row_stride as usize,
+                        *probs_off,
+                        *sh_x_off,
+                        *sh_w_byte_off as usize,
+                        *sgate_off,
+                        *out_off,
+                    );
+                }
+                Step::DequantGroupedMatmulRideQ8Gguf {
+                    m,
+                    k,
+                    n,
+                    num_experts,
+                    x_byte_off,
+                    w_byte_off,
+                    idx_byte_off,
+                    out_byte_off,
+                    x_row_div,
+                    idx_width,
+                    idx_row_stride,
+                    pad_off,
+                    s_sh,
+                    sh_n,
+                    sh_x_byte_off,
+                    sh_w_byte_off,
+                    sh_out_byte_off,
+                } => {
+                    let dedup_key = (
+                        *idx_byte_off as usize,
+                        *m as usize,
+                        *num_experts as usize,
+                        *idx_width as usize,
+                        *idx_row_stride as usize,
+                    );
+                    let dedup_ok = crate::gguf_gpu::run_dequant_grouped_matmul_ride_q8_dedup_gguf(
+                        &self.ctx,
+                        &stream,
+                        self.arena.f32_buf_mut(),
+                        *m as usize,
+                        *k as usize,
+                        *n as usize,
+                        *num_experts as usize,
+                        *x_byte_off as usize,
+                        *w_byte_off as usize,
+                        *idx_byte_off as usize,
+                        self.dequant_scratch_off,
+                        *out_byte_off as usize,
+                        *x_row_div as usize,
+                        *idx_width as usize,
+                        *idx_row_stride as usize,
+                        *s_sh as usize,
+                        *sh_n as usize,
+                        *sh_x_byte_off as usize,
+                        *sh_w_byte_off as usize,
+                        *sh_out_byte_off as usize,
+                        *pad_off,
+                        cached_moe_dedup == Some(dedup_key),
+                    );
+                    cached_moe_dedup = dedup_ok.then_some(dedup_key);
+                }
+                Step::DequantGroupedMoeCombineGguf {
+                    n,
+                    num_experts,
+                    top_k,
+                    x_byte_off,
+                    w_byte_off,
+                    idx_byte_off,
+                    idx_width,
+                    idx_row_stride,
+                    probs_off,
+                    shared_off,
+                    sgate_off,
+                    out_off,
+                } => {
+                    crate::gguf_gpu::run_dequant_grouped_moe_combine_gguf(
+                        &self.ctx,
+                        &stream,
+                        self.arena.f32_buf_mut(),
+                        *n as usize,
+                        *num_experts as usize,
+                        *top_k as usize,
+                        *x_byte_off as usize,
+                        *w_byte_off as usize,
+                        *idx_byte_off as usize,
+                        *idx_width as usize,
+                        *idx_row_stride as usize,
+                        *probs_off,
+                        *shared_off,
+                        *sgate_off,
+                        *out_off,
+                    );
+                }
+                Step::DequantLmHeadQ4ScreenArgmaxGguf {
+                    m,
+                    k,
+                    n,
+                    x_byte_off,
+                    w_byte_off,
+                    scores_byte_off,
+                    out_off,
+                } => {
+                    crate::gguf_gpu::run_dequant_lmhead_q4_screen_argmax(
+                        &self.ctx,
+                        &stream,
+                        self.arena.f32_buf_mut(),
+                        *m as usize,
+                        *k as usize,
+                        *n as usize,
+                        *x_byte_off as usize,
+                        *w_byte_off as usize,
+                        *scores_byte_off as usize,
+                        self.dequant_scratch_off,
+                        *out_off,
+                    );
+                }
                 Step::DequantGroupedMatmulGguf {
                     m,
                     k,
                     n,
                     num_experts,
+                    n_used,
                     scheme_id,
+                    dtype_in,
+                    dtype_out,
                     x_byte_off,
                     w_byte_off,
                     idx_byte_off,
                     out_byte_off,
+                    x_row_div,
+                    idx_width,
+                    idx_row_stride,
                 } => {
-                    let use_gpu = self.dequant_scratch_off > 0;
-                    if use_gpu {
-                        crate::gguf_gpu::run_dequant_grouped_matmul_gguf_gpu(
+                    let served = crate::kreg_hook::try_grouped_dt(
+                        &self.ctx,
+                        &stream,
+                        self.arena.f32_buf_mut(),
+                        *m,
+                        *n,
+                        *k,
+                        *scheme_id,
+                        *x_byte_off,
+                        *w_byte_off,
+                        *idx_byte_off,
+                        *out_byte_off,
+                        *num_experts,
+                        *n_used,
+                        *dtype_in,
+                        *dtype_out,
+                    );
+                    if !served
+                        && (*dtype_in != crate::kreg_hook::KREG_DT_F32
+                            || *dtype_out != crate::kreg_hook::KREG_DT_F32)
+                    {
+                        panic!(
+                            "rlx-cuda: DequantGroupedMatmulGguf (scheme {scheme_id}, m {m}, n {n}, k {k}, \
+                             E {num_experts}, n_used {n_used}, dt {dtype_in}->{dtype_out}) was not served by any kreg provider"
+                        );
+                    }
+                    if served {
+                        continue;
+                    }
+                    assert_eq!(
+                        *n_used, 1,
+                        "rlx-cuda: direct-used DequantGroupedMatmulGguf (n_used={}, m={m}, \
+                         scheme={scheme_id}) requires an external kreg grouped entry",
+                        *n_used
+                    );
+                    if self.dequant_scratch_off > 0
+                        && *x_row_div == 1
+                        && *idx_width == *idx_row_stride
+                        && crate::gguf_gpu::supports_gguf_grouped_mma(
+                            *scheme_id,
+                            *m as usize,
+                            *k as usize,
+                            *num_experts as usize,
+                        )
+                    {
+                        crate::gguf_gpu::run_dequant_grouped_matmul_gguf_mma(
                             &self.ctx,
                             &stream,
                             self.arena.f32_buf_mut(),
@@ -3917,6 +4450,58 @@ impl CudaExecutable {
                             *idx_byte_off as usize,
                             self.dequant_scratch_off,
                             *out_byte_off as usize,
+                        );
+                    } else if !crate::gguf_gpu::gguf_routed_env_disabled()
+                        && crate::gguf_gpu::gguf_routed_gemv_supported(
+                            *scheme_id,
+                            *m as usize,
+                            *k as usize,
+                        )
+                    {
+                        let dedup_key = (
+                            *idx_byte_off as usize,
+                            *m as usize,
+                            *num_experts as usize,
+                            *idx_width as usize,
+                            *idx_row_stride as usize,
+                        );
+                        let dedup_ok = crate::gguf_gpu::run_dequant_grouped_matmul_gguf_routed_strided_dedup_opt(
+                            &self.ctx,
+                            &stream,
+                            self.arena.f32_buf_mut(),
+                            *m as usize,
+                            *k as usize,
+                            *n as usize,
+                            *num_experts as usize,
+                            *scheme_id,
+                            *x_byte_off as usize,
+                            *w_byte_off as usize,
+                            *idx_byte_off as usize,
+                            self.dequant_scratch_off,
+                            *out_byte_off as usize,
+                            *x_row_div as usize,
+                            *idx_width as usize,
+                            *idx_row_stride as usize,
+                            cached_moe_dedup == Some(dedup_key),
+                        );
+                        cached_moe_dedup = dedup_ok.then_some(dedup_key);
+                    } else if self.dequant_scratch_off > 0 {
+                        crate::gguf_gpu::run_dequant_grouped_matmul_gguf_gpu(
+                            &self.ctx,
+                            &stream,
+                            self.blas.as_ref(),
+                            self.arena.f32_buf_mut(),
+                            *m as usize,
+                            *k as usize,
+                            *n as usize,
+                            *num_experts as usize,
+                            *scheme_id,
+                            *x_byte_off as usize,
+                            *w_byte_off as usize,
+                            *idx_byte_off as usize,
+                            self.dequant_scratch_off,
+                            *out_byte_off as usize,
+                            self.exact_f32_matmul,
                         );
                     } else {
                         crate::gguf_host::run_dequant_grouped_matmul_gguf(
@@ -4725,6 +5310,8 @@ impl CudaExecutable {
                     use_carry,
                     use_gpu,
                     gate_per_channel,
+                    save_checkpoints,
+                    v_row_stride,
                 } => {
                     let state_bytes = if *use_carry {
                         *state_byte_off as usize
@@ -4734,17 +5321,32 @@ impl CudaExecutable {
                     if *use_gpu {
                         // Opt-in FlashKDA-style chunked-parallel kernel (per-channel
                         // gate, n=128). Same arena+offset ABI; 128-thread block.
-                        let use_chunk = *gate_per_channel
+                        let use_chunk = *v_row_stride == 0
+                            && !*save_checkpoints
+                            && *gate_per_channel
                             && *state_size == 128
                             && rlx_ir::env::flag("RLX_CUDA_KDA_CHUNK");
-                        let kernel = if use_chunk {
+                        let kernel = if *v_row_stride != 0 {
+                            if *save_checkpoints {
+                                crate::kernels::gated_delta_net_ckpt_strided_kernel(&self.ctx)
+                            } else {
+                                crate::kernels::gated_delta_net_strided_kernel(&self.ctx)
+                            }
+                        } else if *save_checkpoints {
+                            gated_delta_net_ckpt_kernel(&self.ctx)
+                        } else if use_chunk {
                             kimi_delta_chunk_kernel(&self.ctx)
                         } else {
                             gated_delta_net_kernel(&self.ctx)
                         };
+                        let (col_tiles, tile_block) = if !use_chunk && *state_size == 128 {
+                            (4u32, 32u32)
+                        } else {
+                            (1u32, *state_size)
+                        };
                         let cfg = LaunchConfig {
-                            grid_dim: (*batch * *heads, 1, 1),
-                            block_dim: (*state_size, 1, 1),
+                            grid_dim: (*batch * *heads * col_tiles, 1, 1),
+                            block_dim: (tile_block, 1, 1),
                             shared_mem_bytes: 0,
                         };
                         // Kernel params are all `unsigned long long` (see
@@ -4777,12 +5379,19 @@ impl CudaExecutable {
                             .arg(state_size)
                             .arg(&use_carry_u)
                             .arg(&gate_pc_u);
+                        if *v_row_stride != 0 {
+                            launcher.arg(v_row_stride);
+                        }
                         unsafe {
                             launcher
                                 .launch(cfg)
                                 .expect("rlx-cuda: gated_delta_net launch failed");
                         }
                     } else {
+                        assert!(
+                            !*save_checkpoints,
+                            "rlx-cuda: RLX_CUDA_GDN_HOST=1 is unsupported with packed GDN checkpoints"
+                        );
                         let (buf, arena_size) = self.arena.f32_buf_and_size();
                         // Host CPU path allocates ephemeral state when !use_carry.
                         crate::gdn_host::run_gated_delta_net(
@@ -5304,6 +5913,64 @@ impl CudaExecutable {
                         *nrhs,
                     );
                 }
+                Step::Ink2FusedOp {
+                    kind,
+                    in_byte_offs,
+                    out_byte_off,
+                } => {
+                    crate::fused_ops_hook::launch(
+                        &stream,
+                        self.arena.f32_buf_mut(),
+                        kind,
+                        in_byte_offs,
+                        *out_byte_off,
+                    );
+                }
+                Step::FusedGqaDecodeAttn {
+                    q_byte_off,
+                    k_ring_byte_off,
+                    v_ring_byte_off,
+                    rel_tab_byte_off,
+                    sink_byte_off,
+                    gate_byte_off,
+                    kv_len_byte_off,
+                    out_byte_off,
+                    scratch_ptr,
+                    scratch_bytes,
+                    hq,
+                    hkv,
+                    hd,
+                    ring_last_slot,
+                    bias_stride,
+                    rel_extent,
+                    window,
+                    qk_scale,
+                    flags,
+                } => {
+                    crate::gqa_attn_hook::launch(
+                        &stream,
+                        self.arena.f32_buf_mut(),
+                        *q_byte_off,
+                        *k_ring_byte_off,
+                        *v_ring_byte_off,
+                        *rel_tab_byte_off,
+                        *sink_byte_off,
+                        *gate_byte_off,
+                        *kv_len_byte_off,
+                        *out_byte_off,
+                        *scratch_ptr,
+                        *scratch_bytes,
+                        *hq,
+                        *hkv,
+                        *hd,
+                        *ring_last_slot,
+                        *bias_stride,
+                        *rel_extent,
+                        *window,
+                        *qk_scale,
+                        *flags,
+                    );
+                }
                 Step::Llada2GroupLimitedGate {
                     sig_off,
                     route_off,
@@ -5311,17 +5978,1343 @@ impl CudaExecutable {
                     n_elems,
                     attrs,
                 } => {
-                    let (buf, arena_size) = self.arena.f32_buf_and_size();
-                    crate::llada2_gate_host::run_llada2_group_limited_gate(
+                    if crate::host_ops::llada2_gate_gpu_supported(attrs) {
+                        crate::host_ops::run_llada2_group_limited_gate_gpu(
+                            &self.ctx,
+                            &stream,
+                            self.arena.f32_buf_mut(),
+                            *sig_off as usize,
+                            *route_off as usize,
+                            *out_off as usize,
+                            *n_elems as usize,
+                            attrs,
+                        );
+                    } else {
+                        let (buf, arena_size) = self.arena.f32_buf_and_size();
+                        crate::llada2_gate_host::run_llada2_group_limited_gate(
+                            &stream,
+                            buf,
+                            arena_size,
+                            *sig_off as usize,
+                            *route_off as usize,
+                            *out_off as usize,
+                            *n_elems as usize,
+                            attrs,
+                        );
+                    }
+                }
+                Step::CausalConvResidual {
+                    xx_off,
+                    w_off,
+                    dyn_off,
+                    out_off,
+                    t,
+                    c,
+                    k,
+                    heads,
+                    has_dyn,
+                    scale,
+                } => {
+                    let total = t * c;
+                    if total == 0 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::rlx_causal_conv_residual_kernel(&self.ctx);
+                    let (grid, block) = crate::kernels::dispatch_grid_1d(total, 256);
+                    let cfg = cudarc::driver::LaunchConfig {
+                        grid_dim: (grid, 1, 1),
+                        block_dim: (block, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(xx_off)
+                        .arg(w_off)
+                        .arg(dyn_off)
+                        .arg(out_off)
+                        .arg(t)
+                        .arg(c)
+                        .arg(k)
+                        .arg(heads)
+                        .arg(has_dyn)
+                        .arg(scale);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: rlx_causal_conv_residual launch failed");
+                    }
+                }
+                Step::L2RowClip {
+                    x_off,
+                    scale_off,
+                    out_off,
+                    rows,
+                    d,
+                    heads,
+                    has_scale,
+                    thr,
+                    eps,
+                } => {
+                    if *rows == 0 || *d == 0 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::rlx_l2_row_clip_kernel(&self.ctx);
+                    let cfg = cudarc::driver::LaunchConfig {
+                        grid_dim: (*rows, 1, 1),
+                        block_dim: (64, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(x_off)
+                        .arg(scale_off)
+                        .arg(out_off)
+                        .arg(rows)
+                        .arg(d)
+                        .arg(heads)
+                        .arg(has_scale)
+                        .arg(thr)
+                        .arg(eps);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: rlx_l2_row_clip launch failed");
+                    }
+                }
+                Step::SoftcapSwiGlu {
+                    y_off,
+                    out_off,
+                    rows,
+                    inter,
+                    gate_cap,
+                    up_cap,
+                } => {
+                    let total = rows * inter;
+                    if total == 0 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::rlx_softcap_swiglu_kernel(&self.ctx);
+                    let (grid, block) = crate::kernels::dispatch_grid_1d(total, 256);
+                    let cfg = cudarc::driver::LaunchConfig {
+                        grid_dim: (grid, 1, 1),
+                        block_dim: (block, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(y_off)
+                        .arg(out_off)
+                        .arg(rows)
+                        .arg(inter)
+                        .arg(gate_cap)
+                        .arg(up_cap);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: rlx_softcap_swiglu launch failed");
+                    }
+                }
+                Step::TanhGateBlend {
+                    cur_off,
+                    msg_off,
+                    forget_off,
+                    gain_off,
+                    out_off,
+                    n,
+                } => {
+                    if *n == 0 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::rlx_tanh_gate_blend_kernel(&self.ctx);
+                    let (grid, block) = crate::kernels::dispatch_grid_1d(*n, 256);
+                    let cfg = cudarc::driver::LaunchConfig {
+                        grid_dim: (grid, 1, 1),
+                        block_dim: (block, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(cur_off)
+                        .arg(msg_off)
+                        .arg(forget_off)
+                        .arg(gain_off)
+                        .arg(out_off)
+                        .arg(n);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: rlx_tanh_gate_blend launch failed");
+                    }
+                }
+                Step::Qwen4HcGroupedRmsNorm {
+                    x_off,
+                    gamma_off,
+                    out_off,
+                    outer,
+                    hc,
+                    d,
+                    eps,
+                } => {
+                    if *outer == 0 || *hc == 0 || *d == 0 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::qwen4_hc_grouped_rms_norm_kernel(&self.ctx);
+                    let cfg = cudarc::driver::LaunchConfig {
+                        grid_dim: (*outer, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(x_off)
+                        .arg(gamma_off)
+                        .arg(out_off)
+                        .arg(outer)
+                        .arg(hc)
+                        .arg(d)
+                        .arg(eps);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: qwen4_hc_grouped_rms_norm launch failed");
+                    }
+                }
+                Step::Qwen4HcLoSilu {
+                    lo_off,
+                    out_off,
+                    n,
+                    inv_hc,
+                } => {
+                    if *n == 0 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::qwen4_hc_lo_silu_kernel(&self.ctx);
+                    let (grid, block) = crate::kernels::dispatch_grid_1d(*n, 256);
+                    let cfg = cudarc::driver::LaunchConfig {
+                        grid_dim: (grid, 1, 1),
+                        block_dim: (block, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(lo_off)
+                        .arg(out_off)
+                        .arg(n)
+                        .arg(inv_hc);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: qwen4_hc_lo_silu launch failed");
+                    }
+                }
+                Step::Qwen4HcMixCollapse {
+                    xn_off,
+                    gate_off,
+                    out_off,
+                    s,
+                    hc,
+                    d,
+                } => {
+                    let total = s * d;
+                    if total == 0 || *hc == 0 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::qwen4_hc_mix_collapse_kernel(&self.ctx);
+                    let (grid, block) = crate::kernels::dispatch_grid_1d(total, 256);
+                    let cfg = cudarc::driver::LaunchConfig {
+                        grid_dim: (grid, 1, 1),
+                        block_dim: (block, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(xn_off)
+                        .arg(gate_off)
+                        .arg(out_off)
+                        .arg(s)
+                        .arg(hc)
+                        .arg(d);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: qwen4_hc_mix_collapse launch failed");
+                    }
+                }
+                Step::Qwen4HcCombine {
+                    res_off,
+                    y_off,
+                    inject_off,
+                    out_off,
+                    s,
+                    hc,
+                    d,
+                    inv_hc,
+                } => {
+                    let total = s * hc * d;
+                    if total == 0 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::qwen4_hc_combine_kernel(&self.ctx);
+                    let (grid, block) = crate::kernels::dispatch_grid_1d(total, 256);
+                    let cfg = cudarc::driver::LaunchConfig {
+                        grid_dim: (grid, 1, 1),
+                        block_dim: (block, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(res_off)
+                        .arg(y_off)
+                        .arg(inject_off)
+                        .arg(out_off)
+                        .arg(s)
+                        .arg(hc)
+                        .arg(d)
+                        .arg(inv_hc);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: qwen4_hc_combine launch failed");
+                    }
+                }
+                Step::Qwen4SwiGlu2 {
+                    gate_off,
+                    up_off,
+                    out_off,
+                    n,
+                } => {
+                    if *n == 0 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::qwen4_swiglu2_kernel(&self.ctx);
+                    let (grid, block) = crate::kernels::dispatch_grid_1d(*n, 256);
+                    let cfg = cudarc::driver::LaunchConfig {
+                        grid_dim: (grid, 1, 1),
+                        block_dim: (block, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(gate_off)
+                        .arg(up_off)
+                        .arg(out_off)
+                        .arg(n);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: qwen4_swiglu2 launch failed");
+                    }
+                }
+                Step::Qwen4MoeCombine {
+                    down_off,
+                    probs_off,
+                    shared_off,
+                    sgate_off,
+                    out_off,
+                    s,
+                    top_k,
+                    d,
+                    probs_stride,
+                    sgate_stride,
+                } => {
+                    let total = s * d;
+                    if total == 0 {
+                        continue;
+                    }
+                    let (grid, block) = crate::kernels::dispatch_grid_1d(total, 256);
+                    let cfg = cudarc::driver::LaunchConfig {
+                        grid_dim: (grid, 1, 1),
+                        block_dim: (block, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    if *probs_stride != *top_k || *sgate_stride != 1 {
+                        let kernel = crate::kernels::qwen4_moe_combine_strided_kernel(&self.ctx);
+                        let mut launcher = stream.launch_builder(&kernel.function);
+                        launcher
+                            .arg(self.arena.f32_buf_mut())
+                            .arg(down_off)
+                            .arg(probs_off)
+                            .arg(shared_off)
+                            .arg(sgate_off)
+                            .arg(out_off)
+                            .arg(s)
+                            .arg(top_k)
+                            .arg(d)
+                            .arg(probs_stride)
+                            .arg(sgate_stride);
+                        unsafe {
+                            launcher
+                                .launch(cfg)
+                                .expect("rlx-cuda: qwen4_moe_combine_strided launch failed");
+                        }
+                    } else {
+                        let kernel = crate::kernels::qwen4_moe_combine_kernel(&self.ctx);
+                        let mut launcher = stream.launch_builder(&kernel.function);
+                        launcher
+                            .arg(self.arena.f32_buf_mut())
+                            .arg(down_off)
+                            .arg(probs_off)
+                            .arg(shared_off)
+                            .arg(sgate_off)
+                            .arg(out_off)
+                            .arg(s)
+                            .arg(top_k)
+                            .arg(d);
+                        unsafe {
+                            launcher
+                                .launch(cfg)
+                                .expect("rlx-cuda: qwen4_moe_combine launch failed");
+                        }
+                    }
+                }
+                Step::Qwen4HcCombineRmsNorm {
+                    res_off,
+                    y_off,
+                    inject_off,
+                    gamma_off,
+                    combine_out_off,
+                    norm_out_off,
+                    s,
+                    hc,
+                    d,
+                    inv_hc,
+                    eps,
+                } => {
+                    let outer = s * hc;
+                    if outer == 0 || *d == 0 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::qwen4_hc_combine_rms_norm_kernel(&self.ctx);
+                    let cfg = LaunchConfig {
+                        grid_dim: (outer, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(res_off)
+                        .arg(y_off)
+                        .arg(inject_off)
+                        .arg(gamma_off)
+                        .arg(combine_out_off)
+                        .arg(norm_out_off)
+                        .arg(s)
+                        .arg(hc)
+                        .arg(d)
+                        .arg(inv_hc)
+                        .arg(eps);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: qwen4_hc_combine_rms_norm launch failed");
+                    }
+                }
+                Step::Qwen4HcCombineRmsNormMixQ8Gguf {
+                    res_off,
+                    y_off,
+                    inject_off,
+                    gamma_off,
+                    combine_out_off,
+                    norm_out_off,
+                    n0,
+                    n1,
+                    w0_byte_off,
+                    w1_byte_off,
+                    out0_off,
+                    out1_off,
+                    inv_hc,
+                    eps,
+                    silu_scale0_bits,
+                } => {
+                    crate::gguf_gpu::run_dequant_hc_combine_rms_norm_mix_q8_0(
+                        &self.ctx,
                         &stream,
-                        buf,
-                        arena_size,
-                        *sig_off as usize,
-                        *route_off as usize,
-                        *out_off as usize,
-                        *n_elems as usize,
-                        attrs,
+                        self.arena.f32_buf_mut(),
+                        *res_off,
+                        *y_off,
+                        *inject_off,
+                        *gamma_off,
+                        *combine_out_off,
+                        *norm_out_off,
+                        *n0,
+                        *n1,
+                        *w0_byte_off,
+                        *w1_byte_off,
+                        *out0_off,
+                        *out1_off,
+                        *inv_hc,
+                        *eps,
+                        *silu_scale0_bits,
                     );
+                }
+                Step::Qwen4MoeRouter {
+                    logits_off,
+                    out_off,
+                    rows,
+                    num_experts,
+                    in_row_stride,
+                    top_k,
+                    routed_scaling,
+                } => {
+                    if *rows == 0 || *num_experts == 0 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::qwen4_moe_router_kernel(&self.ctx);
+                    let cfg = LaunchConfig {
+                        grid_dim: (*rows, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(logits_off)
+                        .arg(out_off)
+                        .arg(rows)
+                        .arg(num_experts)
+                        .arg(in_row_stride)
+                        .arg(top_k)
+                        .arg(routed_scaling);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: qwen4_moe_router launch failed");
+                    }
+                }
+                Step::Qwen4MoeRouterProj {
+                    a_off,
+                    b_off,
+                    logits_off,
+                    out_off,
+                    rows,
+                    k,
+                    num_experts,
+                    in_row_stride,
+                    top_k,
+                    routed_scaling,
+                } => {
+                    if *rows == 0 || *num_experts == 0 {
+                        continue;
+                    }
+                    if self.dequant_scratch_off > 0 && (*rows * 8 * *in_row_stride) <= 65_536 {
+                        let k_splits: u32 = if *rows == 1 { 8 } else { 4 };
+                        let scratch_off: u64 = (self.dequant_scratch_off / 4) as u64;
+                        let splitk_kernel =
+                            crate::kernels::qwen4_router_splitk_f32_kernel(&self.ctx);
+                        let grid_x = (*in_row_stride).div_ceil(32);
+                        let cfg1 = LaunchConfig {
+                            grid_dim: (grid_x, k_splits, *rows),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut l1 = stream.launch_builder(&splitk_kernel.function);
+                        l1.arg(self.arena.f32_buf_mut())
+                            .arg(a_off)
+                            .arg(b_off)
+                            .arg(&scratch_off)
+                            .arg(rows)
+                            .arg(k)
+                            .arg(in_row_stride)
+                            .arg(&k_splits);
+                        unsafe {
+                            l1.launch(cfg1)
+                                .expect("rlx-cuda: qwen4_router_splitk_f32 launch failed");
+                        }
+                        let red_kernel = crate::kernels::qwen4_router_reduce_topk_kernel(&self.ctx);
+                        let cfg2 = LaunchConfig {
+                            grid_dim: (*rows, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut l2 = stream.launch_builder(&red_kernel.function);
+                        l2.arg(self.arena.f32_buf_mut())
+                            .arg(&scratch_off)
+                            .arg(logits_off)
+                            .arg(out_off)
+                            .arg(rows)
+                            .arg(num_experts)
+                            .arg(in_row_stride)
+                            .arg(top_k)
+                            .arg(&k_splits)
+                            .arg(routed_scaling);
+                        unsafe {
+                            l2.launch(cfg2)
+                                .expect("rlx-cuda: qwen4_router_reduce_topk launch failed");
+                        }
+                    } else {
+                        let kernel = crate::kernels::qwen4_moe_router_proj_kernel(&self.ctx);
+                        let cfg = LaunchConfig {
+                            grid_dim: (*rows, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut launcher = stream.launch_builder(&kernel.function);
+                        launcher
+                            .arg(self.arena.f32_buf_mut())
+                            .arg(a_off)
+                            .arg(b_off)
+                            .arg(logits_off)
+                            .arg(out_off)
+                            .arg(rows)
+                            .arg(k)
+                            .arg(num_experts)
+                            .arg(in_row_stride)
+                            .arg(top_k)
+                            .arg(routed_scaling);
+                        unsafe {
+                            launcher
+                                .launch(cfg)
+                                .expect("rlx-cuda: qwen4_moe_router_proj launch failed");
+                        }
+                    }
+                }
+                Step::Qwen4SigmoidMul {
+                    y_off,
+                    gate_off,
+                    out_off,
+                    n,
+                    row_elems,
+                    row_stride,
+                } => {
+                    if *n == 0 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::qwen4_sigmoid_mul_kernel(&self.ctx);
+                    let (grid, block) = dispatch_grid_1d(*n, 256);
+                    let cfg = LaunchConfig {
+                        grid_dim: (grid, 1, 1),
+                        block_dim: (block, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(y_off)
+                        .arg(gate_off)
+                        .arg(out_off)
+                        .arg(n)
+                        .arg(row_elems)
+                        .arg(row_stride);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: qwen4_sigmoid_mul launch failed");
+                    }
+                }
+                Step::Qwen4CarriedConv1d {
+                    x_off,
+                    state_off,
+                    w_off,
+                    shift_off,
+                    out_off,
+                    seq,
+                    channels,
+                    k,
+                    dilation,
+                    flags,
+                } => {
+                    let hist = k.saturating_sub(1) * dilation;
+                    let next_rows = if (*flags & 4) != 0 { hist } else { 0 };
+                    let pad_rows = if (*flags & 8) != 0 { hist + seq } else { 0 };
+                    let total = (seq + next_rows + pad_rows) * channels;
+                    if total == 0 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::qwen4_carried_conv1d_kernel(&self.ctx);
+                    let (grid, block) = dispatch_grid_1d(total, 256);
+                    let cfg = LaunchConfig {
+                        grid_dim: (grid, 1, 1),
+                        block_dim: (block, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(x_off)
+                        .arg(state_off)
+                        .arg(w_off)
+                        .arg(shift_off)
+                        .arg(out_off)
+                        .arg(seq)
+                        .arg(channels)
+                        .arg(k)
+                        .arg(dilation)
+                        .arg(flags);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: qwen4_carried_conv1d launch failed");
+                    }
+                }
+                Step::Qwen4CarriedConv1dRing {
+                    x_off,
+                    conv_ring_off,
+                    w_off,
+                    ctrl_off,
+                    out_off,
+                    seq,
+                    channels,
+                    k,
+                    dilation,
+                    flags,
+                    ring_slots,
+                } => {
+                    let total = seq * channels;
+                    if total == 0 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::qwen4_carried_conv1d_ring_kernel(&self.ctx);
+                    let (grid, block) = dispatch_grid_1d(total, 256);
+                    let cfg = LaunchConfig {
+                        grid_dim: (grid, 1, 1),
+                        block_dim: (block, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(x_off)
+                        .arg(conv_ring_off)
+                        .arg(w_off)
+                        .arg(ctrl_off)
+                        .arg(out_off)
+                        .arg(seq)
+                        .arg(channels)
+                        .arg(k)
+                        .arg(dilation)
+                        .arg(flags)
+                        .arg(ring_slots);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: qwen4_carried_conv1d_ring launch failed");
+                    }
+                }
+                Step::Qwen4GdnLazy {
+                    q_byte_off,
+                    k_byte_off,
+                    v_byte_off,
+                    g_byte_off,
+                    beta_byte_off,
+                    state_byte_off,
+                    ring_byte_off,
+                    ctrl_byte_off,
+                    dst_byte_off,
+                    batch,
+                    seq,
+                    heads,
+                    state_size,
+                    gate_per_channel,
+                    v_row_stride,
+                    ring_slots,
+                } => {
+                    let q_off = *q_byte_off / 4;
+                    let k_off = *k_byte_off / 4;
+                    let v_off = *v_byte_off / 4;
+                    let g_off = *g_byte_off / 4;
+                    let beta_off = *beta_byte_off / 4;
+                    let state_off = *state_byte_off / 4;
+                    let ring_off = *ring_byte_off / 4;
+                    let ctrl_off = *ctrl_byte_off / 4;
+                    let dst_off = *dst_byte_off / 4;
+                    let (col_tiles, tile_block) = if *state_size == 128 {
+                        (4u32, 32u32)
+                    } else {
+                        (1u32, *state_size)
+                    };
+                    let grid_x = *batch * *heads * col_tiles;
+                    let kernel = crate::kernels::gated_delta_net_lazy_strided_kernel(&self.ctx);
+                    let cfg = LaunchConfig {
+                        grid_dim: (grid_x, 1, 1),
+                        block_dim: (tile_block, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(&q_off)
+                        .arg(&k_off)
+                        .arg(&v_off)
+                        .arg(&g_off)
+                        .arg(&beta_off)
+                        .arg(&state_off)
+                        .arg(&ring_off)
+                        .arg(&ctrl_off)
+                        .arg(&dst_off)
+                        .arg(batch)
+                        .arg(seq)
+                        .arg(heads)
+                        .arg(state_size)
+                        .arg(gate_per_channel)
+                        .arg(v_row_stride)
+                        .arg(ring_slots);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: gated_delta_net_lazy_strided launch failed");
+                    }
+                }
+                Step::Qwen4GdnPrep {
+                    conv_off,
+                    alpha_off,
+                    beta_off,
+                    ssm_a_off,
+                    dt_bias_off,
+                    pad_off,
+                    out_off,
+                    s,
+                    nk,
+                    nv,
+                    state,
+                    conv_dim,
+                    eps,
+                    has_pad,
+                } => {
+                    let grid_x = s * (2 * nk + 1);
+                    if grid_x == 0 || *state == 0 || *nv == 0 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::qwen4_gdn_prep_kernel(&self.ctx);
+                    let cfg = LaunchConfig {
+                        grid_dim: (grid_x, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(conv_off)
+                        .arg(alpha_off)
+                        .arg(beta_off)
+                        .arg(ssm_a_off)
+                        .arg(dt_bias_off)
+                        .arg(pad_off)
+                        .arg(out_off)
+                        .arg(s)
+                        .arg(nk)
+                        .arg(nv)
+                        .arg(state)
+                        .arg(conv_dim)
+                        .arg(eps)
+                        .arg(has_pad);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: qwen4_gdn_prep launch failed");
+                    }
+                }
+                Step::Qwen4GdnGatedRmsNorm {
+                    scan_off,
+                    z_off,
+                    gamma_off,
+                    out_off,
+                    outer,
+                    n,
+                    eps,
+                    use_sigmoid,
+                } => {
+                    if *outer == 0 || *n == 0 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::qwen4_gdn_gated_rms_norm_kernel(&self.ctx);
+                    let cfg = LaunchConfig {
+                        grid_dim: (*outer, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(scan_off)
+                        .arg(z_off)
+                        .arg(gamma_off)
+                        .arg(out_off)
+                        .arg(outer)
+                        .arg(n)
+                        .arg(eps)
+                        .arg(use_sigmoid);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: qwen4_gdn_gated_rms_norm launch failed");
+                    }
+                }
+                Step::Qwen4GdnGatedRmsNormMatmulQ8Gguf {
+                    m,
+                    k,
+                    n,
+                    scan_off,
+                    z_off,
+                    gamma_off,
+                    w_byte_off,
+                    out_off,
+                    head_dim,
+                    eps,
+                    use_sigmoid,
+                } => {
+                    crate::gguf_gpu::run_dequant_gdn_gated_rms_norm_q8_0(
+                        &self.ctx,
+                        &stream,
+                        self.arena.f32_buf_mut(),
+                        *m,
+                        *k,
+                        *n,
+                        *scan_off,
+                        *z_off,
+                        *gamma_off,
+                        *w_byte_off,
+                        *out_off,
+                        *head_dim,
+                        *eps,
+                        *use_sigmoid,
+                    );
+                }
+                Step::Qwen4CarriedConv1dGdnPrep {
+                    x_off,
+                    state_off,
+                    conv_w_off,
+                    shift_off,
+                    conv_out_off,
+                    alpha_off,
+                    beta_off,
+                    ssm_a_off,
+                    dt_bias_off,
+                    pad_off,
+                    prep_out_off,
+                    nk,
+                    nv,
+                    state,
+                    conv_dim,
+                    conv_k,
+                    has_shift,
+                    has_pad,
+                    eps,
+                } => {
+                    let grid_x = 2 * nk + nv + 1;
+                    if *state == 0 || grid_x <= 1 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::qwen4_carried_conv1d_gdn_prep_kernel(&self.ctx);
+                    let cfg = LaunchConfig {
+                        grid_dim: (grid_x, 1, 1),
+                        block_dim: (*state, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(x_off)
+                        .arg(state_off)
+                        .arg(conv_w_off)
+                        .arg(shift_off)
+                        .arg(conv_out_off)
+                        .arg(alpha_off)
+                        .arg(beta_off)
+                        .arg(ssm_a_off)
+                        .arg(dt_bias_off)
+                        .arg(pad_off)
+                        .arg(prep_out_off)
+                        .arg(nk)
+                        .arg(nv)
+                        .arg(state)
+                        .arg(conv_dim)
+                        .arg(conv_k)
+                        .arg(has_shift)
+                        .arg(has_pad)
+                        .arg(eps);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: qwen4_carried_conv1d_gdn_prep launch failed");
+                    }
+                }
+                Step::Qwen4CarriedConv1dRingGdnPrep {
+                    x_off,
+                    conv_ring_off,
+                    conv_w_off,
+                    ctrl_off,
+                    conv_out_off,
+                    alpha_off,
+                    beta_off,
+                    ssm_a_off,
+                    dt_bias_off,
+                    pad_off,
+                    prep_out_off,
+                    s,
+                    nk,
+                    nv,
+                    state,
+                    conv_dim,
+                    conv_k,
+                    ring_slots,
+                    has_pad,
+                    eps,
+                } => {
+                    let grid_x = 2 * nk + nv + 1;
+                    if *s == 0 || *state == 0 || grid_x <= 1 {
+                        continue;
+                    }
+                    let kernel =
+                        crate::kernels::qwen4_carried_conv1d_ring_gdn_prep_kernel(&self.ctx);
+                    let cfg = LaunchConfig {
+                        grid_dim: (grid_x, *s, 1),
+                        block_dim: (*state, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(x_off)
+                        .arg(conv_ring_off)
+                        .arg(conv_w_off)
+                        .arg(ctrl_off)
+                        .arg(conv_out_off)
+                        .arg(alpha_off)
+                        .arg(beta_off)
+                        .arg(ssm_a_off)
+                        .arg(dt_bias_off)
+                        .arg(pad_off)
+                        .arg(prep_out_off)
+                        .arg(s)
+                        .arg(nk)
+                        .arg(nv)
+                        .arg(state)
+                        .arg(conv_dim)
+                        .arg(conv_k)
+                        .arg(ring_slots)
+                        .arg(has_pad)
+                        .arg(eps);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: qwen4_carried_conv1d_ring_gdn_prep launch failed");
+                    }
+                }
+                Step::Qwen4GdnLazyFused3 {
+                    x_off,
+                    conv_ring_off,
+                    conv_w_off,
+                    ctrl_off,
+                    alpha_off,
+                    beta_off,
+                    ssm_a_off,
+                    dt_bias_off,
+                    pad_off,
+                    state_off,
+                    ring_off,
+                    dst_off,
+                    s,
+                    nk,
+                    nv,
+                    conv_ring_slots,
+                    ring_slots,
+                    has_pad,
+                    eps,
+                } => {
+                    let x_u = *x_off as u64;
+                    let cr_u = *conv_ring_off as u64;
+                    let cw_u = *conv_w_off as u64;
+                    let ct_u = *ctrl_off as u64;
+                    let al_u = *alpha_off as u64;
+                    let be_u = *beta_off as u64;
+                    let sa_u = *ssm_a_off as u64;
+                    let dt_u = *dt_bias_off as u64;
+                    let pd_u = *pad_off as u64;
+                    let st_u = *state_off as u64;
+                    let rg_u = *ring_off as u64;
+                    let ds_u = *dst_off as u64;
+                    let grid_x = *nv * 2;
+                    let kernel = crate::kernels::qwen4_gdn_lazy_fused3_kernel(&self.ctx);
+                    let cfg = LaunchConfig {
+                        grid_dim: (grid_x, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(&x_u)
+                        .arg(&cr_u)
+                        .arg(&cw_u)
+                        .arg(&ct_u)
+                        .arg(&al_u)
+                        .arg(&be_u)
+                        .arg(&sa_u)
+                        .arg(&dt_u)
+                        .arg(&pd_u)
+                        .arg(&st_u)
+                        .arg(&rg_u)
+                        .arg(&ds_u)
+                        .arg(s)
+                        .arg(nk)
+                        .arg(nv)
+                        .arg(conv_ring_slots)
+                        .arg(ring_slots)
+                        .arg(has_pad)
+                        .arg(eps);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: qwen4_gdn_lazy_fused3 launch failed");
+                    }
+                }
+                Step::Qwen4GdnFused3M1 {
+                    x_off,
+                    conv_state_off,
+                    conv_w_off,
+                    shift_off,
+                    conv_out_off,
+                    alpha_off,
+                    beta_off,
+                    ssm_a_off,
+                    dt_bias_off,
+                    pad_off,
+                    state_off,
+                    dst_off,
+                    nk,
+                    nv,
+                    has_shift,
+                    has_pad,
+                    eps,
+                } => {
+                    let x_u = *x_off as u64;
+                    let cs_u = *conv_state_off as u64;
+                    let cw_u = *conv_w_off as u64;
+                    let sh_u = *shift_off as u64;
+                    let co_u = *conv_out_off as u64;
+                    let al_u = *alpha_off as u64;
+                    let be_u = *beta_off as u64;
+                    let sa_u = *ssm_a_off as u64;
+                    let dt_u = *dt_bias_off as u64;
+                    let pd_u = *pad_off as u64;
+                    let st_u = *state_off as u64;
+                    let ds_u = *dst_off as u64;
+                    let grid_x = *nv * 4;
+                    let kernel = crate::kernels::qwen4_gdn_fused3_m1_kernel(&self.ctx);
+                    let cfg = LaunchConfig {
+                        grid_dim: (grid_x, 1, 1),
+                        block_dim: (32, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(&x_u)
+                        .arg(&cs_u)
+                        .arg(&cw_u)
+                        .arg(&sh_u)
+                        .arg(&co_u)
+                        .arg(&al_u)
+                        .arg(&be_u)
+                        .arg(&sa_u)
+                        .arg(&dt_u)
+                        .arg(&pd_u)
+                        .arg(&st_u)
+                        .arg(&ds_u)
+                        .arg(nk)
+                        .arg(nv)
+                        .arg(has_shift)
+                        .arg(has_pad)
+                        .arg(eps);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: qwen4_gdn_fused3_m1 launch failed");
+                    }
+                }
+                Step::Qwen4PerHeadRmsRope {
+                    x_off,
+                    gamma_off,
+                    cos_off,
+                    sin_off,
+                    out_off,
+                    seq,
+                    heads,
+                    head_dim,
+                    half,
+                    rot_half,
+                    in_row_stride,
+                    eps,
+                } => {
+                    let outer = seq * heads;
+                    if outer == 0 || *head_dim == 0 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::qwen4_per_head_rms_rope_kernel(&self.ctx);
+                    let cfg = LaunchConfig {
+                        grid_dim: (outer, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(x_off)
+                        .arg(gamma_off)
+                        .arg(cos_off)
+                        .arg(sin_off)
+                        .arg(out_off)
+                        .arg(seq)
+                        .arg(heads)
+                        .arg(head_dim)
+                        .arg(half)
+                        .arg(rot_half)
+                        .arg(in_row_stride)
+                        .arg(eps);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: qwen4_per_head_rms_rope launch failed");
+                    }
+                }
+                Step::DflashDynConv {
+                    x_off,
+                    delta_off,
+                    base_off,
+                    out_off,
+                    b,
+                    s,
+                    h,
+                    k,
+                    gsz,
+                    side,
+                } => {
+                    let total = b * s * h;
+                    if total == 0 || *k == 0 || *gsz == 0 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::dflash_dyn_conv_kernel(&self.ctx);
+                    let (grid, block) = dispatch_grid_1d(total, 256);
+                    let cfg = LaunchConfig {
+                        grid_dim: (grid, 1, 1),
+                        block_dim: (block, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(x_off)
+                        .arg(delta_off)
+                        .arg(base_off)
+                        .arg(out_off)
+                        .arg(b)
+                        .arg(s)
+                        .arg(h)
+                        .arg(k)
+                        .arg(gsz)
+                        .arg(side);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: dflash_dyn_conv launch failed");
+                    }
+                }
+                Step::DflashSwiGluSplit {
+                    gu_off,
+                    out_off,
+                    rows,
+                    inter,
+                } => {
+                    let total = rows * inter;
+                    if total == 0 {
+                        continue;
+                    }
+                    let kernel = crate::kernels::dflash_swiglu_split_kernel(&self.ctx);
+                    let (grid, block) = dispatch_grid_1d(total, 256);
+                    let cfg = LaunchConfig {
+                        grid_dim: (grid, 1, 1),
+                        block_dim: (block, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut launcher = stream.launch_builder(&kernel.function);
+                    launcher
+                        .arg(self.arena.f32_buf_mut())
+                        .arg(gu_off)
+                        .arg(out_off)
+                        .arg(rows)
+                        .arg(inter);
+                    unsafe {
+                        launcher
+                            .launch(cfg)
+                            .expect("rlx-cuda: dflash_swiglu_split launch failed");
+                    }
+                }
+                Step::DflashGqaAttnSplitK {
+                    q_off,
+                    pk_off,
+                    pv_off,
+                    bk_off,
+                    bv_off,
+                    mask_off,
+                    out_off,
+                    scratch_ptr,
+                    batch,
+                    block,
+                    past,
+                    nh,
+                    nkv,
+                    dh,
+                    split_k,
+                } => {
+                    let rows = batch * block * nh;
+                    if rows == 0 || *split_k == 0 {
+                        continue;
+                    }
+                    let waves = 256u32 / 32u32;
+                    let smem_bytes = (waves * *dh + 2 * waves) * 4;
+                    let splitk_kernel = crate::kernels::dflash_gqa_attn_splitk_kernel(&self.ctx);
+                    let cfg1 = LaunchConfig {
+                        grid_dim: (rows, *split_k, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: smem_bytes,
+                    };
+                    let mut l1 = stream.launch_builder(&splitk_kernel.function);
+                    l1.arg(self.arena.f32_buf_mut())
+                        .arg(scratch_ptr)
+                        .arg(batch)
+                        .arg(block)
+                        .arg(past)
+                        .arg(nh)
+                        .arg(nkv)
+                        .arg(dh)
+                        .arg(split_k)
+                        .arg(q_off)
+                        .arg(pk_off)
+                        .arg(pv_off)
+                        .arg(bk_off)
+                        .arg(bv_off)
+                        .arg(mask_off);
+                    unsafe {
+                        l1.launch(cfg1)
+                            .expect("rlx-cuda: dflash_gqa_attn_splitk launch failed");
+                    }
+                    let combine_kernel = crate::kernels::dflash_gqa_attn_combine_kernel(&self.ctx);
+                    let cfg2 = LaunchConfig {
+                        grid_dim: (rows, 1, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut l2 = stream.launch_builder(&combine_kernel.function);
+                    l2.arg(self.arena.f32_buf_mut())
+                        .arg(scratch_ptr)
+                        .arg(&rows)
+                        .arg(dh)
+                        .arg(split_k)
+                        .arg(out_off);
+                    unsafe {
+                        l2.launch(cfg2)
+                            .expect("rlx-cuda: dflash_gqa_attn_combine launch failed");
+                    }
                 }
                 Step::MsDeformAttnHost {
                     in_offs,
