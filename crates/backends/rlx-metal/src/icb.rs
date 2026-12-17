@@ -727,6 +727,47 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                 {
                     Some(1)
                 }
+                QuantScheme::GgufQ4K
+                    if k.is_multiple_of(256)
+                        && ((*m == 1
+                            && n.is_multiple_of(8)
+                            && !rlx_ir::env::flag("RLX_METAL_Q4K_FUSED_DISABLE")
+                            && !rlx_ir::env::flag("RLX_METAL_Q4K_SG_DISABLE"))
+                            || (*m >= 8
+                                && !rlx_ir::env::flag("RLX_METAL_KQUANT_SG_DISABLE")
+                                && !rlx_ir::env::flag("RLX_METAL_Q4K_GEMM_DISABLE"))) =>
+                {
+                    Some(1)
+                }
+                QuantScheme::GgufQ5K
+                    if k.is_multiple_of(256)
+                        && ((*m == 1
+                            && !rlx_ir::env::flag("RLX_METAL_Q5K_FUSED_DISABLE")
+                            && !rlx_ir::env::flag("RLX_METAL_Q5K_SG_DISABLE"))
+                            || (*m >= 8
+                                && !rlx_ir::env::flag("RLX_METAL_KQUANT_SG_DISABLE")
+                                && !rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE"))) =>
+                {
+                    Some(1)
+                }
+                QuantScheme::GgufQ6K
+                    if k.is_multiple_of(256)
+                        && ((*m == 1
+                            && !rlx_ir::env::flag("RLX_METAL_Q6K_FUSED_DISABLE")
+                            && !rlx_ir::env::flag("RLX_METAL_Q6K_SG_DISABLE"))
+                            || (*m >= 8
+                                && !rlx_ir::env::flag("RLX_METAL_KQUANT_SG_DISABLE")
+                                && !rlx_ir::env::flag("RLX_METAL_Q6K_GEMM_DISABLE"))) =>
+                {
+                    Some(1)
+                }
+                QuantScheme::GgufIQ4XS
+                    if k.is_multiple_of(256)
+                        && ((*m == 1 && !rlx_ir::env::flag("RLX_METAL_IQ4XS_FUSED_DISABLE"))
+                            || (*m > 1 && !rlx_ir::env::flag("RLX_METAL_IQ4XS_GEMM_DISABLE"))) =>
+                {
+                    Some(1)
+                }
                 QuantScheme::GgufBF16
                     if k.is_multiple_of(8)
                         && crate::thunk::raw_off(*w_q).is_multiple_of(16)
@@ -760,7 +801,7 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                 *k_dim as usize,
                 *n as usize,
                 *num_experts as usize,
-            ) && !(matches!(scheme, QuantScheme::GgufIQ4XS) && scale.is_some())
+            ) && !(matches!(scheme, QuantScheme::GgufIQ4XS | QuantScheme::GgufQ4K) && scale.is_some())
             {
                 return Some(3);
             }
@@ -780,6 +821,7 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                     QuantScheme::GgufQ8_0
                         | QuantScheme::GgufNVFP4
                         | QuantScheme::GgufQ5K
+                        | QuantScheme::GgufQ4K
                         | QuantScheme::GgufIQ4XS
                 )
                 || !crate::backend::encode::ops::grouped_mv_routed_ok(*scheme, *k_dim as usize)
@@ -3246,6 +3288,20 @@ fn encode_thunk_into_icb(
                         },
                         MTLSize { width: 128, height: 1, depth: 1 },
                     ),
+                    Q::GgufQ4K | Q::GgufQ5K | Q::GgufQ6K | Q::GgufIQ4XS => (
+                        match scheme {
+                            Q::GgufQ4K => kk.q4k_mm_f32_sg.icb(),
+                            Q::GgufQ5K => kk.q5k_mm_f32_sg.icb(),
+                            Q::GgufQ6K => kk.q6k_mm_f32_sg.icb(),
+                            _ => kk.iq4_xs_mm_f32_sg.icb(),
+                        },
+                        MTLSize {
+                            width: (*m as u64).div_ceil(64),
+                            height: (*n as u64).div_ceil(64),
+                            depth: 1,
+                        },
+                        MTLSize { width: 256, height: 1, depth: 1 },
+                    ),
                     Q::GgufBF16 => (
                         kk.bf16_mm_f32_sg.icb(),
                         MTLSize {
@@ -3396,6 +3452,37 @@ fn encode_thunk_into_icb(
                     return;
                 }
             }
+            if matches!(
+                scheme,
+                rlx_ir::quant::QuantScheme::GgufQ4K
+                    | rlx_ir::quant::QuantScheme::GgufQ5K
+                    | rlx_ir::quant::QuantScheme::GgufQ6K
+                    | rlx_ir::quant::QuantScheme::GgufIQ4XS
+            ) {
+                let (pipe, cols_per_tg) = match scheme {
+                    rlx_ir::quant::QuantScheme::GgufQ4K => (kk.q4k_mv_f32_sg.icb(), 8u64),
+                    rlx_ir::quant::QuantScheme::GgufQ5K => (kk.q5k_mv_f32_sg.icb(), 8u64),
+                    rlx_ir::quant::QuantScheme::GgufQ6K => (kk.q6k_mv_f32_sg.icb(), 4u64),
+                    _ => (kk.iq4_xs_mv_f32_sg.icb(), 4u64),
+                };
+                cmd.set_compute_pipeline_state(pipe);
+                cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                cmd.set_kernel_buffer(20, Some(&**w_buf), 0);
+                cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_at(0));
+                cmd.set_kernel_buffer(2, Some(&**constants_buf), cb_at(8));
+                cmd.set_kernel_buffer(3, Some(&**constants_buf), cb_at(16));
+                cmd.set_kernel_buffer(4, Some(&**constants_buf), cb_at(24));
+                cmd.set_kernel_buffer(5, Some(&**constants_buf), cb_at(28));
+                cmd.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: (*n as u64).div_ceil(cols_per_tg),
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize { width: 128, height: 1, depth: 1 },
+                );
+                return;
+            }
             let nr1 = matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ8_0)
                 && rlx_ir::env::flag("RLX_Q8_NR1");
             let (pipe, tg, cols_per_tg) = match scheme {
@@ -3539,8 +3626,15 @@ fn encode_thunk_into_icb(
                     cb_off + 2 * CONSTANTS_BYTES_PER_CMD,
                 );
                 c2.set_barrier();
-                if matches!(scheme, rlx_ir::quant::QuantScheme::GgufIQ4XS) {
-                    c2.set_compute_pipeline_state(kk.iq4_xs_mm_grouped_f32_sg.icb());
+                if matches!(
+                    scheme,
+                    rlx_ir::quant::QuantScheme::GgufIQ4XS | rlx_ir::quant::QuantScheme::GgufQ4K
+                ) {
+                    let pipe = match scheme {
+                        rlx_ir::quant::QuantScheme::GgufIQ4XS => kk.iq4_xs_mm_grouped_f32_sg.icb(),
+                        _ => kk.q4k_mm_grouped_f32_sg.icb(),
+                    };
+                    c2.set_compute_pipeline_state(pipe);
                     c2.set_kernel_buffer(0, Some(&**arena), 0);
                     put(c2, o2, 1, &u64b(*input as u64));
                     put(c2, o2, 2, &u64b(w_raw as u64));
@@ -3815,10 +3909,13 @@ fn encode_thunk_into_icb(
             }
             if matches!(
                 scheme,
-                rlx_ir::quant::QuantScheme::GgufQ5K | rlx_ir::quant::QuantScheme::GgufIQ4XS
+                rlx_ir::quant::QuantScheme::GgufQ5K
+                    | rlx_ir::quant::QuantScheme::GgufQ4K
+                    | rlx_ir::quant::QuantScheme::GgufIQ4XS
             ) {
                 let pipe = match scheme {
                     rlx_ir::quant::QuantScheme::GgufIQ4XS => kk.iq4_xs_mv_routed_f32.icb(),
+                    rlx_ir::quant::QuantScheme::GgufQ4K => kk.q4k_mv_routed_f32_sg.icb(),
                     _ => kk.q5k_mv_routed_f32_sg.icb(),
                 };
                 cmd.set_compute_pipeline_state(pipe);

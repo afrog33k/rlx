@@ -2897,7 +2897,7 @@ pub(crate) fn encode_sdpa(
             && !use_splitk
             && !use_fa
             && matches!(dt, HalfFlag::F32)
-            && (head_dim == 128 || head_dim == 64)
+            && (head_dim == 256 || head_dim == 128 || head_dim == 64)
             && (v_head_dim == 0 || v_head_dim == head_dim)
             // float4 row loads/stores: every operand 16-byte aligned.
             && [q, k_off, v, out].iter().all(|o| o % 16 == 0)
@@ -2961,7 +2961,9 @@ pub(crate) fn encode_sdpa(
             &k.sdpa_fa_f32
         } else if use_prefill_fa2 {
             crate::prefill_stats::record_sdpa_prefill_fa();
-            if head_dim == 128 {
+            if head_dim == 256 {
+                &k.sdpa_prefill_fa2_d256
+            } else if head_dim == 128 {
                 &k.sdpa_prefill_fa2_d128
             } else if use_prefill_fa3 && fa3_rows == 64 {
                 &k.sdpa_prefill_fa3_d64_q64
@@ -6107,6 +6109,7 @@ pub fn moe_steel_grouped_ok(
         Q::GgufQ8_0 => k_dim.is_multiple_of(32),
         Q::GgufNVFP4 => k_dim.is_multiple_of(64),
         Q::GgufIQ4XS => k_dim.is_multiple_of(256),
+        Q::GgufQ4K => k_dim.is_multiple_of(256),
         _ => false,
     }
 }
@@ -7460,6 +7463,7 @@ pub(crate) fn grouped_mv_routed_ok(scheme: rlx_ir::quant::QuantScheme, k_dim: us
             k_dim.is_multiple_of(64) && !rlx_ir::env::flag("RLX_METAL_NVFP4_MV_DISABLE")
         }
         rlx_ir::quant::QuantScheme::GgufQ5K => k_dim.is_multiple_of(256),
+        rlx_ir::quant::QuantScheme::GgufQ4K => k_dim.is_multiple_of(256),
         // `bf16_row_dot` steps four values at a time.
         rlx_ir::quant::QuantScheme::GgufBF16 => k_dim.is_multiple_of(4),
         s if routed_row_dot_reads_lut(s).is_some() => {
@@ -7632,6 +7636,7 @@ pub(crate) fn encode_grouped_mv_routed(
             }
         }
         Q::GgufQ5K => &k.q5k_mv_routed_f32_sg,
+        Q::GgufQ4K => &k.q4k_mv_routed_f32_sg,
         Q::GgufQ3K => &k.q3k_mv_routed_f32,
         Q::GgufIQ4NL => &k.iq4_nl_mv_routed_f32,
         Q::GgufMXFP4 => &k.mxfp4_mv_routed_f32,
@@ -7788,7 +7793,7 @@ pub(crate) fn encode_grouped_mv_routed(
             depth: 1,
         };
         enc.dispatch_thread_groups(tgs, tg);
-    } else if matches!(scheme, Q::GgufQ8_0 | Q::GgufQ5K | Q::GgufIQ4XS) {
+    } else if matches!(scheme, Q::GgufQ8_0 | Q::GgufQ5K | Q::GgufQ4K | Q::GgufIQ4XS) {
         // Simdgroup-cooperative NR0=2, NSG=4 (128 thr/TG = 8 cols/TG), the same
         // shape `q8_0_mv_f32_sg` uses: one threadgroup per 8 columns of one
         // routed row, so a decode GEMV fills the GPU instead of launching one
@@ -9017,6 +9022,7 @@ pub fn moe_grouped_gemm_ok(
         Q::GgufQ8_0 => k_dim.is_multiple_of(32),
         Q::GgufNVFP4 => k_dim.is_multiple_of(64),
         Q::GgufIQ4XS => k_dim.is_multiple_of(256),
+        Q::GgufQ4K => k_dim.is_multiple_of(256),
         _ => false,
     }
 }
@@ -9092,12 +9098,17 @@ pub(crate) fn encode_moe_grouped_mm(
     let block_bytes = scheme.gguf_block_bytes() as usize;
     let slab = ((k_dim * n) / block_elems * block_bytes) as u64;
     let (s_buf, s_off) = scale.unwrap_or((buffer, 0));
-    if matches!(scheme, Q::GgufIQ4XS) {
+    if matches!(scheme, Q::GgufIQ4XS | Q::GgufQ4K) {
         assert!(
             scale.is_none(),
-            "IQ4_XS grouped MoE GEMM does not support outer scale"
+            "{scheme:?} grouped MoE GEMM does not support outer scale"
         );
-        enc.set_compute_pipeline_state(&k.iq4_xs_mm_grouped_f32_sg);
+        let pipe = match scheme {
+            Q::GgufIQ4XS => &k.iq4_xs_mm_grouped_f32_sg,
+            Q::GgufQ4K => &k.q4k_mm_grouped_f32_sg,
+            _ => unreachable!(),
+        };
+        enc.set_compute_pipeline_state(pipe);
         enc.set_buffer(0, Some(buffer), 0);
         set64(1, input as u64);
         set64(2, w_q as u64);
