@@ -516,7 +516,7 @@ kernel void qwen4_hc_collapse_q6_k(
 
 // Fused HC combine + grouped RMSNorm + Q8_0 multi-projection (m == 1, hc == 4, d == 2048).
 // Threadgroup memory: 8192 * 2 = 16,384 bytes == 16 KB (2 TGs/core on Apple8).
-// Grid: (ceil((n0 + n1) / 4), 1, 1), threads: (256, 1, 1).
+// Grid: (ceil((n0 + n1) / 2), 1, 1), threads: (256, 1, 1).
 kernel void qwen4_hc_combine_rms_norm_mix_q8_0(
     device float* arena                    [[buffer(0)]],
     constant Qwen4HcCombineMixArgs& args   [[buffer(1)]],
@@ -586,9 +586,9 @@ kernel void qwen4_hc_combine_rms_norm_mix_q8_0(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint col_group = tid >> 6u;
-    const uint sub_tid = tid & 63u;
-    const uint j = tgpig.x * 4u + col_group;
+    const uint col_group = tid >> 7u;
+    const uint sub_tid = tid & 127u;
+    const uint j = tgpig.x * 2u + col_group;
     const uint total_n = args.n0 + args.n1;
     float acc = 0.0f;
     ulong out_off = args.out0_off;
@@ -605,8 +605,8 @@ kernel void qwen4_hc_combine_rms_norm_mix_q8_0(
         }
         device const uchar* w_base = wb + w_byte_off;
         const ulong w_row_base = ulong(col) * 8704ul; // 256 Q8_0 blocks * 34 B
-        for (uint step = 0u; step < 16u; ++step) {
-            const uint e0 = step * 512u + sub_tid * 8u;
+        for (uint step = 0u; step < 8u; ++step) {
+            const uint e0 = step * 1024u + sub_tid * 8u;
             const uint blk = e0 >> 5u;
             device const uchar* bp = w_base + w_row_base + ulong(blk) * 34ul;
             const float d_scale = q4m_read_f16(bp, 0u);
@@ -626,12 +626,13 @@ kernel void qwen4_hc_combine_rms_norm_mix_q8_0(
     acc = simd_sum(acc);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if ((sub_tid & 31u) == 0u) {
-        red[col_group * 2u + (sub_tid >> 5u)] = acc;
+        red[col_group * 4u + (sub_tid >> 5u)] = acc;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sub_tid == 0u && j < total_n) {
-        float total = red[col_group * 2u] + red[col_group * 2u + 1u];
+        float total = red[col_group * 4u] + red[col_group * 4u + 1u]
+                    + red[col_group * 4u + 2u] + red[col_group * 4u + 3u];
         if (j < args.n0 && args.silu_scale0 != 0.0f) {
             const float v = total * args.silu_scale0;
             total = v / (1.0f + exp(-v));

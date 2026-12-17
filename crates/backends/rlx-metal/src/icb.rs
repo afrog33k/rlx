@@ -3096,7 +3096,7 @@ fn encode_thunk_into_icb(
             let total_n = (args.n0 + args.n1) as u64;
             cmd.concurrent_dispatch_threadgroups(
                 MTLSize {
-                    width: total_n.div_ceil(4),
+                    width: total_n.div_ceil(2),
                     height: 1,
                     depth: 1,
                 },

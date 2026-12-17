@@ -9920,7 +9920,7 @@ pub(crate) fn encode_qwen4_hc_combine_rms_norm_mix(
     let total_n = (args.n0 + args.n1) as u64;
     enc.dispatch_thread_groups(
         crate::mtl::MTLSize {
-            width: total_n.div_ceil(4),
+            width: total_n.div_ceil(2),
             height: 1,
             depth: 1,
         },

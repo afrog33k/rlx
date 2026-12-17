@@ -10063,7 +10063,7 @@ GGUF_KQUANT_STEEL_F16_KERNEL(iq4_xs_mm_steel_f16, 136u, dq_kquant_iq4xs_8)
 #undef GGUF_KQUANT_STEEL_F16_KERNEL
 
 // Token-grouped MoE 32x64 Steel F16 GEMM for 256-elem GGUF superblock quants (`RLX_METAL_MOE_STEEL=1`).
-// Uses WM=1, WN=4 (16 cols/SG across 4 SGs -> 2x-4x utilization on sparse routed tiles) with transpose=false Bs[32][66].
+// Uses WM=2, WN=2 (32 cols/SG, 16 rows/SG) with transpose=false Bs[32][66].
 #define GGUF_KQUANT_GROUPED_STEEL_F16_KERNEL(KNAME, BLK_BYTES, DEQUANT_FN) \
 kernel void KNAME( \
     device float* arena             [[buffer(0)]], \
@@ -10107,10 +10107,11 @@ kernel void KNAME( \
     device const float* xrow   = (device const float*)((device char*)arena + x_off) + (ulong)src_row * k_dim; \
     device const half*  xrow_h = (device const half*) ((device char*)arena + x_off) + (ulong)src_row * k_dim; \
     device float*       dst    = (device float*)      ((device char*)arena + dst_off); \
-    const uint wc = (uint)sgid; \
-    simdgroup_float8x8 acc[4][2]; \
-    for (uint mi = 0u; mi < 4u; ++mi) \
-        for (uint ni = 0u; ni < 2u; ++ni) \
+    const uint wr = (uint)sgid >> 1u; \
+    const uint wc = (uint)sgid & 1u; \
+    simdgroup_float8x8 acc[2][4]; \
+    for (uint mi = 0u; mi < 2u; ++mi) \
+        for (uint ni = 0u; ni < 4u; ++ni) \
             acc[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
     if (expert < num_experts) { \
         const uint nblocks = k_dim / DQ_QK_K; \
@@ -10163,16 +10164,18 @@ kernel void KNAME( \
                 Bs[(kq + 7u) * PAD_B + c] = hhi.w; \
             } \
             threadgroup_barrier(mem_flags::mem_threadgroup); \
-            for (uint ks = 0u; ks < MOE_GSTEEL_BK; ks += 8u) { \
-                simdgroup_half8x8 w0, w1; \
-                simdgroup_load(w0, Bs + ks * PAD_B + (wc * 16u + 0u), PAD_B); \
-                simdgroup_load(w1, Bs + ks * PAD_B + (wc * 16u + 8u), PAD_B); \
-                for (uint mi = 0u; mi < 4u; ++mi) { \
-                    if (mi * 8u >= len) break; \
-                    simdgroup_half8x8 a; \
-                    simdgroup_load(a, As + (mi * 8u) * MOE_GSTEEL_PAD + ks, MOE_GSTEEL_PAD); \
-                    simdgroup_multiply_accumulate(acc[mi][0], a, w0, acc[mi][0]); \
-                    simdgroup_multiply_accumulate(acc[mi][1], a, w1, acc[mi][1]); \
+            if (wr * 16u < len) { \
+                const bool do_a1 = (wr * 16u + 8u) < len; \
+                for (uint ks = 0u; ks < MOE_GSTEEL_BK; ks += 8u) { \
+                    simdgroup_half8x8 a0, a1; \
+                    simdgroup_load(a0, As + (wr * 16u + 0u) * MOE_GSTEEL_PAD + ks, MOE_GSTEEL_PAD); \
+                    if (do_a1) simdgroup_load(a1, As + (wr * 16u + 8u) * MOE_GSTEEL_PAD + ks, MOE_GSTEEL_PAD); \
+                    for (uint ni = 0u; ni < 4u; ++ni) { \
+                        simdgroup_half8x8 w; \
+                        simdgroup_load(w, Bs + ks * PAD_B + (wc * 32u + ni * 8u), PAD_B); \
+                        simdgroup_multiply_accumulate(acc[0][ni], a0, w, acc[0][ni]); \
+                        if (do_a1) simdgroup_multiply_accumulate(acc[1][ni], a1, w, acc[1][ni]); \
+                    } \
                 } \
             } \
         } \
@@ -10182,14 +10185,13 @@ kernel void KNAME( \
     const short fn = ((qid & 2) << 1) + ((short(slid) & 1) << 1); \
     const float s = (has_scale != 0u && expert < num_experts) \
                       ? scale_buf[(scale_off / 4u) + expert] : 1.0f; \
-    const uint col0_w = col0 + wc * 16u; \
-    for (uint mi = 0u; mi < 4u; ++mi) { \
-        if (mi * 8u >= len) break; \
-        const uint rt = mi * 8u + uint(fm); \
+    const uint col0_w = col0 + wc * 32u; \
+    for (uint mi = 0u; mi < 2u; ++mi) { \
+        const uint rt = wr * 16u + mi * 8u + uint(fm); \
         if (rt < len) { \
             const uint out_r = route[sorted_at + start + rt]; \
             device float* drow = dst + (ulong)out_r * n_dim; \
-            for (uint ni = 0u; ni < 2u; ++ni) { \
+            for (uint ni = 0u; ni < 4u; ++ni) { \
                 const uint c = col0_w + ni * 8u + uint(fn); \
                 const float2 v = float2(acc[mi][ni].thread_elements()[0], \
                                         acc[mi][ni].thread_elements()[1]) * s; \
