@@ -7445,7 +7445,7 @@ pub(crate) fn gguf_fused_gemm_taken(scheme: rlx_ir::QuantScheme, m: usize, k: us
         Q::GgufQ8_0 => {
             !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_DISABLE")
                 && (capped
-                    || (m >= 48
+                    || (m >= 8
                         && k.is_multiple_of(32)
                         && !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_SG_DISABLE")))
         }

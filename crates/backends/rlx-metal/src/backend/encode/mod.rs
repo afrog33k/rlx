@@ -8288,7 +8288,7 @@ impl MetalExecutable {
                     // full f32 copy of every matrix per call). Off-switch:
                     // RLX_METAL_Q8_0_GEMM_SG_DISABLE.
                     let use_q8_0_mm_sg = use_gpu_dequant
-                        && m_u >= 48
+                        && m_u >= 8
                         && k_u.is_multiple_of(32)
                         && matches!(scheme, rlx_ir::QuantScheme::GgufQ8_0)
                         && !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_DISABLE")
