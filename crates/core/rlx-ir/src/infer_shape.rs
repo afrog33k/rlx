@@ -608,11 +608,33 @@ fn infer_output_shape_inner(
             }
         }
 
+        Op::GatedDeltaNet {
+            state_size,
+            carry_state,
+            ..
+        } => {
+            let q = in_shape(0);
+            let packed = if *carry_state {
+                q.num_elements().and_then(|out_elems| {
+                    out_elems
+                        .checked_mul(*state_size)
+                        .and_then(|ckpt| out_elems.checked_add(ckpt))
+                })
+            } else {
+                None
+            };
+            match (packed, node.shape.dims()) {
+                (Some(total), [crate::Dim::Static(n)]) if *n == total => {
+                    Some(shape::Shape::new(&[total], q.dtype()))
+                }
+                _ => Some(shape::unary_shape(q)),
+            }
+        }
+
         Op::DotGeneral { .. }
         | Op::If { .. }
         | Op::While { .. }
         | Op::SelectiveScan { .. }
-        | Op::GatedDeltaNet { .. }
         | Op::Mamba2 { .. }
         | Op::FusedAttentionBlock { .. }
         | Op::FusedTransformerLayer { .. } => Some(shape::unary_shape(in_shape(0))),

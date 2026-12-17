@@ -142,6 +142,10 @@ pub(crate) fn compile_gated_delta_net(
         } else {
             0
         };
+        let out_elems = batch * seq * heads * *state_size;
+        let ckpt_elems = out_elems * *state_size;
+        let save_checkpoints =
+            *carry_state && node.shape.num_elements() == Some(out_elems + ckpt_elems);
         Thunk::GatedDeltaNet {
             q: node_offset(arena, node.inputs[0]),
             k: node_offset(arena, node.inputs[1]),
@@ -156,6 +160,7 @@ pub(crate) fn compile_gated_delta_net(
             state_size: *state_size as u32,
             gate_per_channel: *gate_per_channel,
             carry_state: *carry_state,
+            save_checkpoints,
         }
     }
 }
@@ -1408,12 +1413,13 @@ pub(crate) fn exec_gated_delta_net(t: &Thunk, base: *mut u8) {
         state_size,
         gate_per_channel,
         carry_state,
+        save_checkpoints,
     } = t
     else {
         unreachable!()
     };
     unsafe {
-        execute_gated_delta_net_f32(
+        execute_gated_delta_net_f32_with_ckpt(
             *q,
             *k,
             *v,
@@ -1427,6 +1433,7 @@ pub(crate) fn exec_gated_delta_net(t: &Thunk, base: *mut u8) {
             *state_size as usize,
             *gate_per_channel,
             *carry_state,
+            *save_checkpoints,
             base,
         );
     }
@@ -2331,6 +2338,45 @@ pub unsafe fn execute_gated_delta_net_f32(
     carry_state: bool,
     base: *mut u8,
 ) {
+    unsafe {
+        execute_gated_delta_net_f32_with_ckpt(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state,
+            dst,
+            batch,
+            seq,
+            heads,
+            state_size,
+            gate_per_channel,
+            carry_state,
+            false,
+            base,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn execute_gated_delta_net_f32_with_ckpt(
+    q: usize,
+    k: usize,
+    v: usize,
+    g: usize,
+    beta: usize,
+    state: usize,
+    dst: usize,
+    batch: usize,
+    seq: usize,
+    heads: usize,
+    state_size: usize,
+    gate_per_channel: bool,
+    carry_state: bool,
+    save_checkpoints: bool,
+    base: *mut u8,
+) {
     #[derive(Copy, Clone)]
     struct ArenaPtr(usize);
     unsafe impl Send for ArenaPtr {}
@@ -2375,6 +2421,7 @@ pub unsafe fn execute_gated_delta_net_f32(
         let hs_n = h * n;
 
         let run_head = |bi: usize, hi: usize, s_mat: &mut [f32], sk: &mut [f32]| {
+            let out_elems = b * s * hs_n;
             for ti in 0..s {
                 let qkv_step = bi * s * hs_n + ti * hs_n + hi * n;
                 let gb_step = bi * s * h + ti * h + hi;
@@ -2410,6 +2457,15 @@ pub unsafe fn execute_gated_delta_net_f32(
                         n,
                         scale,
                     );
+                }
+                if save_checkpoints {
+                    let ckpt_elem = out_elems + ((bi * s + ti) * h + hi) * n * n;
+                    let ckpt_dst = sl_mut(
+                        dst + ckpt_elem * std::mem::size_of::<f32>(),
+                        arena.get(),
+                        n * n,
+                    );
+                    ckpt_dst.copy_from_slice(s_mat);
                 }
             }
         };

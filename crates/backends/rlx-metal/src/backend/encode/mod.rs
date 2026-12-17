@@ -236,6 +236,7 @@ impl MetalExecutable {
                 f16: bool,
                 gate_per_channel: bool,
                 carry_state: bool,
+                save_checkpoints: bool,
             },
             SelectiveScan {
                 x: usize,
@@ -659,6 +660,7 @@ impl MetalExecutable {
                             f16,
                             gate_per_channel,
                             carry_state,
+                            save_checkpoints,
                         } => unsafe {
                             if f16 {
                                 rlx_cpu::thunk::execute_gated_delta_net_f16(
@@ -676,7 +678,7 @@ impl MetalExecutable {
                                     arena_ptr,
                                 );
                             } else {
-                                rlx_cpu::thunk::execute_gated_delta_net_f32(
+                                rlx_cpu::thunk::execute_gated_delta_net_f32_with_ckpt(
                                     q,
                                     k_off,
                                     v,
@@ -690,6 +692,7 @@ impl MetalExecutable {
                                     state_size as usize,
                                     gate_per_channel,
                                     carry_state,
+                                    save_checkpoints,
                                     arena_ptr,
                                 );
                             }
@@ -7165,6 +7168,7 @@ impl MetalExecutable {
                     f16,
                     gate_per_channel,
                     carry_state,
+                    save_checkpoints,
                 } => {
                     // Native MSL GDN (one thread per head). Opt out with
                     // RLX_METAL_GDN_HOST_FALLBACK=1 / RLX_METAL_GDN_CPU=1.
@@ -7207,6 +7211,7 @@ impl MetalExecutable {
                             *state_size,
                             use_carry,
                             *gate_per_channel,
+                            *save_checkpoints,
                         );
                     } else {
                         deferred_host.push(DeferredHostOp::GatedDeltaNet {
@@ -7224,6 +7229,7 @@ impl MetalExecutable {
                             f16: *f16,
                             gate_per_channel: *gate_per_channel,
                             carry_state: *carry_state,
+                            save_checkpoints: *save_checkpoints,
                         });
                     }
                 }
