@@ -1155,3 +1155,64 @@ fn sgemm_small_n_257_matches_cpu() {
         assert!(max_abs <= 1e-4, "sgemm n=257 icb={icb_flag} max_abs={max_abs}");
     }
 }
+
+#[test]
+fn q8_0_steel_sk_concurrent_siblings_no_scratch_race() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _steel = rlx_ir::env::scoped("RLX_METAL_STEEL_GEMM", "1");
+    let _steel_sk = rlx_ir::env::scoped("RLX_METAL_Q8_STEEL_SK", "1");
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+
+    let (m, k, n1, n2) = (16usize, 8192usize, 256usize, 4usize);
+    assert!(icb::q8_sk_count(m as u32, k as u32, n1 as u32, QuantScheme::GgufQ8_0) > 1);
+    assert!(icb::q8_sk_count(m as u32, k as u32, n2 as u32, QuantScheme::GgufQ8_0) > 1);
+
+    let w1_row: Vec<f32> = (0..n1 * k).map(|i| ((i as f32) * 0.007).sin() * 0.35).collect();
+    let w2_row: Vec<f32> = (0..n2 * k).map(|i| ((i as f32) * 0.019).cos() * 0.40).collect();
+    let x: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.013).cos() * 0.8).collect();
+    let p1 = rlx_gguf::quantize(&w1_row, rlx_gguf::GgmlType::Q8_0).expect("quantize q8 n1");
+    let p2 = rlx_gguf::quantize(&w2_row, rlx_gguf::GgmlType::Q8_0).expect("quantize q8 n2");
+
+    let mut g_cpu = Graph::new("q8_steel_sk_siblings_cpu");
+    let xc = g_cpu.input("x", Shape::new(&[m, k], DType::F32));
+    let xac = g_cpu.add_node(Op::Activation(Activation::Silu), vec![xc], Shape::new(&[m, k], DType::F32));
+    let w1c = g_cpu.param("w1", Shape::new(&[p1.len()], DType::U8));
+    let w2c = g_cpu.param("w2", Shape::new(&[p2.len()], DType::U8));
+    let y1c = g_cpu.add_node(Op::DequantMatMul { scheme: QuantScheme::GgufQ8_0 }, vec![xac, w1c], Shape::new(&[m, n1], DType::F32));
+    let y2c = g_cpu.add_node(Op::DequantMatMul { scheme: QuantScheme::GgufQ8_0 }, vec![xac, w2c], Shape::new(&[m, n2], DType::F32));
+    g_cpu.set_outputs(vec![y1c, y2c]);
+
+    let mut c_cpu = Session::new(Device::Cpu).compile(g_cpu.clone());
+    c_cpu.set_param_typed("w1", &p1, DType::U8);
+    c_cpu.set_param_typed("w2", &p2, DType::U8);
+    let cpu_outs = c_cpu.run(&[("x", x.as_slice())]);
+    let cpu1 = &cpu_outs[0];
+    let cpu2 = &cpu_outs[1];
+    let tol1 = 3e-3 * (1.0 + cpu1.iter().map(|v| v.abs()).fold(0.0f32, f32::max));
+    let tol2 = 3e-3 * (1.0 + cpu2.iter().map(|v| v.abs()).fold(0.0f32, f32::max));
+
+    for icb_flag in ["0", "1"] {
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+        let mut c_metal = Session::new(Device::Metal).compile(g_cpu.clone());
+        c_metal.set_param_typed("w1", &p1, DType::U8);
+        c_metal.set_param_typed("w2", &p2, DType::U8);
+        for iter in 0..10 {
+            let metal_outs = c_metal.run(&[("x", x.as_slice())]);
+            let d1 = cpu1.iter().zip(&metal_outs[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let d2 = cpu2.iter().zip(&metal_outs[1]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(
+                d1 <= tol1 && d2 <= tol2,
+                "q8_steel_sk sibling race icb={icb_flag} iter={iter}: d1={d1} (tol {tol1}), d2={d2} (tol {tol2})"
+            );
+        }
+    }
+}

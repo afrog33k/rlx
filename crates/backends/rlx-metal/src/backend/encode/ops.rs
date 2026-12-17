@@ -6197,6 +6197,7 @@ pub(crate) fn encode_q8_0_mm_steel_f16_wb(
         && (m_dim as u64 * n_dim as u64 * sk as u64) <= 1_048_576
         && let Ok(scr) = k.q8_split_scratch()
     {
+        enc.memory_barrier_buffers();
         enc.set_compute_pipeline_state(&k.q8_0_mm_steel_f16_sk);
         enc.set_buffer(0, Some(buffer), 0);
         let x_u = x as u64;
@@ -6233,6 +6234,7 @@ pub(crate) fn encode_q8_0_mm_steel_f16_wb(
             crate::mtl::MTLSize { width: n_dim as u64, height: m_dim as u64, depth: 1 },
             crate::mtl::MTLSize { width: 256u64.min(n_dim as u64).max(1), height: 1, depth: 1 },
         );
+        enc.memory_barrier_buffers();
         return;
     }
     encode_steel_mm_wb(
