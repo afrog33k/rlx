@@ -156,8 +156,7 @@ fn ensure_builtins_registered() {
         // find them even in a Metal-only run (the CPU thunk-compile path that
         // normally registers them never executes). Idempotent.
         rlx_cpu::onnx_ref::register_onnx_reference_kernels();
-        // NB: `llada2_gate` is registered by its consumer (rlx-llada2); do not
-        // auto-register it here or it double-registers.
+        crate::llada2_gate::register();
     });
 }
 

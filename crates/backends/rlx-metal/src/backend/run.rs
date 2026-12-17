@@ -387,6 +387,9 @@ impl MetalExecutable {
                         crate::thunk::Thunk::DequantGroupedMatMulGguf { m, k_dim, n, num_experts, scheme, .. } => {
                             format!("grouped_mm({scheme:?}, m={m}, k={k_dim}, n={n}, e={num_experts})")
                         }
+                        crate::thunk::Thunk::MoeSteelGroupedGguf { m, k_dim, n, num_experts, scheme, .. } => {
+                            format!("moe_steel_grouped({scheme:?}, m={m}, k={k_dim}, n={n}, e={num_experts})")
+                        }
                         crate::thunk::Thunk::Sgemm { m, k, n, b_f16, b_bf16, a_f16, .. } => {
                             format!("sgemm(m={m}, k={k}, n={n}, f16w={b_f16}, bf16w={b_bf16}, af16={a_f16})")
                         }
