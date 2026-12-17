@@ -1,7 +1,7 @@
 // Qwen4 Apple8-safe MSL kernels (Wave M2U-3):
 // - qwen4_gdn_lazy_fused3: 3-into-1 fused Conv1d + GDN prep + GatedDeltaNet (TG <= 24.2 KB)
 // - qwen4_hc_collapse_q8_0 / qwen4_hc_collapse_q6_k: HC collapse (TG <= 8 KB)
-// - qwen4_hc_combine_rms_norm_mix_q8_0: HC combine + grouped RMSNorm + mix (TG == 32 KB)
+// - qwen4_hc_combine_rms_norm_mix_q8_0: HC combine + grouped RMSNorm + mix (TG == 16 KB)
 // All kernels take arena at [[buffer(0)]] and a packed constant struct at [[buffer(1)]],
 // making them directly compatible with Indirect Command Buffers (ICB).
 
@@ -515,7 +515,7 @@ kernel void qwen4_hc_collapse_q6_k(
 }
 
 // Fused HC combine + grouped RMSNorm + Q8_0 multi-projection (m == 1, hc == 4, d == 2048).
-// Threadgroup memory: 8192 * 4 = 32,768 bytes == 32 KB (Apple8-safe).
+// Threadgroup memory: 8192 * 2 = 16,384 bytes == 16 KB (2 TGs/core on Apple8).
 // Grid: (ceil((n0 + n1) / 4), 1, 1), threads: (256, 1, 1).
 kernel void qwen4_hc_combine_rms_norm_mix_q8_0(
     device float* arena                    [[buffer(0)]],
@@ -528,7 +528,9 @@ kernel void qwen4_hc_combine_rms_norm_mix_q8_0(
     ushort sgid                            [[simdgroup_index_in_threadgroup]],
     ushort lane                            [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float xn_sh[8192];
+    threadgroup float4 xn_raw[1024];
+    threadgroup half* xn_sh = (threadgroup half*)xn_raw;
+    threadgroup float* red = (threadgroup float*)xn_raw;
     const uint tid = tpitg.x;
     const uint h = uint(sgid) >> 1u;
     const uint sub_w = uint(sgid) & 1u;
@@ -553,10 +555,10 @@ kernel void qwen4_hc_combine_rms_norm_mix_q8_0(
 
     local_sum = simd_sum(local_sum);
     if (lane == 0u) {
-        xn_sh[h * 2u + sub_w] = local_sum;
+        red[h * 2u + sub_w] = local_sum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float mean = (xn_sh[h * 2u] + xn_sh[h * 2u + 1u]) * n_inv;
+    const float mean = (red[h * 2u] + red[h * 2u + 1u]) * n_inv;
 
     float local_sq = 0.0f;
     #pragma unroll
@@ -566,10 +568,10 @@ kernel void qwen4_hc_combine_rms_norm_mix_q8_0(
     }
     local_sq = simd_sum(local_sq);
     if (lane == 0u) {
-        xn_sh[8u + h * 2u + sub_w] = local_sq;
+        red[8u + h * 2u + sub_w] = local_sq;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float dev = xn_sh[8u + h * 2u] + xn_sh[8u + h * 2u + 1u];
+    const float dev = red[8u + h * 2u] + red[8u + h * 2u + 1u];
     const float inv_rms = rsqrt(dev * n_inv + mean * mean + args.eps);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -577,7 +579,7 @@ kernel void qwen4_hc_combine_rms_norm_mix_q8_0(
     for (uint k = 0u; k < 32u; ++k) {
         const uint idx = st + k * 64u;
         const float xn = xr[k] * inv_rms * arena[args.gamma_off + row_base + idx];
-        xn_sh[row_base + idx] = xn;
+        xn_sh[row_base + idx] = half(xn);
         if (write_out) {
             arena[args.norm_out_off + row_base + idx] = xn;
         }
@@ -613,8 +615,8 @@ kernel void qwen4_hc_combine_rms_norm_mix_q8_0(
             const char2 c1 = as_type<char2>(q4.y);
             const char2 c2 = as_type<char2>(q4.z);
             const char2 c3 = as_type<char2>(q4.w);
-            const float4 x0 = *(threadgroup const float4*)(xn_sh + e0);
-            const float4 x1 = *(threadgroup const float4*)(xn_sh + e0 + 4u);
+            const float4 x0 = float4(*(threadgroup const half4*)(xn_sh + e0));
+            const float4 x1 = float4(*(threadgroup const half4*)(xn_sh + e0 + 4u));
             const float blk_sum = dot(x0, float4(float(c0.x), float(c0.y), float(c1.x), float(c1.y)))
                                 + dot(x1, float4(float(c2.x), float(c2.y), float(c3.x), float(c3.y)));
             acc = fma(d_scale, blk_sum, acc);
@@ -624,12 +626,12 @@ kernel void qwen4_hc_combine_rms_norm_mix_q8_0(
     acc = simd_sum(acc);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if ((sub_tid & 31u) == 0u) {
-        xn_sh[col_group * 2u + (sub_tid >> 5u)] = acc;
+        red[col_group * 2u + (sub_tid >> 5u)] = acc;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sub_tid == 0u && j < total_n) {
-        float total = xn_sh[col_group * 2u] + xn_sh[col_group * 2u + 1u];
+        float total = red[col_group * 2u] + red[col_group * 2u + 1u];
         if (j < args.n0 && args.silu_scale0 != 0.0f) {
             const float v = total * args.silu_scale0;
             total = v / (1.0f + exp(-v));

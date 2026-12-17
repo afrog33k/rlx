@@ -1100,9 +1100,10 @@ fn hc_combine_rms_norm_mix_matches_two_reshapes_and_cpu() {
                 eprintln!(
                     "hc_combine with_inject={with_inject} icb={icb_flag} out[{idx}]: max_abs={max_abs:.6e}"
                 );
+                let tol = if idx < 2 { 1e-4 } else { 5e-3 };
                 assert!(
-                    max_abs <= 1e-3,
-                    "hc_combine with_inject={with_inject} icb={icb_flag} out[{idx}] max_abs={max_abs}"
+                    max_abs <= tol,
+                    "hc_combine with_inject={with_inject} icb={icb_flag} out[{idx}] max_abs={max_abs} > {tol}"
                 );
             }
         }

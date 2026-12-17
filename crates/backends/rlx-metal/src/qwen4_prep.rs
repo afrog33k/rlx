@@ -135,8 +135,8 @@ impl Qwen4MetalKernelKind {
             Self::HcCollapseQ8_0 | Self::HcCollapseQ6K => {
                 QWEN4_HC_COLLAPSE_MAX_M * QWEN4_HC_COLLAPSE_K * 4
             }
-            // 8,192 * 4 = 32,768 bytes
-            Self::HcCombineRmsNormMixQ8_0 => 4 * 2048 * 4,
+            // 8,192 * 2 = 16,384 bytes
+            Self::HcCombineRmsNormMixQ8_0 => 4 * 2048 * 2,
         }
     }
 
