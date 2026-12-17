@@ -13,7 +13,7 @@
 #![cfg(target_os = "macos")]
 
 use rlx_cpu::op_registry::{CpuKernel, CpuTensorMut, CpuTensorRef, register_cpu_kernel};
-use rlx_ir::op::{Activation, MaskKind};
+use rlx_ir::op::{Activation, BinaryOp, MaskKind};
 use rlx_ir::quant::QuantScheme;
 use rlx_ir::{DType, Graph, Node, NodeId, Op, OpExtension, Shape, VjpContext, register_op};
 use rlx_metal::device::metal_device;
@@ -901,5 +901,256 @@ fn iq4_xs_mv_routed_nr1_and_q5k_mv_match_cpu() {
             .fold(0.0f32, f32::max);
         eprintln!("q5k_mv m=1 k={k} n={n}: max_abs={max_abs:.6e}");
         assert!(max_abs <= 1e-4, "q5k_mv max_abs={max_abs}");
+    }
+}
+
+#[test]
+fn hc_combine_rms_norm_mix_matches_two_reshapes_and_cpu() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+    let (hc, d, n0, n1) = (4usize, 2048usize, 256usize, 4usize);
+    let width = hc * d;
+
+    let res: Vec<f32> = (0..width).map(|i| ((i as f32) * 0.013).sin() * 0.5).collect();
+    let y: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.019).cos() * 0.4).collect();
+    let inj_raw: Vec<f32> = (0..hc).map(|i| -0.6 + (i as f32) * 0.4).collect();
+    let gamma: Vec<f32> = (0..width).map(|i| 0.8 + ((i % 37) as f32) * 0.01).collect();
+    let w0_row: Vec<f32> = (0..n0 * width)
+        .map(|i| ((i as f32) * 0.007).sin() * 0.2)
+        .collect();
+    let w1_row: Vec<f32> = (0..n1 * width)
+        .map(|i| ((i as f32) * 0.011).cos() * 0.2)
+        .collect();
+    let w0_packed = rlx_gguf::quantize(&w0_row, rlx_gguf::GgmlType::Q8_0).expect("q8 w0");
+    let w1_packed = rlx_gguf::quantize(&w1_row, rlx_gguf::GgmlType::Q8_0).expect("q8 w1");
+
+    for with_inject in [true, false] {
+        let mut g = Graph::new("hc_combine_two_reshapes");
+        let res_in = g.input("res", Shape::new(&[1, 1, hc, d], DType::F32));
+        let y_in = g.input("y", Shape::new(&[1, 1, d], DType::F32));
+        let inj_in = g.input("inj", Shape::new(&[1, hc], DType::F32));
+        let ones = g.param("ones", Shape::new(&[d], DType::F32));
+        let zb = g.param("zb", Shape::new(&[d], DType::F32));
+        let gamma_p = g.param("gamma", Shape::new(&[width], DType::F32));
+        let w0_p = g.param("w0", Shape::new(&[w0_packed.len()], DType::U8));
+        let w1_p = if with_inject {
+            Some(g.param("w1", Shape::new(&[w1_packed.len()], DType::U8)))
+        } else {
+            None
+        };
+
+        let inv_hc = g.add_node(
+            Op::Constant { data: 0.25f32.to_le_bytes().to_vec() },
+            vec![],
+            Shape::new(&[1], DType::F32),
+        );
+        let two = g.add_node(
+            Op::Constant { data: 2.0f32.to_le_bytes().to_vec() },
+            vec![],
+            Shape::new(&[1], DType::F32),
+        );
+        let scaled_inj = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![inj_in, inv_hc],
+            Shape::new(&[1, hc], DType::F32),
+        );
+        let sig_inj = g.add_node(
+            Op::Activation(Activation::Sigmoid),
+            vec![scaled_inj],
+            Shape::new(&[1, hc], DType::F32),
+        );
+        let inj_2sig = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![sig_inj, two],
+            Shape::new(&[1, hc], DType::F32),
+        );
+        let w_s = g.add_node(
+            Op::Reshape { new_shape: vec![1, 1, hc as i64, 1] },
+            vec![inj_2sig],
+            Shape::new(&[1, 1, hc, 1], DType::F32),
+        );
+        let y_s = g.add_node(
+            Op::Reshape { new_shape: vec![1, 1, 1, d as i64] },
+            vec![y_in],
+            Shape::new(&[1, 1, 1, d], DType::F32),
+        );
+        let placed = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![y_s, w_s],
+            Shape::new(&[1, 1, hc, d], DType::F32),
+        );
+        let combine_out = g.add_node(
+            Op::Binary(BinaryOp::Add),
+            vec![res_in, placed],
+            Shape::new(&[1, 1, hc, d], DType::F32),
+        );
+        // Double reshape: [1, 1, 4, 2048] -> [1, 8192] -> [1, 4, 2048] (exact hc.rs + common.rs IR)
+        let flat1 = g.add_node(
+            Op::Reshape { new_shape: vec![1, width as i64] },
+            vec![combine_out],
+            Shape::new(&[1, width], DType::F32),
+        );
+        let flat2 = g.add_node(
+            Op::Reshape { new_shape: vec![1, hc as i64, d as i64] },
+            vec![flat1],
+            Shape::new(&[1, hc, d], DType::F32),
+        );
+        let normed = g.add_node(
+            Op::RmsNorm { axis: -1, eps: 1e-6 },
+            vec![flat2, ones, zb],
+            Shape::new(&[1, hc, d], DType::F32),
+        );
+        let g_r = g.add_node(
+            Op::Reshape { new_shape: vec![hc as i64, d as i64] },
+            vec![gamma_p],
+            Shape::new(&[hc, d], DType::F32),
+        );
+        let scaled = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![normed, g_r],
+            Shape::new(&[1, hc, d], DType::F32),
+        );
+        let norm_out = g.add_node(
+            Op::Reshape { new_shape: vec![1, width as i64] },
+            vec![scaled],
+            Shape::new(&[1, width], DType::F32),
+        );
+        // Emit w1 BEFORE w0 so swap-to-out0 is also exercised.
+        let mut outs = Vec::new();
+        let o1_opt = w1_p.map(|p| {
+            g.add_node(
+                Op::DequantMatMul { scheme: QuantScheme::GgufQ8_0 },
+                vec![norm_out, p],
+                Shape::new(&[1, n1], DType::F32),
+            )
+        });
+        let lo_raw = g.add_node(
+            Op::DequantMatMul { scheme: QuantScheme::GgufQ8_0 },
+            vec![norm_out, w0_p],
+            Shape::new(&[1, n0], DType::F32),
+        );
+        let lo_scaled = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![lo_raw, inv_hc],
+            Shape::new(&[1, n0], DType::F32),
+        );
+        let out0 = g.add_node(
+            Op::Activation(Activation::Silu),
+            vec![lo_scaled],
+            Shape::new(&[1, n0], DType::F32),
+        );
+        outs.push(combine_out);
+        outs.push(norm_out);
+        outs.push(out0);
+        if let Some(o1) = o1_opt {
+            outs.push(o1);
+        }
+        g.set_outputs(outs);
+
+        let matches = rlx_metal::qwen4_prep::pure_ir_match_hc_combine_rms_norm_mix(&g);
+        assert_eq!(matches.len(), 1, "expected 1 match (with_inject={with_inject})");
+
+        let ones_v = vec![1.0f32; d];
+        let zb_v = vec![0.0f32; d];
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param("ones", &ones_v);
+        c_cpu.set_param("zb", &zb_v);
+        c_cpu.set_param("gamma", &gamma);
+        c_cpu.set_param_typed("w0", &w0_packed, DType::U8);
+        if with_inject {
+            c_cpu.set_param_typed("w1", &w1_packed, DType::U8);
+        }
+        let cpu = c_cpu.run(&[
+            ("res", res.as_slice()),
+            ("y", y.as_slice()),
+            ("inj", inj_raw.as_slice()),
+        ]);
+
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let mut c_metal = Session::new(Device::Metal).compile(g.clone());
+            c_metal.set_param("ones", &ones_v);
+            c_metal.set_param("zb", &zb_v);
+            c_metal.set_param("gamma", &gamma);
+            c_metal.set_param_typed("w0", &w0_packed, DType::U8);
+            if with_inject {
+                c_metal.set_param_typed("w1", &w1_packed, DType::U8);
+            }
+            let metal = c_metal.run(&[
+                ("res", res.as_slice()),
+                ("y", y.as_slice()),
+                ("inj", inj_raw.as_slice()),
+            ]);
+            assert_eq!(cpu.len(), metal.len());
+            for (idx, (cv, mv)) in cpu.iter().zip(&metal).enumerate() {
+                let max_abs = cv
+                    .iter()
+                    .zip(mv)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                eprintln!(
+                    "hc_combine with_inject={with_inject} icb={icb_flag} out[{idx}]: max_abs={max_abs:.6e}"
+                );
+                assert!(
+                    max_abs <= 1e-3,
+                    "hc_combine with_inject={with_inject} icb={icb_flag} out[{idx}] max_abs={max_abs}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sgemm_small_n_257_matches_cpu() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let (m, k, n) = (1usize, 2048usize, 257usize);
+    let x: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.017).cos()).collect();
+    let w: Vec<f32> = (0..k * n).map(|i| ((i as f32) * 0.011).sin() * 0.3).collect();
+
+    let mut g = Graph::new("sgemm_n257");
+    let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+    let x_act = g.add_node(
+        Op::Activation(Activation::Silu),
+        vec![x_in],
+        Shape::new(&[m, k], DType::F32),
+    );
+    let w_p = g.param("w", Shape::new(&[k, n], DType::F32));
+    let y = g.add_node(Op::MatMul, vec![x_act, w_p], Shape::new(&[m, n], DType::F32));
+    g.set_outputs(vec![y]);
+
+    let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+    c_cpu.set_param("w", &w);
+    let cpu = c_cpu.run(&[("x", x.as_slice())]).remove(0);
+
+    for icb_flag in ["0", "1"] {
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+        let mut c_metal = Session::new(Device::Metal).compile(g.clone());
+        c_metal.set_param("w", &w);
+        let metal = c_metal.run(&[("x", x.as_slice())]).remove(0);
+        let max_abs = cpu
+            .iter()
+            .zip(&metal)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("sgemm m=1 k=2048 n=257 icb={icb_flag}: max_abs={max_abs:.6e}");
+        assert!(max_abs <= 1e-4, "sgemm n=257 icb={icb_flag} max_abs={max_abs}");
     }
 }

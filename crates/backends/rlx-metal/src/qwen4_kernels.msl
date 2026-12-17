@@ -608,13 +608,15 @@ kernel void qwen4_hc_combine_rms_norm_mix_q8_0(
             const uint blk = e0 >> 5u;
             device const uchar* bp = w_base + w_row_base + ulong(blk) * 34ul;
             const float d_scale = q4m_read_f16(bp, 0u);
-            device const char* qs = (device const char*)(bp + 2u + (e0 & 31u));
-            threadgroup const float* xp = xn_sh + e0;
-            float blk_sum = 0.0f;
-            #pragma unroll
-            for (uint t = 0u; t < 8u; ++t) {
-                blk_sum = fma(xp[t], float(qs[t]), blk_sum);
-            }
+            const ushort4 q4 = *(device const ushort4*)(bp + 2u + (e0 & 31u));
+            const char2 c0 = as_type<char2>(q4.x);
+            const char2 c1 = as_type<char2>(q4.y);
+            const char2 c2 = as_type<char2>(q4.z);
+            const char2 c3 = as_type<char2>(q4.w);
+            const float4 x0 = *(threadgroup const float4*)(xn_sh + e0);
+            const float4 x1 = *(threadgroup const float4*)(xn_sh + e0 + 4u);
+            const float blk_sum = dot(x0, float4(float(c0.x), float(c0.y), float(c1.x), float(c1.y)))
+                                + dot(x1, float4(float(c2.x), float(c2.y), float(c3.x), float(c3.y)));
             acc = fma(d_scale, blk_sum, acc);
         }
     }

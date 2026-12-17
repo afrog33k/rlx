@@ -215,7 +215,7 @@ pub(crate) fn small_n_gemv(m: usize, n: usize) -> bool {
 
 pub(crate) fn small_n_rows_sgemm(m: usize, n: usize) -> bool {
     (1..=8).contains(&m)
-        && (64..=256).contains(&n)
+        && (64..=512).contains(&n)
         && rlx_ir::env::var("RLX_METAL_GEMV_SMALL_N").as_deref() != Some("0")
 }
 

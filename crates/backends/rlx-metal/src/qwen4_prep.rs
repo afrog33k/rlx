@@ -961,6 +961,36 @@ pub fn pure_ir_match_hc_collapse(graph: &Graph) -> Vec<HcCollapseMatch> {
     matches
 }
 
+fn match_silu_epilogue(
+    graph: &Graph,
+    outputs_set: &HashSet<NodeId>,
+    raw: NodeId,
+) -> Option<(NodeId, f32, NodeId)> {
+    let users = graph.users(raw);
+    if users.len() != 1 || outputs_set.contains(&raw) {
+        return None;
+    }
+    let mul_s = users[0];
+    let Op::Binary(BinaryOp::Mul) = &graph.node(mul_s).op else {
+        return None;
+    };
+    let (ma, mb) = (graph.node(mul_s).inputs[0], graph.node(mul_s).inputs[1]);
+    let sv = if ma == raw {
+        scalar_f32_constant(graph, mb)?
+    } else {
+        scalar_f32_constant(graph, ma)?
+    };
+    if sv == 0.0 || graph.users(mul_s).len() != 1 || outputs_set.contains(&mul_s) {
+        return None;
+    }
+    let silu_n = graph.users(mul_s)[0];
+    if matches!(&graph.node(silu_n).op, Op::Activation(Activation::Silu)) {
+        Some((silu_n, sv, mul_s))
+    } else {
+        None
+    }
+}
+
 /// Match pure-IR Qwen4 HC combine + grouped RMSNorm + Q8_0 low-rank mix projections.
 pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsNormMixMatch> {
     let mut matches = Vec::new();
@@ -991,9 +1021,8 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
         if leading != 1 {
             continue;
         }
-        internal.push(flat_id);
 
-        let combine_out = graph.node(flat_id).inputs[0];
+        let combine_out = strip_reshapes(graph, flat_id, &mut internal);
         let Op::Binary(BinaryOp::Add) = &graph.node(combine_out).op else {
             continue;
         };
@@ -1107,6 +1136,13 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
         if q8_projs.is_empty() || q8_projs.len() > 2 {
             continue;
         }
+        let silu0 = match_silu_epilogue(graph, &outputs_set, q8_projs[0].0);
+        let silu1 = q8_projs
+            .get(1)
+            .and_then(|p| match_silu_epilogue(graph, &outputs_set, p.0));
+        if silu0.is_none() && silu1.is_some() {
+            q8_projs.swap(0, 1);
+        }
         let (out0_raw, w0_q, n0) = q8_projs[0];
         let (out1, w1_q, n1) = if q8_projs.len() == 2 {
             (Some(q8_projs[1].0), Some(q8_projs[1].1), q8_projs[1].2)
@@ -1120,30 +1156,11 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
         // Check optional `silu(out0 * silu_scale0)` epilogue (`emit_hc_mix_with`).
         let mut out0 = out0_raw;
         let mut silu_scale0 = 0.0f32;
-        let out0_users = graph.users(out0_raw);
-        if out0_users.len() == 1 && !outputs_set.contains(&out0_raw) {
-            let mul_s = out0_users[0];
-            if let Op::Binary(BinaryOp::Mul) = &graph.node(mul_s).op {
-                let (ma, mb) = (graph.node(mul_s).inputs[0], graph.node(mul_s).inputs[1]);
-                let scale_opt = if ma == out0_raw {
-                    scalar_f32_constant(graph, mb)
-                } else {
-                    scalar_f32_constant(graph, ma)
-                };
-                if let Some(sv) = scale_opt
-                    && sv != 0.0
-                    && graph.users(mul_s).len() == 1
-                    && !outputs_set.contains(&mul_s)
-                {
-                    let silu_n = graph.users(mul_s)[0];
-                    if matches!(&graph.node(silu_n).op, Op::Activation(Activation::Silu)) {
-                        internal.push(out0_raw);
-                        internal.push(mul_s);
-                        out0 = silu_n;
-                        silu_scale0 = sv;
-                    }
-                }
-            }
+        if let Some((silu_n, sv, mul_s)) = match_silu_epilogue(graph, &outputs_set, out0_raw) {
+            internal.push(out0_raw);
+            internal.push(mul_s);
+            out0 = silu_n;
+            silu_scale0 = sv;
         }
 
         if !Qwen4MetalKernelKind::HcCombineRmsNormMixQ8_0.is_apple8_safe() {
