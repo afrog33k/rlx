@@ -2388,7 +2388,7 @@ pub(crate) fn sdpa_flash_partitions_tuned(
     // ~128 threadgroups fills the M4 Pro; past that the combine + redundant-Q
     // overhead outweighs the occupancy gain (measured P-sweep @4k ctx: P=8→13.0,
     // P=16→12.3, P=32→11.6 tok/s at 16 heads).
-    let target_tg = 128u32.max(tile_n.clamp(32, 1024));
+    let target_tg = if kv_seq >= 512 { 256u32 } else { 128u32 }.max(tile_n.clamp(32, 1024));
     let by_occupancy = target_tg.div_ceil(bh).max(1);
     // ≥64 keys/partition — measured sweet spot for m=1 decode (M4 Pro): at ~256
     // ctx, P=4 (64 keys/part) beats P=8 (32/part → combine overhead ≈ base
@@ -3231,19 +3231,33 @@ pub(crate) fn encode_sdpa(
             enc.dispatch_thread_groups(grid, tg);
         } else if use_prefill_fa2 {
             // 32 query rows (4 simdgroups x 8) per threadgroup; FA3 at 64
-            // rows uses 8 simdgroups.
-            let rows = if use_prefill_fa3 { fa3_rows } else { 32 };
-            let grid = crate::mtl::MTLSize {
-                width: seq.div_ceil(rows) as u64,
-                height: heads as u64,
-                depth: batch as u64,
-            };
-            let tg = crate::mtl::MTLSize {
-                width: (rows * 4) as u64,
-                height: 1,
-                depth: 1,
-            };
-            enc.dispatch_thread_groups(grid, tg);
+            // rows uses 8 simdgroups; head_dim=256 uses 16 query rows (2x2 warp split, 128 threads).
+            if head_dim == 256 {
+                let grid = crate::mtl::MTLSize {
+                    width: seq.div_ceil(16) as u64,
+                    height: heads as u64,
+                    depth: batch as u64,
+                };
+                let tg = crate::mtl::MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                };
+                enc.dispatch_thread_groups(grid, tg);
+            } else {
+                let rows = if use_prefill_fa3 { fa3_rows } else { 32 };
+                let grid = crate::mtl::MTLSize {
+                    width: seq.div_ceil(rows) as u64,
+                    height: heads as u64,
+                    depth: batch as u64,
+                };
+                let tg = crate::mtl::MTLSize {
+                    width: (rows * 4) as u64,
+                    height: 1,
+                    depth: 1,
+                };
+                enc.dispatch_thread_groups(grid, tg);
+            }
         } else if use_prefill_fa {
             // Br=8 query rows per threadgroup; grid = (q_tiles, heads, batch).
             // Scalar variant: 128 threads to stage the K/V tiles. MMA variant:
@@ -9103,6 +9117,44 @@ pub(crate) fn encode_moe_grouped_mm(
             scale.is_none(),
             "{scheme:?} grouped MoE GEMM does not support outer scale"
         );
+        if moe_steel() {
+            let pipe = match scheme {
+                Q::GgufIQ4XS => &k.iq4_xs_mm_grouped_steel_f16,
+                Q::GgufQ4K => &k.q4k_mm_grouped_steel_f16,
+                _ => unreachable!(),
+            };
+            enc.set_compute_pipeline_state(pipe);
+            enc.set_buffer(0, Some(buffer), 0);
+            set64(1, input as u64);
+            set64(2, w_q as u64);
+            set64(3, dst as u64);
+            set32(4, m);
+            set32(5, k_dim);
+            set32(6, n);
+            set64(7, slab);
+            set32(8, 0);
+            set32(9, num_experts);
+            enc.set_buffer(10, Some(w_buffer), 0);
+            enc.set_buffer(11, Some(route), 0);
+            enc.set_buffer(12, Some(s_buf), 0);
+            set64(13, s_off as u64);
+            set32(14, tile32_at as usize);
+            set32(15, offsets_at as usize);
+            set32(16, cursors_at as usize);
+            set32(17, sorted_at as usize);
+            set32(18, 1);
+            set32(19, 0);
+            let max_tiles = (m as u64).div_ceil(32) + num_experts as u64 + 1;
+            enc.dispatch_thread_groups(
+                crate::mtl::MTLSize {
+                    width: (n as u64).div_ceil(64),
+                    height: max_tiles,
+                    depth: 1,
+                },
+                crate::mtl::MTLSize { width: 128, height: 1, depth: 1 },
+            );
+            return;
+        }
         let pipe = match scheme {
             Q::GgufIQ4XS => &k.iq4_xs_mm_grouped_f32_sg,
             Q::GgufQ4K => &k.q4k_mm_grouped_f32_sg,
@@ -9378,6 +9430,8 @@ pub(crate) fn encode_moe_grouped_steel(
     let pipe = match scheme {
         Q::GgufQ8_0 => &k.q8_0_mm_grouped_steel_f16,
         Q::GgufNVFP4 => &k.nvfp4_mm_grouped_steel_f16,
+        Q::GgufIQ4XS => &k.iq4_xs_mm_grouped_steel_f16,
+        Q::GgufQ4K => &k.q4k_mm_grouped_steel_f16,
         _ => unreachable!("grouped MoE steel scheme guard"),
     };
     let set32 = |i: u64, v: usize| {

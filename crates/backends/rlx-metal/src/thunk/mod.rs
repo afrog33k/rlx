@@ -4958,7 +4958,12 @@ pub(crate) fn fuse_moe_steel(thunks: &mut [Thunk], values: &SlotValues) {
 
         // Check for `rlx.metal.moe_swiglu` + `w2` (`DequantGroupedMatMulGguf`) right after `w13`.
         let mut fused_pair = false;
-        if w13_n.is_multiple_of(2) {
+        if w13_n.is_multiple_of(2)
+            && matches!(
+                w13_scheme,
+                rlx_ir::quant::QuantScheme::GgufQ8_0 | rlx_ir::quant::QuantScheme::GgufNVFP4
+            )
+        {
             let inter = w13_n / 2;
             if let Some(sw_idx) = (i + 1..len).find(|&j| !matches!(thunks[j], Thunk::Nop)) {
                 let sw_match = if let Thunk::CustomGpuOp {

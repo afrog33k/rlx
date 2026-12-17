@@ -1,0 +1,685 @@
+// RLX — versatile ML compiler + runtime.
+// Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Parity tests for T-3213 Wave 3 Metal kernels:
+//! - Native Metal GPU + ICB `llada2.group_limited_gate`
+//! - Dense `Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS` Steel F16 GEMM (`RLX_METAL_STEEL_GEMM=1`, non-ICB and ICB)
+//! - Grouped MoE `IQ4_XS`/`Q4_K` Steel F16 GEMM (`RLX_METAL_MOE_STEEL=1`, E=16 & E=256, non-ICB and ICB)
+//! - `sdpa_decode_m1_partial_hd_256` (`kv_seq=1921`, `mask_kind=2` 80% masked padding)
+//! - `sdpa_prefill_fa2_d256` (`BQ=16`, `seq_q=113`, `seq_k=2033`, causal & 80%-masked bias)
+//! - `q4k_mv_routed_f32_sg` half-warp split (`k_dim=512` / `nb=2`) and full-warp (`k_dim=2048` / `nb=8`)
+
+#![cfg(target_os = "macos")]
+
+use rlx_cpu::op_registry::{CpuKernel, CpuTensorMut, CpuTensorRef, register_cpu_kernel};
+use rlx_ir::op::{Activation, MaskKind};
+use rlx_ir::quant::QuantScheme;
+use rlx_ir::{DType, Graph, Node, NodeId, Op, OpExtension, Shape, VjpContext, register_op};
+use rlx_metal::device::metal_device;
+use rlx_metal::icb;
+use rlx_metal::llada2_gate::OP_NAME as GATE_OP_NAME;
+use rlx_metal::op_registry::lookup_metal_gpu_kernel;
+use rlx_metal::thunk::Thunk;
+use rlx_runtime::{Device, Session};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_env() -> MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn icb_weight_tag_dummy() -> usize {
+    1usize << 63
+}
+
+fn register_gate_for_test() {
+    struct GateIr;
+    impl OpExtension for GateIr {
+        fn name(&self) -> &str {
+            GATE_OP_NAME
+        }
+        fn num_inputs(&self) -> usize {
+            2
+        }
+        fn infer_shape(&self, inputs: &[&Shape], attrs: &[u8]) -> Shape {
+            let rows = inputs[0].dim(0).unwrap_static();
+            let top_k = if attrs.len() >= 12 {
+                u32::from_le_bytes(attrs[8..12].try_into().unwrap()) as usize
+            } else {
+                8
+            };
+            Shape::new(&[rows, top_k * 2], DType::F32)
+        }
+        fn vjp(&self, _node: &Node, _ctx: &mut VjpContext) -> Vec<(usize, NodeId)> {
+            vec![]
+        }
+    }
+
+    struct GateCpu;
+    impl CpuKernel for GateCpu {
+        fn name(&self) -> &str {
+            GATE_OP_NAME
+        }
+        fn execute(
+            &self,
+            inputs: &[CpuTensorRef<'_>],
+            output: CpuTensorMut<'_>,
+            attrs: &[u8],
+        ) -> Result<(), String> {
+            let sig = inputs[0].expect_f32("sig")?;
+            let route = inputs[1].expect_f32("route")?;
+            let out = output.expect_f32_mut("out")?;
+            rlx_cpu::llada2_gate::execute_gate_f32(sig, route, out, attrs)
+        }
+    }
+
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        register_op(Arc::new(GateIr));
+        register_cpu_kernel(Arc::new(GateCpu));
+        rlx_metal::llada2_gate::register();
+    });
+}
+
+fn gate_attrs(
+    n_group: u32,
+    topk_group: u32,
+    top_k: u32,
+    routed_scaling: f32,
+    num_experts: u32,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(20);
+    out.extend_from_slice(&n_group.to_le_bytes());
+    out.extend_from_slice(&topk_group.to_le_bytes());
+    out.extend_from_slice(&top_k.to_le_bytes());
+    out.extend_from_slice(&routed_scaling.to_le_bytes());
+    out.extend_from_slice(&num_experts.to_le_bytes());
+    out
+}
+
+#[test]
+fn llada2_group_limited_gate_gpu_and_icb_match_cpu() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+    register_gate_for_test();
+
+    for (rows, num_experts, n_group, topk_group, top_k, scaling) in [
+        (1usize, 256u32, 1u32, 1u32, 8u32, 1.0f32),
+        (128usize, 256u32, 8u32, 4u32, 8u32, 2.5f32),
+    ] {
+        let e = num_experts as usize;
+        let mut sig = vec![0.0f32; rows * e];
+        let mut route = vec![0.0f32; rows * e];
+        for r in 0..rows {
+            for i in 0..e {
+                let base = ((r * 37 + i * 13) % 97) as f32 * 0.01;
+                sig[r * e + i] = base + 0.05;
+                // Deliberate exact ties on even expert indices in rows % 2 == 0.
+                route[r * e + i] = if r % 2 == 0 && i % 16 == 0 {
+                    0.75
+                } else {
+                    base
+                };
+            }
+        }
+        let attrs = gate_attrs(n_group, topk_group, top_k, scaling, num_experts);
+
+        let mut cpu_ref = vec![0.0f32; rows * top_k as usize * 2];
+        rlx_cpu::llada2_gate::execute_gate_f32(&sig, &route, &mut cpu_ref, &attrs)
+            .expect("cpu gate");
+
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let mut g2 = Graph::new("llada2_gate_direct");
+            let s2 = g2.input("sig", Shape::new(&[rows, e], DType::F32));
+            let r2 = g2.input("route", Shape::new(&[rows, e], DType::F32));
+            let y = g2.add_node(
+                Op::Custom {
+                    name: GATE_OP_NAME.to_string(),
+                    num_inputs: 2,
+                    attrs: attrs.clone(),
+                },
+                vec![s2, r2],
+                Shape::new(&[rows, top_k as usize * 2], DType::F32),
+            );
+            g2.set_outputs(vec![y]);
+
+            let metal = Session::new(Device::Metal)
+                .compile(g2)
+                .run(&[("sig", &sig), ("route", &route)])
+                .remove(0);
+
+            for r in 0..rows {
+                let row_off = r * top_k as usize * 2;
+                for k_idx in 0..top_k as usize {
+                    assert_eq!(
+                        metal[row_off + k_idx],
+                        cpu_ref[row_off + k_idx],
+                        "gate index mismatch row={r} k={k_idx} icb={icb_flag}"
+                    );
+                    let dw = (metal[row_off + top_k as usize + k_idx]
+                        - cpu_ref[row_off + top_k as usize + k_idx])
+                        .abs();
+                    assert!(
+                        dw < 1e-6,
+                        "gate weight mismatch row={r} k={k_idx} icb={icb_flag}: dw={dw}"
+                    );
+                }
+            }
+        }
+
+        // Explicitly assert ICB records [Activation, CustomGpuOp("llada2.group_limited_gate")] into 1 segment.
+        let dev = metal_device().expect("Metal device");
+        let arena = dev
+            .device
+            .new_buffer(256 * 1024, rlx_metal::mtl::MTLResourceOptions::StorageModeShared);
+        let kernel = lookup_metal_gpu_kernel(GATE_OP_NAME).expect("GPU llada2_gate kernel");
+        assert!(kernel.supports_icb());
+        let act = Thunk::ActivationInPlace {
+            data: 0,
+            len: (rows * e) as u32,
+            act: Activation::Silu,
+            dt: rlx_metal::thunk::HalfFlag::F32,
+        };
+        let gate_thunk = Thunk::CustomGpuOp {
+            kernel,
+            inputs: vec![
+                (0, (rows * e) as u32, Shape::new(&[rows, e], DType::F32)),
+                (
+                    rows * e * 4,
+                    (rows * e) as u32,
+                    Shape::new(&[rows, e], DType::F32),
+                ),
+            ],
+            output: (
+                rows * e * 8,
+                (rows * top_k as usize * 2) as u32,
+                Shape::new(&[rows, top_k as usize * 2], DType::F32),
+            ),
+            attrs,
+        };
+        let segs = icb::compile_segments(&[act, gate_thunk], &arena, Some(&arena), &dev.device);
+        assert_eq!(segs.len(), 1, "llada2_gate must record inside 1 ICB segment");
+        assert_eq!(segs[0].segment.command_count, 2);
+    }
+}
+
+#[test]
+fn kquant_steel_f16_dense_and_icb_match_cpu() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _steel = rlx_ir::env::scoped("RLX_METAL_STEEL_GEMM", "1");
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+
+    let k = 512usize;
+    for (m, n) in [(64usize, 256usize), (129usize, 192usize)] {
+        let w_row: Vec<f32> = (0..n * k)
+            .map(|i| ((i as f32) * 0.011).sin() * 0.45)
+            .collect();
+        let x: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.017).cos()).collect();
+
+        for (scheme, ggml, label) in [
+            (QuantScheme::GgufQ4K, rlx_gguf::GgmlType::Q4K, "Q4K"),
+            (QuantScheme::GgufQ5K, rlx_gguf::GgmlType::Q5K, "Q5K"),
+            (QuantScheme::GgufQ6K, rlx_gguf::GgmlType::Q6K, "Q6K"),
+            (QuantScheme::GgufIQ4XS, rlx_gguf::GgmlType::IQ4XS, "IQ4XS"),
+        ] {
+            let packed = rlx_gguf::quantize(&w_row, ggml).expect("quantize");
+            for icb_flag in ["0", "1"] {
+                let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+                let mut g = Graph::new("kquant_steel_dense");
+                let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+                let x_act = g.add_node(
+                    Op::Activation(Activation::Silu),
+                    vec![x_in],
+                    Shape::new(&[m, k], DType::F32),
+                );
+                let w = g.param("w", Shape::new(&[packed.len()], DType::U8));
+                let y = g.add_node(
+                    Op::DequantMatMul { scheme },
+                    vec![x_act, w],
+                    Shape::new(&[m, n], DType::F32),
+                );
+                g.set_outputs(vec![y]);
+
+                let mut c_metal = Session::new(Device::Metal).compile(g.clone());
+                c_metal.set_param_typed("w", &packed, DType::U8);
+                let metal = c_metal.run(&[("x", x.as_slice())]).remove(0);
+
+                let mut c_cpu = Session::new(Device::Cpu).compile(g);
+                c_cpu.set_param_typed("w", &packed, DType::U8);
+                let cpu = c_cpu.run(&[("x", x.as_slice())]).remove(0);
+
+                let peak = cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let tol = 3e-3 * (1.0 + peak);
+                let max_abs = cpu
+                    .iter()
+                    .zip(&metal)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                eprintln!(
+                    "kquant_steel_f16 {label} m={m} n={n} icb={icb_flag}: peak={peak:.4} max_abs={max_abs:.6e} tol={tol:.6e}"
+                );
+                assert!(
+                    max_abs <= tol,
+                    "kquant_steel_f16 {label} m={m} n={n} icb={icb_flag} max_abs={max_abs} > tol={tol}"
+                );
+            }
+        }
+    }
+
+    // Confirm ICB compilation uses 1 segment when RLX_METAL_STEEL_GEMM=1.
+    let dev = metal_device().expect("Metal device");
+    let arena = dev
+        .device
+        .new_buffer(64 * 1024, rlx_metal::mtl::MTLResourceOptions::StorageModeShared);
+    for scheme in [
+        QuantScheme::GgufQ4K,
+        QuantScheme::GgufQ5K,
+        QuantScheme::GgufQ6K,
+        QuantScheme::GgufIQ4XS,
+    ] {
+        let act = Thunk::ActivationInPlace {
+            data: 0,
+            len: 64 * k as u32,
+            act: Activation::Silu,
+            dt: rlx_metal::thunk::HalfFlag::F32,
+        };
+        let mm = Thunk::DequantMatMulGguf {
+            x: 0,
+            w_q: icb_weight_tag_dummy(),
+            dst: 4096,
+            m: 64,
+            k: k as u32,
+            n: 256,
+            scheme,
+            x_f16: false,
+            dst_f16: false,
+        };
+        let segs = icb::compile_segments(&[act, mm], &arena, Some(&arena), &dev.device);
+        assert_eq!(segs.len(), 1, "steel {scheme:?} must compile into 1 segment");
+        assert_eq!(segs[0].segment.command_count, 2);
+    }
+}
+
+#[test]
+fn kquant_grouped_steel_f16_moe_and_icb_match_cpu() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _moe = rlx_ir::env::scoped("RLX_METAL_MOE_GEMM", "1");
+    let _moe_steel = rlx_ir::env::scoped("RLX_METAL_MOE_STEEL", "1");
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+
+    for (experts, m, k, n) in [(16usize, 64usize, 512usize, 256usize), (256usize, 256usize, 512usize, 256usize)] {
+        let w_row: Vec<f32> = (0..experts * k * n)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.4)
+            .collect();
+        let x: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.017).sin()).collect();
+        let idx: Vec<f32> = (0..m)
+            .map(|r| {
+                if r + 1 == m {
+                    (experts + 5) as f32
+                } else {
+                    ((r * 7) % experts) as f32
+                }
+            })
+            .collect();
+        let idx_cpu: Vec<f32> = idx
+            .iter()
+            .map(|&v| if (v as usize) >= experts { 0.0 } else { v })
+            .collect();
+
+        for (scheme, ggml, label) in [
+            (QuantScheme::GgufIQ4XS, rlx_gguf::GgmlType::IQ4XS, "IQ4XS"),
+            (QuantScheme::GgufQ4K, rlx_gguf::GgmlType::Q4K, "Q4K"),
+        ] {
+            let mut packed = Vec::new();
+            for e in 0..experts {
+                let slab = &w_row[e * k * n..(e + 1) * k * n];
+                packed.extend(rlx_gguf::quantize(slab, ggml).expect("quantize"));
+            }
+
+            for icb_flag in ["0", "1"] {
+                let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+                let mut g = Graph::new("kquant_grouped_steel");
+                let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+                let x_act = g.add_node(
+                    Op::Activation(Activation::Silu),
+                    vec![x_in],
+                    Shape::new(&[m, k], DType::F32),
+                );
+                let w = g.param("w", Shape::new(&[packed.len()], DType::U8));
+                let e_in = g.input("e", Shape::new(&[m], DType::F32));
+                let y = g.add_node(
+                    Op::DequantGroupedMatMul { scheme },
+                    vec![x_act, w, e_in],
+                    Shape::new(&[m, n], DType::F32),
+                );
+                g.set_outputs(vec![y]);
+
+                let mut c_metal = Session::new(Device::Metal).compile(g.clone());
+                c_metal.set_param_typed("w", &packed, DType::U8);
+                let metal = c_metal
+                    .run(&[("x", x.as_slice()), ("e", idx.as_slice())])
+                    .remove(0);
+
+                let mut c_cpu = Session::new(Device::Cpu).compile(g);
+                c_cpu.set_param_typed("w", &packed, DType::U8);
+                let cpu = c_cpu
+                    .run(&[("x", x.as_slice()), ("e", idx_cpu.as_slice())])
+                    .remove(0);
+
+                let valid_rows = m - 1;
+                let peak = cpu[..valid_rows * n]
+                    .iter()
+                    .map(|v| v.abs())
+                    .fold(0.0f32, f32::max);
+                let tol = 3e-3 * (1.0 + peak);
+                let max_abs = cpu[..valid_rows * n]
+                    .iter()
+                    .zip(&metal[..valid_rows * n])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                eprintln!(
+                    "grouped_steel {label} E={experts} m={m} icb={icb_flag}: peak={peak:.4} max_abs={max_abs:.6e} tol={tol:.6e}"
+                );
+                assert!(
+                    max_abs <= tol,
+                    "grouped_steel {label} E={experts} m={m} icb={icb_flag} max_abs={max_abs} > tol={tol}"
+                );
+                let tail_max = metal[(m - 1) * n..m * n]
+                    .iter()
+                    .map(|v| v.abs())
+                    .fold(0.0f32, f32::max);
+                assert_eq!(tail_max, 0.0, "out-of-range expert tail non-zero");
+            }
+
+            let dev = metal_device().expect("Metal device");
+            let arena = dev
+                .device
+                .new_buffer(64 * 1024, rlx_metal::mtl::MTLResourceOptions::StorageModeShared);
+            let act = Thunk::ActivationInPlace {
+                data: 0,
+                len: (m * k) as u32,
+                act: Activation::Silu,
+                dt: rlx_metal::thunk::HalfFlag::F32,
+            };
+            let moe = Thunk::DequantGroupedMatMulGguf {
+                input: 0,
+                w_q: icb_weight_tag_dummy(),
+                expert_idx: 2048,
+                dst: 4096,
+                m: m as u32,
+                k_dim: k as u32,
+                n: n as u32,
+                num_experts: experts as u32,
+                scheme,
+                scale: None,
+            };
+            let segs = icb::compile_segments(&[act, moe], &arena, Some(&arena), &dev.device);
+            assert_eq!(segs.len(), 1);
+            assert_eq!(segs[0].segment.command_count, 4);
+        }
+    }
+}
+
+#[test]
+fn sdpa_decode_m1_partial_hd_256_mask2_padding_matches_cpu() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let (b, heads, kv_heads, hd) = (1usize, 16usize, 2usize, 256usize);
+    let (sq, sk) = (1usize, 1921usize);
+    let q: Vec<f32> = (0..b * sq * heads * hd)
+        .map(|i| ((i as f32) * 0.013).sin() * 0.35)
+        .collect();
+    let k: Vec<f32> = (0..b * sk * kv_heads * hd)
+        .map(|i| ((i as f32) * 0.019).cos() * 0.35)
+        .collect();
+    let v: Vec<f32> = (0..b * sk * kv_heads * hd)
+        .map(|i| ((i as f32) * 0.023).sin() * 0.45)
+        .collect();
+    // 80% masked padding (live on ~20% + always tail slot sk - 1).
+    let mask: Vec<f32> = (0..sk)
+        .map(|ki| if ki + 1 == sk || ki % 5 == 0 { 1.0 } else { 0.0 })
+        .collect();
+
+    let mut g = Graph::new("sdpa_decode_m1_hd256_mask2");
+    let qn = g.input("q", Shape::new(&[b, sq, heads * hd], DType::F32));
+    let kn = g.input("k", Shape::new(&[b, sk, kv_heads * hd], DType::F32));
+    let vn = g.input("v", Shape::new(&[b, sk, kv_heads * hd], DType::F32));
+    let mn = g.input("m", Shape::new(&[b, sk], DType::F32));
+    let out = g.add_node(
+        Op::Attention {
+            num_heads: heads,
+            head_dim: hd,
+            v_head_dim: None,
+            mask_kind: MaskKind::Custom,
+            score_scale: None,
+            attn_logit_softcap: None,
+        },
+        vec![qn, kn, vn, mn],
+        Shape::new(&[b, sq, heads * hd], DType::F32),
+    );
+    g.set_outputs(vec![out]);
+
+    let metal = Session::new(Device::Metal)
+        .compile(g.clone())
+        .run(&[("q", &q), ("k", &k), ("v", &v), ("m", &mask)])
+        .remove(0);
+    let cpu = Session::new(Device::Cpu)
+        .compile(g)
+        .run(&[("q", &q), ("k", &k), ("v", &v), ("m", &mask)])
+        .remove(0);
+
+    let max_abs = cpu
+        .iter()
+        .zip(&metal)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    eprintln!("sdpa_decode_m1_partial_hd_256 kv_seq=1921 mask2 max_abs={max_abs:.6e}");
+    assert!(max_abs <= 1e-4, "decode hd256 mask2 max_abs={max_abs}");
+}
+
+#[test]
+fn sdpa_prefill_fa2_d256_causal_and_masked_bias_match_cpu() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _fa2 = rlx_ir::env::scoped("RLX_METAL_PREFILL_FA2", "1");
+    let (b, heads, kv_heads, hd) = (1usize, 16usize, 2usize, 256usize);
+    let (sq, sk) = (113usize, 2033usize);
+    let q: Vec<f32> = (0..b * sq * heads * hd)
+        .map(|i| ((i as f32) * 0.013).sin() * 0.35)
+        .collect();
+    let k: Vec<f32> = (0..b * sk * kv_heads * hd)
+        .map(|i| ((i as f32) * 0.019).cos() * 0.35)
+        .collect();
+    let v: Vec<f32> = (0..b * sk * kv_heads * hd)
+        .map(|i| ((i as f32) * 0.023).sin() * 0.45)
+        .collect();
+
+    // 1. Causal mask
+    {
+        let mut g = Graph::new("sdpa_fa2_d256_causal_2033");
+        let qn = g.input("q", Shape::new(&[b, sq, heads * hd], DType::F32));
+        let kn = g.input("k", Shape::new(&[b, sk, kv_heads * hd], DType::F32));
+        let vn = g.input("v", Shape::new(&[b, sk, kv_heads * hd], DType::F32));
+        let out = g.add_node(
+            Op::Attention {
+                num_heads: heads,
+                head_dim: hd,
+                v_head_dim: None,
+                mask_kind: MaskKind::Causal,
+                score_scale: None,
+                attn_logit_softcap: None,
+            },
+            vec![qn, kn, vn],
+            Shape::new(&[b, sq, heads * hd], DType::F32),
+        );
+        g.set_outputs(vec![out]);
+        let metal = Session::new(Device::Metal)
+            .compile(g.clone())
+            .run(&[("q", &q), ("k", &k), ("v", &v)])
+            .remove(0);
+        let cpu = Session::new(Device::Cpu)
+            .compile(g)
+            .run(&[("q", &q), ("k", &k), ("v", &v)])
+            .remove(0);
+        let max_abs = cpu
+            .iter()
+            .zip(&metal)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("sdpa_prefill_fa2_d256 causal sq=113 sk=2033 max_abs={max_abs:.6e}");
+        assert!(max_abs <= 5e-3, "fa2_d256 causal max_abs={max_abs}");
+    }
+
+    // 2. Cached bias mask with >80% all-masked 16x16 tiles.
+    {
+        let mut mask = vec![-1e9f32; b * heads * sq * sk];
+        for hi in 0..heads {
+            for qi in 0..sq {
+                // Only keys inside [1600 .. 1984) are live; ~81% of K-tiles are completely masked!
+                for ki in 1600..=(1680 + (qi * 2)).min(sk - 1) {
+                    mask[(hi * sq + qi) * sk + ki] = 0.0;
+                }
+            }
+        }
+        let mut g = Graph::new("sdpa_fa2_d256_bias_2033");
+        let qn = g.input("q", Shape::new(&[b, sq, heads * hd], DType::F32));
+        let kn = g.input("k", Shape::new(&[b, sk, kv_heads * hd], DType::F32));
+        let vn = g.input("v", Shape::new(&[b, sk, kv_heads * hd], DType::F32));
+        let mn = g.input("m", Shape::new(&[b, heads, sq, sk], DType::F32));
+        let out = g.add_node(
+            Op::Attention {
+                num_heads: heads,
+                head_dim: hd,
+                v_head_dim: None,
+                mask_kind: MaskKind::Bias,
+                score_scale: None,
+                attn_logit_softcap: None,
+            },
+            vec![qn, kn, vn, mn],
+            Shape::new(&[b, sq, heads * hd], DType::F32),
+        );
+        g.set_outputs(vec![out]);
+        let metal = Session::new(Device::Metal)
+            .compile(g.clone())
+            .run(&[("q", &q), ("k", &k), ("v", &v), ("m", &mask)])
+            .remove(0);
+        let cpu = Session::new(Device::Cpu)
+            .compile(g)
+            .run(&[("q", &q), ("k", &k), ("v", &v), ("m", &mask)])
+            .remove(0);
+        let max_abs = cpu
+            .iter()
+            .zip(&metal)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("sdpa_prefill_fa2_d256 bias sq=113 sk=2033 max_abs={max_abs:.6e}");
+        assert!(max_abs <= 5e-3, "fa2_d256 bias max_abs={max_abs}");
+    }
+}
+
+#[test]
+fn q4k_mv_routed_nb2_and_nb8_match_cpu() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _moe = rlx_ir::env::scoped("RLX_METAL_MOE_GEMM", "0");
+    let experts = 16usize;
+    let m = 4usize;
+    let n = 256usize;
+    for k in [512usize, 2048usize] {
+        let w_row: Vec<f32> = (0..experts * k * n)
+            .map(|i| ((i as f32) * 0.011).sin() * 0.5)
+            .collect();
+        let mut packed = Vec::new();
+        for e in 0..experts {
+            let slab = &w_row[e * k * n..(e + 1) * k * n];
+            packed.extend(rlx_gguf::quantize(slab, rlx_gguf::GgmlType::Q4K).expect("quantize q4k"));
+        }
+        let x: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.017).cos()).collect();
+        let idx: Vec<f32> = (0..m).map(|r| ((r * 3 + 1) % experts) as f32).collect();
+
+        let mut g = Graph::new("q4k_mv_routed_nb_check");
+        let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+        let w = g.param("w", Shape::new(&[packed.len()], DType::U8));
+        let e_in = g.input("e", Shape::new(&[m], DType::F32));
+        let y = g.add_node(
+            Op::DequantGroupedMatMul {
+                scheme: QuantScheme::GgufQ4K,
+            },
+            vec![x_in, w, e_in],
+            Shape::new(&[m, n], DType::F32),
+        );
+        g.set_outputs(vec![y]);
+
+        let mut c_metal = Session::new(Device::Metal).compile(g.clone());
+        c_metal.set_param_typed("w", &packed, DType::U8);
+        let metal = c_metal
+            .run(&[("x", x.as_slice()), ("e", idx.as_slice())])
+            .remove(0);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g);
+        c_cpu.set_param_typed("w", &packed, DType::U8);
+        let cpu = c_cpu
+            .run(&[("x", x.as_slice()), ("e", idx.as_slice())])
+            .remove(0);
+
+        let max_abs = cpu
+            .iter()
+            .zip(&metal)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("q4k_mv_routed k={k}: max_abs={max_abs:.6e}");
+        assert!(max_abs <= 1e-4, "q4k_mv_routed k={k} max_abs={max_abs}");
+    }
+}

@@ -3289,18 +3289,31 @@ fn encode_thunk_into_icb(
                         MTLSize { width: 128, height: 1, depth: 1 },
                     ),
                     Q::GgufQ4K | Q::GgufQ5K | Q::GgufQ6K | Q::GgufIQ4XS => (
-                        match scheme {
-                            Q::GgufQ4K => kk.q4k_mm_f32_sg.icb(),
-                            Q::GgufQ5K => kk.q5k_mm_f32_sg.icb(),
-                            Q::GgufQ6K => kk.q6k_mm_f32_sg.icb(),
-                            _ => kk.iq4_xs_mm_f32_sg.icb(),
+                        if steel {
+                            match scheme {
+                                Q::GgufQ4K => kk.q4k_mm_steel_f16.icb(),
+                                Q::GgufQ5K => kk.q5k_mm_steel_f16.icb(),
+                                Q::GgufQ6K => kk.q6k_mm_steel_f16.icb(),
+                                _ => kk.iq4_xs_mm_steel_f16.icb(),
+                            }
+                        } else {
+                            match scheme {
+                                Q::GgufQ4K => kk.q4k_mm_f32_sg.icb(),
+                                Q::GgufQ5K => kk.q5k_mm_f32_sg.icb(),
+                                Q::GgufQ6K => kk.q6k_mm_f32_sg.icb(),
+                                _ => kk.iq4_xs_mm_f32_sg.icb(),
+                            }
                         },
                         MTLSize {
                             width: (*m as u64).div_ceil(64),
                             height: (*n as u64).div_ceil(64),
                             depth: 1,
                         },
-                        MTLSize { width: 256, height: 1, depth: 1 },
+                        MTLSize {
+                            width: if steel { 128 } else { 256 },
+                            height: 1,
+                            depth: 1,
+                        },
                     ),
                     Q::GgufBF16 => (
                         kk.bf16_mm_f32_sg.icb(),
@@ -3626,7 +3639,45 @@ fn encode_thunk_into_icb(
                     cb_off + 2 * CONSTANTS_BYTES_PER_CMD,
                 );
                 c2.set_barrier();
-                if matches!(
+                if crate::backend::encode::ops::moe_steel() {
+                    let pipe = match scheme {
+                        rlx_ir::quant::QuantScheme::GgufQ8_0 => kk.q8_0_mm_grouped_steel_f16.icb(),
+                        rlx_ir::quant::QuantScheme::GgufNVFP4 => kk.nvfp4_mm_grouped_steel_f16.icb(),
+                        rlx_ir::quant::QuantScheme::GgufIQ4XS => {
+                            kk.iq4_xs_mm_grouped_steel_f16.icb()
+                        }
+                        _ => kk.q4k_mm_grouped_steel_f16.icb(),
+                    };
+                    c2.set_compute_pipeline_state(pipe);
+                    c2.set_kernel_buffer(0, Some(&**arena), 0);
+                    put(c2, o2, 1, &u64b(*input as u64));
+                    put(c2, o2, 2, &u64b(w_raw as u64));
+                    put(c2, o2, 3, &u64b(*dst as u64));
+                    put(c2, o2, 4, &u32b(*m));
+                    put(c2, o2, 5, &u32b(*k_dim));
+                    put(c2, o2, 6, &u32b(*n));
+                    put(c2, o2, 7, &u64b(slab));
+                    put(c2, o2, 8, &u32b(u32::from(scale.is_some())));
+                    put(c2, o2, 9, &u32b(*num_experts));
+                    c2.set_kernel_buffer(10, Some(&**w_buf), 0);
+                    c2.set_kernel_buffer(11, Some(route), 0);
+                    c2.set_kernel_buffer(12, Some(&**s_buf), 0);
+                    put(c2, o2, 13, &u64b(s_off as u64));
+                    put(c2, o2, 14, &u32b(crate::backend::encode::ops::moe_route_tile32_at()));
+                    put(c2, o2, 15, &u32b(offsets_at));
+                    put(c2, o2, 16, &u32b(cursors_at));
+                    put(c2, o2, 17, &u32b(sorted_at));
+                    put(c2, o2, 18, &u32b(1));
+                    put(c2, o2, 19, &u32b(0));
+                    c2.concurrent_dispatch_threadgroups(
+                        MTLSize {
+                            width: (*n as u64).div_ceil(64),
+                            height: (*m as u64).div_ceil(32) + *num_experts as u64 + 1,
+                            depth: 1,
+                        },
+                        MTLSize { width: 128, height: 1, depth: 1 },
+                    );
+                } else if matches!(
                     scheme,
                     rlx_ir::quant::QuantScheme::GgufIQ4XS | rlx_ir::quant::QuantScheme::GgufQ4K
                 ) {
@@ -3657,40 +3708,6 @@ fn encode_thunk_into_icb(
                             depth: 1,
                         },
                         MTLSize { width: 256, height: 1, depth: 1 },
-                    );
-                } else if crate::backend::encode::ops::moe_steel() {
-                    let pipe = match scheme {
-                        rlx_ir::quant::QuantScheme::GgufQ8_0 => kk.q8_0_mm_grouped_steel_f16.icb(),
-                        _ => kk.nvfp4_mm_grouped_steel_f16.icb(),
-                    };
-                    c2.set_compute_pipeline_state(pipe);
-                    c2.set_kernel_buffer(0, Some(&**arena), 0);
-                    put(c2, o2, 1, &u64b(*input as u64));
-                    put(c2, o2, 2, &u64b(w_raw as u64));
-                    put(c2, o2, 3, &u64b(*dst as u64));
-                    put(c2, o2, 4, &u32b(*m));
-                    put(c2, o2, 5, &u32b(*k_dim));
-                    put(c2, o2, 6, &u32b(*n));
-                    put(c2, o2, 7, &u64b(slab));
-                    put(c2, o2, 8, &u32b(u32::from(scale.is_some())));
-                    put(c2, o2, 9, &u32b(*num_experts));
-                    c2.set_kernel_buffer(10, Some(&**w_buf), 0);
-                    c2.set_kernel_buffer(11, Some(route), 0);
-                    c2.set_kernel_buffer(12, Some(&**s_buf), 0);
-                    put(c2, o2, 13, &u64b(s_off as u64));
-                    put(c2, o2, 14, &u32b(crate::backend::encode::ops::moe_route_tile32_at()));
-                    put(c2, o2, 15, &u32b(offsets_at));
-                    put(c2, o2, 16, &u32b(cursors_at));
-                    put(c2, o2, 17, &u32b(sorted_at));
-                    put(c2, o2, 18, &u32b(1));
-                    put(c2, o2, 19, &u32b(0));
-                    c2.concurrent_dispatch_threadgroups(
-                        MTLSize {
-                            width: (*n as u64).div_ceil(64),
-                            height: (*m as u64).div_ceil(32) + *num_experts as u64 + 1,
-                            depth: 1,
-                        },
-                        MTLSize { width: 128, height: 1, depth: 1 },
                     );
                 } else {
                     let f16 = crate::backend::encode::ops::f16_mma();
@@ -4187,6 +4204,8 @@ fn encode_thunk_into_icb(
             };
             let pipe = match scheme {
                 rlx_ir::quant::QuantScheme::GgufQ8_0 => kk.q8_0_mm_grouped_steel_f16.icb(),
+                rlx_ir::quant::QuantScheme::GgufIQ4XS => kk.iq4_xs_mm_grouped_steel_f16.icb(),
+                rlx_ir::quant::QuantScheme::GgufQ4K => kk.q4k_mm_grouped_steel_f16.icb(),
                 _ => kk.nvfp4_mm_grouped_steel_f16.icb(),
             };
             cg.set_compute_pipeline_state(pipe);

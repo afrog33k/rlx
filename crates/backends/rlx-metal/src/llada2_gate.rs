@@ -1,13 +1,404 @@
 // RLX — versatile ML compiler + runtime.
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// RLX — LLaDA2 group-limited gate on Metal (host delegate, unified memory).
+// RLX — LLaDA2 group-limited gate on Metal (raw GPU + ICB, CPU host fallback).
 
-use crate::op_registry::{MetalKernel, register_metal_kernel};
+use crate::mtl::{
+    CompileOptions, ComputePipelineDescriptor, ComputePipelineState, MTLSize,
+};
+use crate::op_registry::{
+    MetalGpuDispatch, MetalGpuKernel, MetalIcbDispatch, MetalKernel, register_metal_gpu_kernel,
+    register_metal_kernel,
+};
 use rlx_ir::Shape;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub const OP_NAME: &str = "llada2.group_limited_gate";
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Llada2GateParams {
+    sig_off: u64,
+    route_off: u64,
+    out_off: u64,
+    rows: u32,
+    num_experts: u32,
+    n_group: u32,
+    topk_group: u32,
+    top_k: u32,
+    routed_scaling: f32,
+}
+
+#[derive(Clone, Copy)]
+struct ParsedGateAttrs {
+    n_group: u32,
+    topk_group: u32,
+    top_k: u32,
+    routed_scaling: f32,
+    num_experts: u32,
+}
+
+impl ParsedGateAttrs {
+    fn from_bytes(attrs: &[u8]) -> Self {
+        if attrs.len() >= 20 {
+            Self {
+                n_group: u32::from_le_bytes(attrs[0..4].try_into().unwrap()),
+                topk_group: u32::from_le_bytes(attrs[4..8].try_into().unwrap()),
+                top_k: u32::from_le_bytes(attrs[8..12].try_into().unwrap()),
+                routed_scaling: f32::from_le_bytes(attrs[12..16].try_into().unwrap()),
+                num_experts: u32::from_le_bytes(attrs[16..20].try_into().unwrap()),
+            }
+        } else {
+            Self {
+                n_group: 8,
+                topk_group: 4,
+                top_k: 8,
+                routed_scaling: 2.5,
+                num_experts: 256,
+            }
+        }
+    }
+
+    fn validate_gpu(&self) -> Result<(), String> {
+        if self.num_experts == 0 || self.num_experts > 512 {
+            return Err(format!(
+                "llada2_gate GPU: num_experts {} outside 1..=512",
+                self.num_experts
+            ));
+        }
+        if self.n_group == 0 || self.n_group > 512 || !self.num_experts.is_multiple_of(self.n_group)
+        {
+            return Err(format!(
+                "llada2_gate GPU: invalid n_group {} for num_experts {}",
+                self.n_group, self.num_experts
+            ));
+        }
+        if self.top_k > 64 || self.top_k > self.num_experts {
+            return Err(format!(
+                "llada2_gate GPU: top_k {} outside 0..=min(64, num_experts)",
+                self.top_k
+            ));
+        }
+        Ok(())
+    }
+}
+
+const MSL_SRC: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct Llada2GateParams {
+    ulong sig_off;
+    ulong route_off;
+    ulong out_off;
+    uint rows;
+    uint num_experts;
+    uint n_group;
+    uint topk_group;
+    uint top_k;
+    float routed_scaling;
+};
+
+kernel void llada2_group_limited_gate(
+    device const char* sig_buf      [[buffer(0)]],
+    device const char* route_buf    [[buffer(1)]],
+    device char*       out_buf      [[buffer(2)]],
+    constant Llada2GateParams& p    [[buffer(3)]],
+    uint tgid                       [[threadgroup_position_in_grid]],
+    ushort tid                      [[thread_index_in_simdgroup]]
+) {
+    uint t = tgid;
+    if (t >= p.rows) return;
+    uint num_experts = p.num_experts;
+    uint n_group = p.n_group;
+    uint topk_group = p.topk_group;
+    uint top_k = p.top_k;
+    uint epg = num_experts / n_group;
+
+    threadgroup float s_route[512];
+    threadgroup float s_gscore[512];
+    threadgroup uchar s_gsel[512];
+    threadgroup uchar s_esel[512];
+    threadgroup uint  s_picked[64];
+
+    device const float* sig_ptr = (device const float*)(sig_buf + p.sig_off) + ulong(t) * num_experts;
+    device const float* route_ptr = (device const float*)(route_buf + p.route_off) + ulong(t) * num_experts;
+    device float* out_ptr = (device float*)(out_buf + p.out_off) + ulong(t) * (top_k * 2u);
+
+    for (uint i = tid; i < num_experts; i += 32u) {
+        s_route[i] = route_ptr[i];
+        s_esel[i] = 0u;
+    }
+    for (uint g = tid; g < n_group; g += 32u) {
+        s_gsel[g] = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint g = tid; g < n_group; g += 32u) {
+        uint base = g * epg;
+        float t0 = as_type<float>(0xff800000u);
+        float t1 = as_type<float>(0xff800000u);
+        for (uint j = 0u; j < epg; ++j) {
+            float v = s_route[base + j];
+            if (v > t0) {
+                t1 = t0;
+                t0 = v;
+            } else if (v > t1) {
+                t1 = v;
+            }
+        }
+        s_gscore[g] = t0 + t1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        for (uint k = 0u; k < topk_group; ++k) {
+            bool has = false;
+            float best_v = 0.0f;
+            uint best_g = 0u;
+            for (uint g = 0u; g < n_group; ++g) {
+                if (s_gsel[g] == 0u) {
+                    float v = s_gscore[g];
+                    if (!has || v > best_v) {
+                        has = true;
+                        best_v = v;
+                        best_g = g;
+                    }
+                }
+            }
+            if (has) {
+                s_gsel[best_g] = 1u;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint ki = 0u; ki < top_k; ++ki) {
+        float bv = as_type<float>(0xff800000u);
+        uint bi = 0xFFFFFFFFu;
+        for (uint i = tid; i < num_experts; i += 32u) {
+            if (s_gsel[i / epg] != 0u && s_esel[i] == 0u) {
+                float v = s_route[i];
+                if (bi == 0xFFFFFFFFu || v > bv || (v == bv && i < bi)) {
+                    bv = v;
+                    bi = i;
+                }
+            }
+        }
+        #pragma unroll
+        for (ushort s = 16u; s > 0u; s >>= 1u) {
+            float v2 = simd_shuffle_down(bv, s);
+            uint i2 = simd_shuffle_down(bi, s);
+            if (i2 != 0xFFFFFFFFu && (bi == 0xFFFFFFFFu || v2 > bv || (v2 == bv && i2 < bi))) {
+                bv = v2;
+                bi = i2;
+            }
+        }
+        if (tid == 0u && bi < num_experts) {
+            s_picked[ki] = bi;
+            s_esel[bi] = 1u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        float sum = 0.0f;
+        float picked_sig[64];
+        for (uint ki = 0u; ki < top_k; ++ki) {
+            float sv = sig_ptr[s_picked[ki]];
+            picked_sig[ki] = sv;
+            sum += sv;
+        }
+        float norm = (top_k > 1u) ? (1.0f / (sum + 1e-20f)) : 1.0f;
+        for (uint ki = 0u; ki < top_k; ++ki) {
+            out_ptr[ki] = float(s_picked[ki]);
+            out_ptr[top_k + ki] = picked_sig[ki] * norm * p.routed_scaling;
+        }
+    }
+}
+"#;
+
+struct GatePipes {
+    direct: ComputePipelineState,
+    icb: ComputePipelineState,
+}
+
+static GATE_PIPES: OnceLock<Result<GatePipes, String>> = OnceLock::new();
+
+fn gate_pipes() -> Result<&'static GatePipes, String> {
+    GATE_PIPES
+        .get_or_init(|| {
+            let dev = crate::device::metal_device().ok_or("llada2_gate: no Metal device")?;
+            let opts = CompileOptions::new();
+            opts.set_fast_math_enabled(false);
+            let lib = dev
+                .device
+                .new_library_with_source(MSL_SRC, &opts)
+                .map_err(|e| format!("llada2_gate MSL compile: {e:?}"))?;
+            let func = lib
+                .get_function("llada2_group_limited_gate", None)
+                .map_err(|e| format!("llada2_gate get_function: {e:?}"))?;
+            let direct = dev
+                .device
+                .new_compute_pipeline_state_with_function(&func)
+                .map_err(|e| format!("llada2_gate pipeline: {e:?}"))?;
+            let desc = ComputePipelineDescriptor::new();
+            desc.set_support_indirect_command_buffers(true);
+            desc.set_compute_function(Some(&func));
+            let icb = dev
+                .device
+                .new_compute_pipeline_state(&desc)
+                .map_err(|e| format!("llada2_gate icb pipeline: {e:?}"))?;
+            Ok(GatePipes { direct, icb })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+#[derive(Debug)]
+struct Llada2GateMetalGpu;
+
+impl MetalGpuKernel for Llada2GateMetalGpu {
+    fn name(&self) -> &str {
+        OP_NAME
+    }
+
+    fn profile_name(&self) -> &'static str {
+        "llada2_group_limited_gate"
+    }
+
+    fn supports_icb(&self) -> bool {
+        true
+    }
+
+    fn supports_64bit_offsets(&self) -> bool {
+        true
+    }
+
+    fn io_pure_output(&self) -> bool {
+        true
+    }
+
+    fn encode(&self, d: &MetalGpuDispatch) -> Result<(), String> {
+        let a = ParsedGateAttrs::from_bytes(d.attrs);
+        a.validate_gpu()?;
+        if d.inputs.len() < 2 {
+            return Err("llada2_gate GPU: expected 2 inputs".into());
+        }
+        let rows = d.inputs[0].1 / a.num_experts;
+        if d.inputs[1].1 != d.inputs[0].1 {
+            return Err("llada2_gate GPU: sigmoid and routing score lengths differ".into());
+        }
+        if d.output.1 != rows * a.top_k * 2 {
+            return Err(format!(
+                "llada2_gate GPU: output len {} != rows*k*2 ({})",
+                d.output.1,
+                rows * a.top_k * 2
+            ));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let p = &gate_pipes()?.direct;
+        let (sig_buf, sig_off) = d.resolve_off(d.inputs[0].0);
+        let (route_buf, route_off) = d.resolve_off(d.inputs[1].0);
+        let (out_buf, out_off) = d.resolve_off(d.output.0);
+        let params = Llada2GateParams {
+            sig_off: sig_off as u64,
+            route_off: route_off as u64,
+            out_off: out_off as u64,
+            rows,
+            num_experts: a.num_experts,
+            n_group: a.n_group,
+            topk_group: a.topk_group,
+            top_k: a.top_k,
+            routed_scaling: a.routed_scaling,
+        };
+        d.encoder.set_compute_pipeline_state(p);
+        d.encoder.set_buffer(0, Some(sig_buf), 0);
+        d.encoder.set_buffer(1, Some(route_buf), 0);
+        d.encoder.set_buffer(2, Some(out_buf), 0);
+        d.encoder.set_bytes(
+            3,
+            std::mem::size_of::<Llada2GateParams>() as u64,
+            &params as *const Llada2GateParams as *const _,
+        );
+        d.encoder.dispatch_thread_groups(
+            MTLSize {
+                width: rows as u64,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+        Ok(())
+    }
+
+    fn encode_icb(&self, d: &MetalIcbDispatch) -> Result<bool, String> {
+        let a = ParsedGateAttrs::from_bytes(d.attrs);
+        a.validate_gpu()?;
+        if d.inputs.len() < 2 {
+            return Err("llada2_gate ICB: expected 2 inputs".into());
+        }
+        let rows = d.inputs[0].1 / a.num_experts;
+        if d.inputs[1].1 != d.inputs[0].1 {
+            return Err("llada2_gate ICB: sigmoid and routing score lengths differ".into());
+        }
+        if d.output.1 != rows * a.top_k * 2 {
+            return Err(format!(
+                "llada2_gate ICB: output len {} != rows*k*2 ({})",
+                d.output.1,
+                rows * a.top_k * 2
+            ));
+        }
+        if rows == 0 {
+            return Ok(false);
+        }
+        let p = &gate_pipes()?.icb;
+        let (sig_buf, sig_off) = d.resolve_off(d.inputs[0].0);
+        let (route_buf, route_off) = d.resolve_off(d.inputs[1].0);
+        let (out_buf, out_off) = d.resolve_off(d.output.0);
+        let params = Llada2GateParams {
+            sig_off: sig_off as u64,
+            route_off: route_off as u64,
+            out_off: out_off as u64,
+            rows,
+            num_experts: a.num_experts,
+            n_group: a.n_group,
+            topk_group: a.topk_group,
+            top_k: a.top_k,
+            routed_scaling: a.routed_scaling,
+        };
+        assert!(std::mem::size_of::<Llada2GateParams>() <= crate::icb::CONSTANTS_BYTES_PER_CMD);
+        unsafe {
+            let dst = (d.constants.contents() as *mut u8).add(d.cb_off) as *mut Llada2GateParams;
+            std::ptr::write(dst, params);
+        }
+        d.cmd.set_compute_pipeline_state(p);
+        d.cmd.set_kernel_buffer(0, Some(sig_buf), 0);
+        d.cmd.set_kernel_buffer(1, Some(route_buf), 0);
+        d.cmd.set_kernel_buffer(2, Some(out_buf), 0);
+        d.cmd
+            .set_kernel_buffer(3, Some(d.constants), d.cb_off as u64);
+        d.cmd.concurrent_dispatch_threadgroups(
+            MTLSize {
+                width: rows as u64,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+        Ok(true)
+    }
+}
 
 #[derive(Debug)]
 struct Llada2GateMetal;
@@ -40,5 +431,9 @@ impl MetalKernel for Llada2GateMetal {
 }
 
 pub fn register() {
-    register_metal_kernel(Arc::new(Llada2GateMetal));
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        register_metal_gpu_kernel(Arc::new(Llada2GateMetalGpu));
+        register_metal_kernel(Arc::new(Llada2GateMetal));
+    });
 }
