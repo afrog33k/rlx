@@ -947,7 +947,13 @@ impl MetalExecutable {
         }
         let cap_in = *self.arena.element_counts.get(&in_id).unwrap_or(&0);
         let cap_out = *self.arena.element_counts.get(&out_id).unwrap_or(&0);
-        if src_elem + elem_len > cap_out || dst_elem + elem_len > cap_in {
+        if src_elem
+            .checked_add(elem_len)
+            .is_none_or(|end| end > cap_out)
+            || dst_elem
+                .checked_add(elem_len)
+                .is_none_or(|end| end > cap_in)
+        {
             return false;
         }
         self.arena
