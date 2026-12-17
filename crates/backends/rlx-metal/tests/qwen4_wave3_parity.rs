@@ -683,3 +683,223 @@ fn q4k_mv_routed_nb2_and_nb8_match_cpu() {
         assert!(max_abs <= 1e-4, "q4k_mv_routed k={k} max_abs={max_abs}");
     }
 }
+
+#[test]
+fn q8_0_col32_non32_and_sk_match_cpu() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+    let _col = rlx_ir::env::scoped("RLX_Q8_COL", "1");
+    let _intra = rlx_ir::env::scoped("RLX_Q8_COL_INTRA", "1");
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+
+    for (k, n) in [(8192usize, 260usize), (2048usize, 64usize)] {
+        assert!(icb::q8_sk_count(1, k as u32, n as u32, QuantScheme::GgufQ8_0) > 1);
+        let w_row: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.011).sin() * 0.4).collect();
+        let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.017).cos()).collect();
+        let packed = rlx_gguf::quantize(&w_row, rlx_gguf::GgmlType::Q8_0).expect("quantize q8");
+
+        let mut g = Graph::new("q8_col32_sk");
+        let x_in = g.input("x", Shape::new(&[1, k], DType::F32));
+        let x_act = g.add_node(
+            Op::Activation(Activation::Silu),
+            vec![x_in],
+            Shape::new(&[1, k], DType::F32),
+        );
+        let w = g.param("w", Shape::new(&[packed.len()], DType::U8));
+        let y = g.add_node(
+            Op::DequantMatMul { scheme: QuantScheme::GgufQ8_0 },
+            vec![x_act, w],
+            Shape::new(&[1, n], DType::F32),
+        );
+        g.set_outputs(vec![y]);
+
+        let mut c_metal = Session::new(Device::Metal).compile(g.clone());
+        c_metal.set_param_typed("w", &packed, DType::U8);
+        let metal = c_metal.run(&[("x", x.as_slice())]).remove(0);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g);
+        c_cpu.set_param_typed("w", &packed, DType::U8);
+        let cpu = c_cpu.run(&[("x", x.as_slice())]).remove(0);
+
+        let max_abs = cpu
+            .iter()
+            .zip(&metal)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("q8_col32_sk m=1 k={k} n={n}: max_abs={max_abs:.6e}");
+        assert!(max_abs <= 1e-4, "q8_col32_sk k={k} n={n} max_abs={max_abs}");
+    }
+}
+
+#[test]
+fn q8_0_steel_sk_prefill_matches_cpu() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _steel = rlx_ir::env::scoped("RLX_METAL_STEEL_GEMM", "1");
+    let _steel_sk = rlx_ir::env::scoped("RLX_METAL_Q8_STEEL_SK", "1");
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+
+    let (m, k, n) = (512usize, 8192usize, 260usize);
+    assert!(icb::q8_sk_count(m as u32, k as u32, n as u32, QuantScheme::GgufQ8_0) > 1);
+    let w_row: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.009).sin() * 0.35).collect();
+    let x: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.013).cos()).collect();
+    let packed = rlx_gguf::quantize(&w_row, rlx_gguf::GgmlType::Q8_0).expect("quantize q8");
+
+    for icb_flag in ["0", "1"] {
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+        let mut g = Graph::new("q8_steel_sk_prefill");
+        let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+        let x_act = g.add_node(
+            Op::Activation(Activation::Silu),
+            vec![x_in],
+            Shape::new(&[m, k], DType::F32),
+        );
+        let w = g.param("w", Shape::new(&[packed.len()], DType::U8));
+        let y = g.add_node(
+            Op::DequantMatMul { scheme: QuantScheme::GgufQ8_0 },
+            vec![x_act, w],
+            Shape::new(&[m, n], DType::F32),
+        );
+        g.set_outputs(vec![y]);
+
+        let mut c_metal = Session::new(Device::Metal).compile(g.clone());
+        c_metal.set_param_typed("w", &packed, DType::U8);
+        let metal = c_metal.run(&[("x", x.as_slice())]).remove(0);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g);
+        c_cpu.set_param_typed("w", &packed, DType::U8);
+        let cpu = c_cpu.run(&[("x", x.as_slice())]).remove(0);
+
+        let peak = cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let tol = 3e-3 * (1.0 + peak);
+        let max_abs = cpu
+            .iter()
+            .zip(&metal)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("q8_steel_sk m={m} k={k} n={n} icb={icb_flag}: peak={peak:.4} max_abs={max_abs:.6e} tol={tol:.6e}");
+        assert!(max_abs <= tol, "q8_steel_sk icb={icb_flag} max_abs={max_abs} > tol={tol}");
+    }
+}
+
+#[test]
+fn iq4_xs_mv_routed_nr1_and_q5k_mv_match_cpu() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+    {
+        let (experts, m, k, n) = (256usize, 8usize, 2048usize, 512usize);
+        let base_slab: Vec<f32> = (0..k * n).map(|i| ((i as f32) * 0.011).sin() * 0.4).collect();
+        let base_packed = rlx_gguf::quantize(&base_slab, rlx_gguf::GgmlType::IQ4XS).expect("quantize iq4xs");
+        let slab_bytes = base_packed.len();
+        let mut packed = Vec::with_capacity(experts * slab_bytes);
+        for _ in 0..experts {
+            packed.extend_from_slice(&base_packed);
+        }
+        let x: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.017).cos()).collect();
+        let idx: Vec<f32> = (0..m).map(|r| ((r * 29 + 3) % experts) as f32).collect();
+
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let mut g = Graph::new("iq4_xs_mv_routed_nr1");
+            let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+            let x_act = g.add_node(
+                Op::Activation(Activation::Silu),
+                vec![x_in],
+                Shape::new(&[m, k], DType::F32),
+            );
+            let w = g.param("w", Shape::new(&[packed.len()], DType::U8));
+            let e_in = g.input("e", Shape::new(&[m], DType::F32));
+            let y = g.add_node(
+                Op::DequantGroupedMatMul { scheme: QuantScheme::GgufIQ4XS },
+                vec![x_act, w, e_in],
+                Shape::new(&[m, n], DType::F32),
+            );
+            g.set_outputs(vec![y]);
+
+            let mut c_metal = Session::new(Device::Metal).compile(g.clone());
+            c_metal.set_param_typed("w", &packed, DType::U8);
+            let metal = c_metal
+                .run(&[("x", x.as_slice()), ("e", idx.as_slice())])
+                .remove(0);
+
+            let mut c_cpu = Session::new(Device::Cpu).compile(g);
+            c_cpu.set_param_typed("w", &packed, DType::U8);
+            let cpu = c_cpu
+                .run(&[("x", x.as_slice()), ("e", idx.as_slice())])
+                .remove(0);
+
+            let max_abs = cpu
+                .iter()
+                .zip(&metal)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!("iq4_xs_mv_routed nr1 icb={icb_flag}: max_abs={max_abs:.6e}");
+            assert!(max_abs <= 1e-4, "iq4_xs_mv_routed nr1 icb={icb_flag} max_abs={max_abs}");
+        }
+    }
+
+    {
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+        let (k, n) = (2048usize, 4096usize);
+        let w_row: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.013).sin() * 0.4).collect();
+        let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.019).cos()).collect();
+        let packed = rlx_gguf::quantize(&w_row, rlx_gguf::GgmlType::Q5K).expect("quantize q5k");
+
+        let mut g = Graph::new("q5k_mv_vec");
+        let x_in = g.input("x", Shape::new(&[1, k], DType::F32));
+        let x_act = g.add_node(
+            Op::Activation(Activation::Silu),
+            vec![x_in],
+            Shape::new(&[1, k], DType::F32),
+        );
+        let w = g.param("w", Shape::new(&[packed.len()], DType::U8));
+        let y = g.add_node(
+            Op::DequantMatMul { scheme: QuantScheme::GgufQ5K },
+            vec![x_act, w],
+            Shape::new(&[1, n], DType::F32),
+        );
+        g.set_outputs(vec![y]);
+
+        let mut c_metal = Session::new(Device::Metal).compile(g.clone());
+        c_metal.set_param_typed("w", &packed, DType::U8);
+        let metal = c_metal.run(&[("x", x.as_slice())]).remove(0);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g);
+        c_cpu.set_param_typed("w", &packed, DType::U8);
+        let cpu = c_cpu.run(&[("x", x.as_slice())]).remove(0);
+
+        let max_abs = cpu
+            .iter()
+            .zip(&metal)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("q5k_mv m=1 k={k} n={n}: max_abs={max_abs:.6e}");
+        assert!(max_abs <= 1e-4, "q5k_mv max_abs={max_abs}");
+    }
+}

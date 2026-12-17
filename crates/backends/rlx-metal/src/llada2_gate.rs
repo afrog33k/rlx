@@ -113,6 +113,66 @@ kernel void llada2_group_limited_gate(
     uint n_group = p.n_group;
     uint topk_group = p.topk_group;
     uint top_k = p.top_k;
+
+    device const float* sig_ptr = (device const float*)(sig_buf + p.sig_off) + ulong(t) * num_experts;
+    device const float* route_ptr = (device const float*)(route_buf + p.route_off) + ulong(t) * num_experts;
+    device float* out_ptr = (device float*)(out_buf + p.out_off) + ulong(t) * (top_k * 2u);
+
+    if (n_group == 1u && topk_group == 1u && num_experts <= 256u) {
+        float rv[8];
+        uint n_slots = (num_experts - tid + 31u) / 32u;
+        if (tid >= num_experts) n_slots = 0u;
+        for (uint s = 0u; s < 8u; ++s) {
+            uint e = tid + 32u * s;
+            rv[s] = (e < num_experts) ? route_ptr[e] : as_type<float>(0xff800000u);
+        }
+        uint picked[64];
+        float picked_sig[64];
+        for (uint ki = 0u; ki < top_k; ++ki) {
+            float bv = as_type<float>(0xff800000u);
+            uint bi = 0xFFFFFFFFu;
+            for (uint s = 0u; s < n_slots; ++s) {
+                float v = rv[s];
+                uint e = tid + 32u * s;
+                if (bi == 0xFFFFFFFFu || v > bv || (v == bv && e < bi)) {
+                    bv = v;
+                    bi = e;
+                }
+            }
+            #pragma unroll
+            for (ushort sh = 16u; sh > 0u; sh >>= 1u) {
+                float v2 = simd_shuffle_down(bv, sh);
+                uint i2 = simd_shuffle_down(bi, sh);
+                if (i2 != 0xFFFFFFFFu && (bi == 0xFFFFFFFFu || v2 > bv || (v2 == bv && i2 < bi))) {
+                    bv = v2;
+                    bi = i2;
+                }
+            }
+            uint best_i = simd_broadcast(bi, 0u);
+            if (best_i < num_experts) {
+                if (tid == 0u) {
+                    picked[ki] = best_i;
+                    picked_sig[ki] = sig_ptr[best_i];
+                }
+                for (uint s = 0u; s < n_slots; ++s) {
+                    if (tid + 32u * s == best_i) {
+                        rv[s] = as_type<float>(0xff800000u);
+                    }
+                }
+            }
+        }
+        if (tid == 0u) {
+            float sum = 0.0f;
+            for (uint ki = 0u; ki < top_k; ++ki) sum += picked_sig[ki];
+            float norm = (top_k > 1u) ? (1.0f / (sum + 1e-20f)) : 1.0f;
+            for (uint ki = 0u; ki < top_k; ++ki) {
+                out_ptr[ki] = float(picked[ki]);
+                out_ptr[top_k + ki] = picked_sig[ki] * norm * p.routed_scaling;
+            }
+        }
+        return;
+    }
+
     uint epg = num_experts / n_group;
 
     threadgroup float s_route[512];
@@ -120,10 +180,6 @@ kernel void llada2_group_limited_gate(
     threadgroup uchar s_gsel[512];
     threadgroup uchar s_esel[512];
     threadgroup uint  s_picked[64];
-
-    device const float* sig_ptr = (device const float*)(sig_buf + p.sig_off) + ulong(t) * num_experts;
-    device const float* route_ptr = (device const float*)(route_buf + p.route_off) + ulong(t) * num_experts;
-    device float* out_ptr = (device float*)(out_buf + p.out_off) + ulong(t) * (top_k * 2u);
 
     for (uint i = tid; i < num_experts; i += 32u) {
         s_route[i] = route_ptr[i];

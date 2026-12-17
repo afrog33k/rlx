@@ -1585,7 +1585,7 @@ fn encode_icb_commands(
         let uses_scr = match t {
             Thunk::DequantMatMulGguf { m, k, n, scheme, x_f16, dst_f16, .. } => {
                 !*x_f16 && !*dst_f16 && q8_sk_count(*m, *k, *n, *scheme) > 1
-                    && !(*m == 1 && q8_col_slab.is_some() && k.is_multiple_of(32) && n.is_multiple_of(32) && q8_col_sk(*k, *n) == 1)
+                    && !(*m == 1 && q8_col_slab.is_some() && k.is_multiple_of(32) && *n > 0 && q8_col_sk(*k, *n) == 1)
             }
             _ => false,
         };
@@ -1931,17 +1931,23 @@ pub(crate) fn q8_col_sk(k: u32, n: u32) -> u32 {
         let g = (k / 32).max(1);
         return v.clamp(1, g);
     }
-    if q8_col_intra() {
-        return 1;
-    }
-    let ntiles = (n / 32).max(1);
+    let ntiles = n.div_ceil(32).max(1);
     let g = (k / 32).max(1);
+    if q8_col_intra() {
+        if ntiles >= 64 || k < 1024 {
+            return 1;
+        }
+        let target = 256u32.div_ceil(ntiles);
+        let max_g = (g / 4).max(1);
+        let max_scr = 1_048_576u32 / n.max(1);
+        return target.min(max_g).min(max_scr).clamp(1, 32);
+    }
     if ntiles >= 4320 {
         return 1;
     }
     let target = 4320u32.div_ceil(ntiles);
     let max_g = (g / 2).max(1);
-    let max_scr = (524_288u32 / n.max(1)).max(1);
+    let max_scr = 1_048_576u32 / n.max(1);
     target.min(max_g).min(max_scr).clamp(1, 32)
 }
 
@@ -1963,7 +1969,7 @@ fn build_icb_q8_col_slab(
         else {
             continue;
         };
-        if *m != 1 || !k.is_multiple_of(32) || !n.is_multiple_of(32) {
+        if *m != 1 || !k.is_multiple_of(32) || *n == 0 {
             continue;
         }
         let tagged = crate::thunk::is_weight_off(*w_q);
@@ -1978,7 +1984,7 @@ fn build_icb_q8_col_slab(
             continue;
         }
         let g = (*k as u64) / 32;
-        let nt = (*n as u64) / 32;
+        let nt = (*n as u64).div_ceil(32);
         let bytes = nt * g * 1088;
         if bytes == 0 {
             continue;
@@ -2015,7 +2021,7 @@ fn encode_q8_col_repacks(
     for j in jobs {
         let src = if j.src_is_weight { weight_buffer.unwrap_or(arena) } else { arena };
         let g = j.k_dim / 32;
-        let nt = j.n_dim / 32;
+        let nt = j.n_dim.div_ceil(32);
         let src_off = j.src_off as u64;
         let dst_off = j.dst_off;
         enc.set_compute_pipeline_state(p);
@@ -2024,6 +2030,7 @@ fn encode_q8_col_repacks(
         enc.set_bytes(2, 8, &src_off as *const u64 as *const _);
         enc.set_bytes(3, 8, &dst_off as *const u64 as *const _);
         enc.set_bytes(4, 4, &g as *const u32 as *const _);
+        enc.set_bytes(5, 4, &j.n_dim as *const u32 as *const _);
         enc.dispatch_thread_groups(
             MTLSize { width: nt as u64, height: g as u64, depth: 1 },
             MTLSize { width: 32, height: 1, depth: 1 },
@@ -2031,14 +2038,32 @@ fn encode_q8_col_repacks(
     }
 }
 
-pub(crate) fn q8_sk_count(m: u32, k: u32, n: u32, scheme: rlx_ir::quant::QuantScheme) -> u32 {
+pub fn q8_sk_count(m: u32, k: u32, n: u32, scheme: rlx_ir::quant::QuantScheme) -> u32 {
     if m == 1
         && matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ8_0)
         && q8_col_enabled()
         && k.is_multiple_of(32)
-        && n.is_multiple_of(32)
+        && n > 0
     {
         return q8_col_sk(k, n);
+    }
+    if m > 8
+        && matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ8_0)
+        && !crate::runtime_config().dequant_gpu_disable
+        && !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_DISABLE")
+        && !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_SG_DISABLE")
+        && rlx_ir::env::var("RLX_METAL_Q8_STEEL_SK").as_deref() != Some("0")
+        && crate::backend::encode::ops::steel_gemm()
+        && k.is_multiple_of(32)
+        && k >= 2048
+        && n > 0
+    {
+        let tiles = m.div_ceil(64) * n.div_ceil(64);
+        if tiles <= 48 {
+            let max_g = ((k / 32) / 4).max(1);
+            let max_scr = 1_048_576u32 / (m * n).max(1);
+            return 128u32.div_ceil(tiles).min(max_g).min(max_scr).clamp(1, 8);
+        }
     }
     if !matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ8_0)
         || crate::runtime_config().dequant_gpu_disable
@@ -3161,21 +3186,76 @@ fn encode_thunk_into_icb(
                 let steel = crate::backend::encode::ops::steel_gemm();
                 let m8_mma = crate::backend::encode::ops::m8_mma();
                 let (pipe, grid, tg) = match scheme {
-                    Q::GgufQ8_0 if *m > 8 => (
-                        if steel {
-                            kk.q8_0_mm_steel_f16.icb()
-                        } else if f16 {
-                            kk.q8_0_mm_f16_sg.icb()
+                    Q::GgufQ8_0 if *m > 8 => {
+                        let sk = if steel {
+                            q8_sk_count(*m, *kdim, *n, *scheme)
                         } else {
-                            kk.q8_0_mm_f32_sg.icb()
-                        },
-                        MTLSize {
-                            width: (*m as u64).div_ceil(64),
-                            height: (*n as u64).div_ceil(64),
-                            depth: 1,
-                        },
-                        MTLSize { width: if steel { 128 } else { 256 }, height: 1, depth: 1 },
-                    ),
+                            1
+                        };
+                        if steel
+                            && sk > 1
+                            && (*m as u64 * *n as u64 * sk as u64) <= 1_048_576
+                            && let Ok(scr) = kk.q8_split_scratch()
+                        {
+                            let cb1 = cb_off + CONSTANTS_BYTES_PER_CMD;
+                            write_u32_at(36, sk);
+                            unsafe {
+                                let p = constants_buf.contents() as *mut u8;
+                                std::ptr::write(p.add(cb1) as *mut u64, *dst as u64);
+                                std::ptr::write(p.add(cb1 + 8) as *mut u32, *m);
+                                std::ptr::write(p.add(cb1 + 12) as *mut u32, *n);
+                                std::ptr::write(p.add(cb1 + 16) as *mut u32, sk);
+                            }
+                            cmd.set_compute_pipeline_state(kk.q8_0_mm_steel_f16_sk.icb());
+                            cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                            cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_at(0));
+                            cmd.set_kernel_buffer(2, Some(&**constants_buf), cb_at(8));
+                            cmd.set_kernel_buffer(3, Some(scr), 0);
+                            cmd.set_kernel_buffer(4, Some(&**constants_buf), cb_at(32));
+                            cmd.set_kernel_buffer(5, Some(&**constants_buf), cb_at(24));
+                            cmd.set_kernel_buffer(6, Some(&**constants_buf), cb_at(28));
+                            cmd.set_kernel_buffer(7, Some(&**w_buf), 0);
+                            cmd.set_kernel_buffer(8, Some(&**constants_buf), cb_at(36));
+                            cmd.concurrent_dispatch_threadgroups(
+                                MTLSize {
+                                    width: (*m as u64).div_ceil(64),
+                                    height: (*n as u64).div_ceil(64),
+                                    depth: sk as u64,
+                                },
+                                MTLSize { width: 128, height: 1, depth: 1 },
+                            );
+                            let c1 = icb.indirect_compute_command_at_index((cmd_idx + 1) as u64);
+                            c1.set_barrier();
+                            c1.set_compute_pipeline_state(kk.q8_0_sk_reduce.icb());
+                            c1.set_kernel_buffer(0, Some(&**arena), 0);
+                            c1.set_kernel_buffer(1, Some(scr), 0);
+                            c1.set_kernel_buffer(2, Some(&**constants_buf), cb1 as u64);
+                            c1.set_kernel_buffer(3, Some(&**constants_buf), (cb1 + 8) as u64);
+                            c1.set_kernel_buffer(4, Some(&**constants_buf), (cb1 + 12) as u64);
+                            c1.set_kernel_buffer(5, Some(&**constants_buf), (cb1 + 16) as u64);
+                            c1.concurrent_dispatch_threads(
+                                MTLSize { width: *n as u64, height: *m as u64, depth: 1 },
+                                MTLSize { width: 256u64.min(*n as u64).max(1), height: 1, depth: 1 },
+                            );
+                            resources.borrow_mut().push(scr);
+                            return;
+                        }
+                        (
+                            if steel {
+                                kk.q8_0_mm_steel_f16.icb()
+                            } else if f16 {
+                                kk.q8_0_mm_f16_sg.icb()
+                            } else {
+                                kk.q8_0_mm_f32_sg.icb()
+                            },
+                            MTLSize {
+                                width: (*m as u64).div_ceil(64),
+                                height: (*n as u64).div_ceil(64),
+                                depth: 1,
+                            },
+                            MTLSize { width: if steel { 128 } else { 256 }, height: 1, depth: 1 },
+                        )
+                    }
                     Q::GgufQ8_0 if *m <= 8 && m8_mma && *n >= 16384 => (
                         kk.q8_0_mm_f16_m8.icb(),
                         MTLSize {
@@ -3358,7 +3438,7 @@ fn encode_thunk_into_icb(
                 let intra = q8_col_intra();
                 let fp16_bt = q8_col_fp16();
                 write_u64_at(8, col_off);
-                if sk > 1 && (*n as u64 * sk as u64) <= 524_288
+                if sk > 1 && (*n as u64 * sk as u64) <= 1_048_576
                     && let Ok(scr) = kk.q8_split_scratch()
                 {
                     let cb1 = cb_off + CONSTANTS_BYTES_PER_CMD;
@@ -3384,7 +3464,7 @@ fn encode_thunk_into_icb(
                     cmd.set_kernel_buffer(6, Some(&**col_buf), 0);
                     cmd.set_kernel_buffer(7, Some(&**constants_buf), cb_at(32));
                     cmd.concurrent_dispatch_threadgroups(
-                        MTLSize { width: (*n as u64) / 32, height: sk as u64, depth: 1 },
+                        MTLSize { width: (*n as u64).div_ceil(32), height: sk as u64, depth: 1 },
                         MTLSize { width: 32, height: 1, depth: 1 },
                     );
                     let c1 = icb.indirect_compute_command_at_index((cmd_idx + 1) as u64);
@@ -3418,7 +3498,7 @@ fn encode_thunk_into_icb(
                 cmd.set_kernel_buffer(5, Some(&**constants_buf), cb_at(28));
                 cmd.set_kernel_buffer(6, Some(&**col_buf), 0);
                 cmd.concurrent_dispatch_threadgroups(
-                    MTLSize { width: (*n as u64) / 32, height: 1, depth: 1 },
+                    MTLSize { width: (*n as u64).div_ceil(32), height: 1, depth: 1 },
                     MTLSize { width: if intra { 128 } else { 32 }, height: 1, depth: 1 },
                 );
                 return;
@@ -3946,9 +4026,14 @@ fn encode_thunk_into_icb(
                 cmd.set_kernel_buffer(7, Some(&**constants_buf), cb_at(24));
                 cmd.set_kernel_buffer(8, Some(&**constants_buf), cb_at(32));
                 cmd.set_kernel_buffer(9, Some(&**constants_buf), cb_at(48));
+                let cols_per_tg: u64 = if matches!(scheme, rlx_ir::quant::QuantScheme::GgufIQ4XS) {
+                    4
+                } else {
+                    8
+                };
                 cmd.concurrent_dispatch_threadgroups(
                     MTLSize {
-                        width: (*n as u64).div_ceil(8),
+                        width: (*n as u64).div_ceil(cols_per_tg),
                         height: *m as u64,
                         depth: 1,
                     },

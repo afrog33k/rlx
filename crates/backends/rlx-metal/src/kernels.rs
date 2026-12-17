@@ -17438,6 +17438,7 @@ pub struct Kernels {
     /// tile, each warp a 32×32 sub-tile, 16-byte bank-padded SMEM and the
     /// output tile aliased over it. 128 threads.
     pub q8_0_mm_steel_f16: LazyPipeline,
+    pub q8_0_mm_steel_f16_sk: LazyPipeline,
     pub nvfp4_mm_steel_f16: LazyPipeline,
     pub q4k_mm_steel_f16: LazyPipeline,
     pub q5k_mm_steel_f16: LazyPipeline,
@@ -18473,6 +18474,7 @@ impl Kernels {
             q8_0_mm_f16_m8_k8_bn16: pipeline("q8_0_mm_f16_m8_k8_bn16"),
             nvfp4_mm_f16_m8: pipeline("nvfp4_mm_f16_m8"),
             q8_0_mm_steel_f16: pipeline("q8_0_mm_steel_f16"),
+            q8_0_mm_steel_f16_sk: pipeline("q8_0_mm_steel_f16_sk"),
             nvfp4_mm_steel_f16: pipeline("nvfp4_mm_steel_f16"),
             q4k_mm_steel_f16: pipeline("q4k_mm_steel_f16"),
             q5k_mm_steel_f16: pipeline("q5k_mm_steel_f16"),
@@ -18613,7 +18615,7 @@ impl Kernels {
             .get_or_init(|| {
                 let dev = crate::device::metal_device()?;
                 Some(dev.device.new_buffer(
-                    (2 * 1024 * 1024) as u64,
+                    (4 * 1024 * 1024) as u64,
                     crate::mtl::MTLResourceOptions::StorageModePrivate,
                 ))
             })

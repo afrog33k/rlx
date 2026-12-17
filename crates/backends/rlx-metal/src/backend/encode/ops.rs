@@ -6187,6 +6187,54 @@ pub(crate) fn encode_q8_0_mm_steel_f16_wb(
     k_dim: usize,
     n_dim: usize,
 ) {
+    let sk = crate::icb::q8_sk_count(
+        m_dim as u32,
+        k_dim as u32,
+        n_dim as u32,
+        rlx_ir::quant::QuantScheme::GgufQ8_0,
+    );
+    if sk > 1
+        && (m_dim as u64 * n_dim as u64 * sk as u64) <= 1_048_576
+        && let Ok(scr) = k.q8_split_scratch()
+    {
+        enc.set_compute_pipeline_state(&k.q8_0_mm_steel_f16_sk);
+        enc.set_buffer(0, Some(buffer), 0);
+        let x_u = x as u64;
+        let w_u = w_q as u64;
+        let m_u = m_dim as u32;
+        let k_u = k_dim as u32;
+        let n_u = n_dim as u32;
+        enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
+        enc.set_bytes(2, 8, &w_u as *const u64 as *const _);
+        enc.set_buffer(3, Some(scr), 0);
+        enc.set_bytes(4, 4, &m_u as *const u32 as *const _);
+        enc.set_bytes(5, 4, &k_u as *const u32 as *const _);
+        enc.set_bytes(6, 4, &n_u as *const u32 as *const _);
+        enc.set_buffer(7, Some(w_buffer), 0);
+        enc.set_bytes(8, 4, &sk as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize {
+                width: (m_dim as u64).div_ceil(64),
+                height: (n_dim as u64).div_ceil(64),
+                depth: sk as u64,
+            },
+            crate::mtl::MTLSize { width: 128, height: 1, depth: 1 },
+        );
+        enc.memory_barrier_buffers();
+        let d_u = dst as u64;
+        enc.set_compute_pipeline_state(&k.q8_0_sk_reduce);
+        enc.set_buffer(0, Some(buffer), 0);
+        enc.set_buffer(1, Some(scr), 0);
+        enc.set_bytes(2, 8, &d_u as *const u64 as *const _);
+        enc.set_bytes(3, 4, &m_u as *const u32 as *const _);
+        enc.set_bytes(4, 4, &n_u as *const u32 as *const _);
+        enc.set_bytes(5, 4, &sk as *const u32 as *const _);
+        enc.dispatch_threads(
+            crate::mtl::MTLSize { width: n_dim as u64, height: m_dim as u64, depth: 1 },
+            crate::mtl::MTLSize { width: 256u64.min(n_dim as u64).max(1), height: 1, depth: 1 },
+        );
+        return;
+    }
     encode_steel_mm_wb(
         enc, &k.q8_0_mm_steel_f16, buffer, w_buffer, x, w_q, dst, m_dim, k_dim, n_dim,
     )
@@ -7813,8 +7861,9 @@ pub(crate) fn encode_grouped_mv_routed(
         // routed row, so a decode GEMV fills the GPU instead of launching one
         // thread per column. MUST match `Q8_0_R_NR0` / `Q8_0_R_NSG` in
         // dequant_gguf.msl.
+        let cols_per_tg: usize = if matches!(scheme, Q::GgufIQ4XS) { 4 } else { 8 };
         let tgs = crate::mtl::MTLSize {
-            width: n.div_ceil(8) as u64,
+            width: n.div_ceil(cols_per_tg) as u64,
             height: m as u64,
             depth: 1,
         };
