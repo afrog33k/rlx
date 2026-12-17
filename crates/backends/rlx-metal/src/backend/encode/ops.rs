@@ -5516,6 +5516,50 @@ pub(crate) fn encode_q8_0_mm_f32_sg_wb(
     enc.dispatch_thread_groups(grid, tg);
 }
 
+/// Dense IQ4_XS GEMM on 64x64 simdgroup-MMA tiles (`iq4_xs_mm_f32_sg`), reading weights
+/// from `w_buffer` (or the main arena buffer when shared).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_iq4_xs_mm_f32_sg_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    enc.set_compute_pipeline_state(&k.iq4_xs_mm_f32_sg);
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_buffer(7, Some(w_buffer), 0);
+    let x_u = x as u64;
+    enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
+    let w_u = w_q as u64;
+    enc.set_bytes(2, 8, &w_u as *const u64 as *const _);
+    let d_u = dst as u64;
+    enc.set_bytes(3, 8, &d_u as *const u64 as *const _);
+    let m_u = m_dim as u32;
+    enc.set_bytes(4, 4, &m_u as *const u32 as *const _);
+    let k_u = k_dim as u32;
+    enc.set_bytes(5, 4, &k_u as *const u32 as *const _);
+    let n_u = n_dim as u32;
+    enc.set_bytes(6, 4, &n_u as *const u32 as *const _);
+    const T: u64 = 64;
+    let grid = crate::mtl::MTLSize {
+        width: (m_dim as u64).div_ceil(T),
+        height: (n_dim as u64).div_ceil(T),
+        depth: 1,
+    };
+    let tg = crate::mtl::MTLSize {
+        width: 256,
+        height: 1,
+        depth: 1,
+    };
+    enc.dispatch_thread_groups(grid, tg);
+}
+
 pub(crate) fn encode_qk_mm_f32_xs(
     enc: &crate::mtl::ComputeCommandEncoderRef,
     pipeline: &crate::mtl::ComputePipelineState,
@@ -7405,6 +7449,7 @@ pub(crate) fn gguf_fused_gemm_taken(scheme: rlx_ir::QuantScheme, m: usize, k: us
                         && k.is_multiple_of(32)
                         && !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_SG_DISABLE")))
         }
+        Q::GgufIQ4XS => k.is_multiple_of(256) && !rlx_ir::env::flag("RLX_METAL_IQ4XS_GEMM_DISABLE"),
         _ => false,
     }
 }

@@ -8293,6 +8293,11 @@ impl MetalExecutable {
                         && matches!(scheme, rlx_ir::QuantScheme::GgufQ8_0)
                         && !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_DISABLE")
                         && !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_SG_DISABLE");
+                    let use_iq4_xs_mm_sg = use_gpu_dequant
+                        && m_u > 1
+                        && k_u.is_multiple_of(256)
+                        && matches!(scheme, rlx_ir::QuantScheme::GgufIQ4XS)
+                        && !rlx_ir::env::flag("RLX_METAL_IQ4XS_GEMM_DISABLE");
                     // Native NVFP4 GEMMs: `tm4`/`tm8` for the 2..=8-row verify
                     // band, and the 64×64 simdgroup tile above it. Both replace
                     // dequant-to-f32 staging + MPS. Off: RLX_METAL_NVFP4_MM_OFF.
@@ -8893,6 +8898,20 @@ impl MetalExecutable {
                             *x,
                             w_chain,
                             *dst,
+                            k_u,
+                            n_u,
+                        );
+                    } else if use_iq4_xs_mm_sg {
+                        let enc = e!();
+                        encode_iq4_xs_mm_f32_sg_wb(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            w_chain_buf,
+                            *x,
+                            w_chain,
+                            *dst,
+                            m_u,
                             k_u,
                             n_u,
                         );

@@ -14266,6 +14266,7 @@ const SDPA_PREFILL_HD256: &str = r####"kernel void sdpa_prefill_hd256(
     for (uint ki = ki_start; ki < seq_k; ++ki) {
         if ((mask_kind == 1u || mask_kind == 4u) && ki > abs_q) break;
         if (mask_kind == 2u && M[bi * k_stride + ki] < 0.5f) continue;
+        if (mask_kind == 3u && M[bias_row_base + ki] <= -1e8f) continue;
         HD256_KV_STEP(ki)
     }
     #undef HD256_KV_STEP
@@ -15746,6 +15747,8 @@ pub struct Kernels {
     pub q8_0_mm_f32_xs: ComputePipelineState,
     /// Q8_0 GEMM on simdgroup matrices for large `m` (`dequant_gguf.msl`).
     pub q8_0_mm_f32_sg: ComputePipelineState,
+    /// IQ4_XS GEMM on 64x64 simdgroup matrices (`dequant_gguf.msl`).
+    pub iq4_xs_mm_f32_sg: ComputePipelineState,
     pub q6k_mm_f32: ComputePipelineState,
     /// Fused decode-layer MLP GEMVs (m == 1). Q4_K / Q5_0 gate+up + silu/gelu;
     /// Q4_K / Q5_0 / Q6_K down + residual. Produced by `fuse_decode_mlp*`
@@ -16549,6 +16552,7 @@ impl Kernels {
             q6k_mm_f32_xs: pipeline("q6k_mm_f32_xs"),
             q8_0_mm_f32_xs: pipeline("q8_0_mm_f32_xs"),
             q8_0_mm_f32_sg: pipeline("q8_0_mm_f32_sg"),
+            iq4_xs_mm_f32_sg: pipeline("iq4_xs_mm_f32_sg"),
             q6k_mm_f32: pipeline("q6k_mm_f32"),
             q4k_swiglu_mv_f32: pipeline("q4k_swiglu_mv_f32"),
             q4k_swiglu_mv_f32_sg: pipeline("q4k_swiglu_mv_f32_sg"),
