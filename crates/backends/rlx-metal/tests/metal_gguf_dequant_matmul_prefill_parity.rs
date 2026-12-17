@@ -1153,14 +1153,26 @@ fn iq4_xs_grouped_moe_routed_and_prefill_match_cpu() {
     let mut packed = Vec::new();
     for e in 0..experts {
         let slab = &w_row[e * k * n..(e + 1) * k * n];
-        packed.extend(rlx_gguf::quantize(slab, rlx_gguf::GgmlType::IQ4XS).expect("quantize iq4_xs"));
+        packed
+            .extend(rlx_gguf::quantize(slab, rlx_gguf::GgmlType::IQ4XS).expect("quantize iq4_xs"));
     }
 
-    for (m, gemm_flag) in [(1usize, "0"), (8usize, "0"), (64usize, "0"), (128usize, "1")] {
+    for (m, gemm_flag) in [
+        (1usize, "0"),
+        (8usize, "0"),
+        (64usize, "0"),
+        (128usize, "1"),
+    ] {
         let _moe = rlx_ir::env::scoped("RLX_METAL_MOE_GEMM", gemm_flag);
         let x: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.017).sin()).collect();
         let idx: Vec<f32> = (0..m)
-            .map(|r| if m > 1 && r + 1 == m { (experts + 3) as f32 } else { (r % experts) as f32 })
+            .map(|r| {
+                if m > 1 && r + 1 == m {
+                    (experts + 3) as f32
+                } else {
+                    (r % experts) as f32
+                }
+            })
             .collect();
 
         let mut g = Graph::new("iq4_xs_grouped_moe");
@@ -1185,7 +1197,10 @@ fn iq4_xs_grouped_moe_routed_and_prefill_match_cpu() {
 
         let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
         c_cpu.set_param_typed("w", &packed, DType::U8);
-        let idx_cpu: Vec<f32> = idx.iter().map(|&v| if (v as usize) >= experts { 0.0 } else { v }).collect();
+        let idx_cpu: Vec<f32> = idx
+            .iter()
+            .map(|&v| if (v as usize) >= experts { 0.0 } else { v })
+            .collect();
         let cpu = c_cpu
             .run(&[("x", x.as_slice()), ("e", idx_cpu.as_slice())])
             .remove(0);
@@ -1212,7 +1227,10 @@ fn iq4_xs_grouped_moe_routed_and_prefill_match_cpu() {
                 .iter()
                 .map(|v| v.abs())
                 .fold(0.0f32, f32::max);
-            assert!(tail_max == 0.0, "out-of-range expert row non-zero: {tail_max}");
+            assert!(
+                tail_max == 0.0,
+                "out-of-range expert row non-zero: {tail_max}"
+            );
         }
     }
 }
@@ -1222,12 +1240,37 @@ fn iq4_xs_grouped_moe_routed_and_prefill_match_cpu() {
 #[test]
 fn iq4_xs_dense_prefill_sg_matches_cpu() {
     for m in [16usize, 64, 128] {
-        let Some(diff) = run_case(QuantScheme::GgufIQ4XS, rlx_gguf::GgmlType::IQ4XS, m, 512, 70)
-        else {
+        let Some(diff) = run_case(
+            QuantScheme::GgufIQ4XS,
+            rlx_gguf::GgmlType::IQ4XS,
+            m,
+            512,
+            70,
+        ) else {
             return;
         };
         eprintln!("iq4_xs_dense_sg m={m} k=512 n=70: max_abs={diff:.6e}");
         assert!(diff < 1e-2, "iq4_xs_dense_sg m={m} max_abs={diff}");
+    }
+}
+
+/// Verifies the dense 64x64 simdgroup-MMA `q4k_mm_f32_sg`, `q5k_mm_f32_sg`, and
+/// `q6k_mm_f32_sg` GEMMs across `m = 8, 16, 64, 128` and non-tile-aligned `n = 70`
+/// (`k = 512`) against CPU `DequantMatMul`.
+#[test]
+fn kquant_dense_prefill_sg_matches_cpu() {
+    for (scheme, ggml, label) in [
+        (QuantScheme::GgufQ4K, rlx_gguf::GgmlType::Q4K, "q4k_sg"),
+        (QuantScheme::GgufQ5K, rlx_gguf::GgmlType::Q5K, "q5k_sg"),
+        (QuantScheme::GgufQ6K, rlx_gguf::GgmlType::Q6K, "q6k_sg"),
+    ] {
+        for m in [8usize, 16, 64, 128] {
+            let Some(diff) = run_case(scheme, ggml, m, 512, 70) else {
+                return;
+            };
+            eprintln!("{label} m={m} k=512 n=70: max_abs={diff:.6e}");
+            assert!(diff < 1e-2, "{label} m={m} max_abs={diff}");
+        }
     }
 }
 
@@ -1268,11 +1311,17 @@ fn metal_d2d_copy_output_and_gpu_handles_roundtrip() {
     let mut src = build_graph();
     let _ = src.run(&[("delta", &[5.0, 6.0])]);
     assert!(src.copy_output_to_handle("state", 0, 2, 0, 4));
-    assert_eq!(src.read_gpu_handle("state").unwrap(), vec![31.0, 41.0, 5.0, 6.0]);
+    assert_eq!(
+        src.read_gpu_handle("state").unwrap(),
+        vec![31.0, 41.0, 5.0, 6.0]
+    );
 
     let mut dst = build_graph();
     assert!(dst.copy_gpu_handles_from(&src, &["state"]));
-    assert_eq!(dst.read_gpu_handle("state").unwrap(), vec![31.0, 41.0, 5.0, 6.0]);
+    assert_eq!(
+        dst.read_gpu_handle("state").unwrap(),
+        vec![31.0, 41.0, 5.0, 6.0]
+    );
 }
 
 /// Verifies `sdpa_prefill_hd256` with additive mask (`mask_kind = Bias`, `-1e9` masked tail)

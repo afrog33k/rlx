@@ -15749,6 +15749,10 @@ pub struct Kernels {
     pub q8_0_mm_f32_sg: ComputePipelineState,
     /// IQ4_XS GEMM on 64x64 simdgroup matrices (`dequant_gguf.msl`).
     pub iq4_xs_mm_f32_sg: ComputePipelineState,
+    /// Q4_K / Q5_K / Q6_K GEMMs on 64x64 simdgroup matrices (`dequant_gguf.msl`).
+    pub q4k_mm_f32_sg: ComputePipelineState,
+    pub q5k_mm_f32_sg: ComputePipelineState,
+    pub q6k_mm_f32_sg: ComputePipelineState,
     pub q6k_mm_f32: ComputePipelineState,
     /// Fused decode-layer MLP GEMVs (m == 1). Q4_K / Q5_0 gate+up + silu/gelu;
     /// Q4_K / Q5_0 / Q6_K down + residual. Produced by `fuse_decode_mlp*`
@@ -16553,6 +16557,9 @@ impl Kernels {
             q8_0_mm_f32_xs: pipeline("q8_0_mm_f32_xs"),
             q8_0_mm_f32_sg: pipeline("q8_0_mm_f32_sg"),
             iq4_xs_mm_f32_sg: pipeline("iq4_xs_mm_f32_sg"),
+            q4k_mm_f32_sg: pipeline("q4k_mm_f32_sg"),
+            q5k_mm_f32_sg: pipeline("q5k_mm_f32_sg"),
+            q6k_mm_f32_sg: pipeline("q6k_mm_f32_sg"),
             q6k_mm_f32: pipeline("q6k_mm_f32"),
             q4k_swiglu_mv_f32: pipeline("q4k_swiglu_mv_f32"),
             q4k_swiglu_mv_f32_sg: pipeline("q4k_swiglu_mv_f32_sg"),

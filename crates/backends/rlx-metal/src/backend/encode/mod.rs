@@ -8258,6 +8258,19 @@ impl MetalExecutable {
                         (None, true) => 96,
                         (None, false) => 32,
                     };
+                    let kquant_sg_ok = use_gpu_dequant
+                        && m_u >= 8
+                        && k_u.is_multiple_of(256)
+                        && !rlx_ir::env::flag("RLX_METAL_KQUANT_SG_DISABLE");
+                    let use_q4k_mm_sg = kquant_sg_ok
+                        && matches!(scheme, rlx_ir::QuantScheme::GgufQ4K)
+                        && !rlx_ir::env::flag("RLX_METAL_Q4K_GEMM_DISABLE");
+                    let use_q5k_mm_sg = kquant_sg_ok
+                        && matches!(scheme, rlx_ir::QuantScheme::GgufQ5K)
+                        && !rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE");
+                    let use_q6k_mm_sg = kquant_sg_ok
+                        && matches!(scheme, rlx_ir::QuantScheme::GgufQ6K)
+                        && !rlx_ir::env::flag("RLX_METAL_Q6K_GEMM_DISABLE");
                     let use_fused_q4k_mm = use_gpu_dequant
                         && m_u > 1
                         && m_u <= q4k_gemm_max_m
@@ -8906,6 +8919,27 @@ impl MetalExecutable {
                         encode_iq4_xs_mm_f32_sg_wb(
                             enc,
                             k,
+                            &self.arena.buffer,
+                            w_chain_buf,
+                            *x,
+                            w_chain,
+                            *dst,
+                            m_u,
+                            k_u,
+                            n_u,
+                        );
+                    } else if use_q4k_mm_sg || use_q5k_mm_sg || use_q6k_mm_sg {
+                        let enc = e!();
+                        let pipe = if use_q4k_mm_sg {
+                            &k.q4k_mm_f32_sg
+                        } else if use_q5k_mm_sg {
+                            &k.q5k_mm_f32_sg
+                        } else {
+                            &k.q6k_mm_f32_sg
+                        };
+                        encode_gguf_mm_f32_sg_wb(
+                            enc,
+                            pipe,
                             &self.arena.buffer,
                             w_chain_buf,
                             *x,

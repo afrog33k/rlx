@@ -1684,7 +1684,147 @@ kernel void iq4_xs_mm_f32_sg(
     }
 }
 
-// ── Simdgroup-cooperative Q8_0 GEMV ────────────────────────────────────────
+inline void dq_kquant_q4k_8(
+    device const uchar* blk, uint sb, uint kq, thread float4& lo, thread float4& hi
+) {
+    const float d    = dq_read_f16(blk, 0u);
+    const float dmin = dq_read_f16(blk, 2u);
+    uint sc, mv;
+    dq_get_scale_min_k4(blk + 4u, sb, sc, mv);
+    const float dl = d * float(sc), ml = dmin * float(mv);
+    const uint g = sb >> 1u;
+    const bool is_hi = (sb & 1u) != 0u;
+    device const uchar* qs = blk + 16u + g * 32u + kq;
+    for (uint t = 0u; t < 8u; ++t) {
+        const uchar qbyte = qs[t];
+        const uint nib = is_hi ? (uint(qbyte) >> 4) : (uint(qbyte) & 0x0Fu);
+        const float v = dl * float(nib) - ml;
+        if (t < 4u) { lo[t] = v; } else { hi[t - 4u] = v; }
+    }
+}
+
+inline void dq_kquant_q5k_8(
+    device const uchar* blk, uint sb, uint kq, thread float4& lo, thread float4& hi
+) {
+    const float d    = dq_read_f16(blk, 0u);
+    const float dmin = dq_read_f16(blk, 2u);
+    uint sc, mv;
+    dq_get_scale_min_k4(blk + 4u, sb, sc, mv);
+    const float dl = d * float(sc), ml = dmin * float(mv);
+    const uint g = sb >> 1u;
+    const bool is_hi = (sb & 1u) != 0u;
+    const uint um = 1u << sb;
+    device const uchar* qh = blk + 16u + kq;
+    device const uchar* ql = blk + 48u + g * 32u + kq;
+    for (uint t = 0u; t < 8u; ++t) {
+        const uchar qbyte = ql[t];
+        const uint lo4 = is_hi ? (uint(qbyte) >> 4) : (uint(qbyte) & 0x0Fu);
+        const uint hi1 = (uint(qh[t]) & um) ? 16u : 0u;
+        const float v = dl * float(lo4 + hi1) - ml;
+        if (t < 4u) { lo[t] = v; } else { hi[t - 4u] = v; }
+    }
+}
+
+inline void dq_kquant_q6k_8(
+    device const uchar* blk, uint sb, uint kq, thread float4& lo, thread float4& hi
+) {
+    const float d = dq_read_f16(blk, 208u);
+    const uint h = sb >> 2u;
+    const uint qp = sb & 3u;
+    const uint is = kq >> 4u;
+    const float sc_val = float(int8_t(blk[192u + h * 8u + 2u * qp + is]));
+    const float dl = d * sc_val;
+    const uint qh_shift = 2u * qp;
+    const bool hi_nib = (qp >> 1u) != 0u;
+    device const uchar* ql = blk + h * 64u + (qp & 1u) * 32u + kq;
+    device const uchar* qh = blk + 128u + h * 32u + kq;
+    for (uint t = 0u; t < 8u; ++t) {
+        const uint ql_nib = hi_nib ? (uint(ql[t]) >> 4) : (uint(ql[t]) & 0x0Fu);
+        const uint qh_bits = (uint(qh[t]) >> qh_shift) & 3u;
+        const int q_int = int(ql_nib | (qh_bits << 4u)) - 32;
+        const float v = dl * float(q_int);
+        if (t < 4u) { lo[t] = v; } else { hi[t - 4u] = v; }
+    }
+}
+
+// Shared 64x64 simdgroup-MMA GEMM core for 256-elem GGUF superblock quants (`Q4_K`, `Q5_K`, `Q6_K`).
+#define GGUF_KQUANT_SG64_KERNEL(KNAME, BLK_BYTES, DEQUANT_FN) \
+kernel void KNAME( \
+    device float* arena     [[buffer(0)]], \
+    constant ulong& x_off   [[buffer(1)]], \
+    constant ulong& w_off   [[buffer(2)]], \
+    constant ulong& dst_off [[buffer(3)]], \
+    constant uint& m_dim    [[buffer(4)]], \
+    constant uint& k_dim    [[buffer(5)]], \
+    constant uint& n_dim    [[buffer(6)]], \
+    device const uchar* wbuf [[buffer(7)]], \
+    uint2 tgid  [[threadgroup_position_in_grid]], \
+    ushort sgid [[simdgroup_index_in_threadgroup]], \
+    ushort slid [[thread_index_in_simdgroup]] \
+) { \
+    if (m_dim == 0u || n_dim == 0u) return; \
+    threadgroup float sh[Q80_SG_T * Q80_SG_T]; \
+    threadgroup float* As = sh; \
+    threadgroup float* Bs = sh + Q80_SG_T * Q80_SG_K; \
+    const uint row0 = tgid.x * Q80_SG_T; \
+    const uint col0 = tgid.y * Q80_SG_T; \
+    const uint tix  = (uint)sgid * 32u + (uint)slid; \
+    const uint lane = tix >> 2u; \
+    const uint kq   = (tix & 3u) * 8u; \
+    const uint nblocks = k_dim / DQ_QK_K; \
+    const uint nsub = nblocks * 8u; \
+    const bool row_ok = row0 + lane < m_dim; \
+    const bool col_ok = col0 + lane < n_dim; \
+    device const float* x   = (device const float*)((device char*)arena + x_off); \
+    device float*       dst = (device float*)((device char*)arena + dst_off); \
+    device const float* xrow = x + (ulong)min(row0 + lane, m_dim - 1u) * k_dim; \
+    device const uchar* wcol = wbuf + w_off \
+                             + (ulong)min(col0 + lane, n_dim - 1u) * nblocks * (BLK_BYTES); \
+    simdgroup_float8x8 acc[8]; \
+    for (uint j = 0u; j < 8u; ++j) acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    for (uint hh = 0u; hh < nsub; ++hh) { \
+        const uint k0 = hh * Q80_SG_K; \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        float4 a0 = row_ok ? *(device const float4*)(xrow + k0 + kq)      : float4(0.0f); \
+        float4 a1 = row_ok ? *(device const float4*)(xrow + k0 + kq + 4u) : float4(0.0f); \
+        *(threadgroup float4*)(As + lane * Q80_SG_K + kq)      = a0; \
+        *(threadgroup float4*)(As + lane * Q80_SG_K + kq + 4u) = a1; \
+        float4 lo = float4(0.0f), hi = float4(0.0f); \
+        if (col_ok) { \
+            const uint blk_idx = hh >> 3u; \
+            const uint sb = hh & 7u; \
+            device const uchar* blk = wcol + (ulong)blk_idx * (BLK_BYTES); \
+            DEQUANT_FN(blk, sb, kq, lo, hi); \
+        } \
+        *(threadgroup float4*)(Bs + lane * Q80_SG_K + kq)      = lo; \
+        *(threadgroup float4*)(Bs + lane * Q80_SG_K + kq + 4u) = hi; \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        for (uint ks = 0u; ks < Q80_SG_K; ks += 8u) { \
+            simdgroup_float8x8 a; \
+            simdgroup_load(a, As + (uint)sgid * 8u * Q80_SG_K + ks, Q80_SG_K); \
+            for (uint j = 0u; j < 8u; ++j) { \
+                simdgroup_float8x8 w; \
+                simdgroup_load(w, Bs + j * 8u * Q80_SG_K + ks, Q80_SG_K, ulong2(0, 0), true); \
+                simdgroup_multiply_accumulate(acc[j], a, w, acc[j]); \
+            } \
+        } \
+    } \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    for (uint j = 0u; j < 8u; ++j) \
+        simdgroup_store(acc[j], sh + (uint)sgid * 8u * Q80_SG_T + j * 8u, Q80_SG_T); \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    for (uint i = 0u; i < 16u; ++i) { \
+        const uint idx = i * 256u + tix; \
+        const uint r = row0 + idx / Q80_SG_T, c = col0 + idx % Q80_SG_T; \
+        if (r < m_dim && c < n_dim) dst[(ulong)r * n_dim + c] = sh[idx]; \
+    } \
+}
+
+GGUF_KQUANT_SG64_KERNEL(q4k_mm_f32_sg, 144u, dq_kquant_q4k_8)
+GGUF_KQUANT_SG64_KERNEL(q5k_mm_f32_sg, 176u, dq_kquant_q5k_8)
+GGUF_KQUANT_SG64_KERNEL(q6k_mm_f32_sg, 210u, dq_kquant_q6k_8)
+
+#undef GGUF_KQUANT_SG64_KERNEL
 //
 // Same math as `q8_0_mv_f32` but 32 threads cooperate on Q8_0_NR0 output rows
 // (NSG simdgroups per threadgroup), each thread summing NB=8 of the 32 block

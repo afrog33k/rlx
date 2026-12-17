@@ -5516,12 +5516,11 @@ pub(crate) fn encode_q8_0_mm_f32_sg_wb(
     enc.dispatch_thread_groups(grid, tg);
 }
 
-/// Dense IQ4_XS GEMM on 64x64 simdgroup-MMA tiles (`iq4_xs_mm_f32_sg`), reading weights
-/// from `w_buffer` (or the main arena buffer when shared).
+/// Shared launcher for dense GGUF GEMMs on 64x64 simdgroup-MMA tiles (`wbuf` at buffer 7).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_iq4_xs_mm_f32_sg_wb(
+pub(crate) fn encode_gguf_mm_f32_sg_wb(
     enc: &crate::mtl::ComputeCommandEncoderRef,
-    k: &crate::kernels::Kernels,
+    pipeline: &crate::mtl::ComputePipelineState,
     buffer: &crate::mtl::Buffer,
     w_buffer: &crate::mtl::Buffer,
     x: usize,
@@ -5531,7 +5530,7 @@ pub(crate) fn encode_iq4_xs_mm_f32_sg_wb(
     k_dim: usize,
     n_dim: usize,
 ) {
-    enc.set_compute_pipeline_state(&k.iq4_xs_mm_f32_sg);
+    enc.set_compute_pipeline_state(pipeline);
     enc.set_buffer(0, Some(buffer), 0);
     enc.set_buffer(7, Some(w_buffer), 0);
     let x_u = x as u64;
@@ -5558,6 +5557,35 @@ pub(crate) fn encode_iq4_xs_mm_f32_sg_wb(
         depth: 1,
     };
     enc.dispatch_thread_groups(grid, tg);
+}
+
+/// Dense IQ4_XS GEMM on 64x64 simdgroup-MMA tiles (`iq4_xs_mm_f32_sg`), reading weights
+/// from `w_buffer` (or the main arena buffer when shared).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_iq4_xs_mm_f32_sg_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    encode_gguf_mm_f32_sg_wb(
+        enc,
+        &k.iq4_xs_mm_f32_sg,
+        buffer,
+        w_buffer,
+        x,
+        w_q,
+        dst,
+        m_dim,
+        k_dim,
+        n_dim,
+    );
 }
 
 pub(crate) fn encode_qk_mm_f32_xs(
@@ -7438,10 +7466,12 @@ pub(crate) fn gguf_fused_gemm_taken(scheme: rlx_ir::QuantScheme, m: usize, k: us
         return false;
     }
     let capped = m <= gguf_fused_gemm_max_m() && k.is_multiple_of(256);
+    let kquant_sg =
+        m >= 8 && k.is_multiple_of(256) && !rlx_ir::env::flag("RLX_METAL_KQUANT_SG_DISABLE");
     match scheme {
-        Q::GgufQ4K => capped && !rlx_ir::env::flag("RLX_METAL_Q4K_GEMM_DISABLE"),
-        Q::GgufQ5K => capped && !rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE"),
-        Q::GgufQ6K => capped && !rlx_ir::env::flag("RLX_METAL_Q6K_GEMM_DISABLE"),
+        Q::GgufQ4K => (capped || kquant_sg) && !rlx_ir::env::flag("RLX_METAL_Q4K_GEMM_DISABLE"),
+        Q::GgufQ5K => (capped || kquant_sg) && !rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE"),
+        Q::GgufQ6K => (capped || kquant_sg) && !rlx_ir::env::flag("RLX_METAL_Q6K_GEMM_DISABLE"),
         Q::GgufQ8_0 => {
             !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_DISABLE")
                 && (capped
