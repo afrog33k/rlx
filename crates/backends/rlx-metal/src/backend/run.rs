@@ -431,6 +431,9 @@ impl MetalExecutable {
         let seq_limit: usize = rlx_ir::env::var("RLX_METAL_THUNK_SEQ")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
+        let seq_skip: usize = rlx_ir::env::var("RLX_METAL_THUNK_SEQ_SKIP")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         let print_seq = if seq_limit > 0 && n >= 1000 {
             static SEEN: std::sync::Mutex<Option<std::collections::HashSet<usize>>> =
                 std::sync::Mutex::new(None);
@@ -441,6 +444,8 @@ impl MetalExecutable {
         } else {
             false
         };
+        let mut non_nop_seen: usize = 0;
+        let mut seq_printed: usize = 0;
         let shapes_on = crate::thunk_profile::shapes_enabled();
         // Warm: make every arena region + weight page resident so the timed
         // per-op runs measure steady-state GPU work, not first-touch faults.
@@ -450,11 +455,13 @@ impl MetalExecutable {
             if name == "nop" {
                 continue;
             }
-            let seq_hit = print_seq && i < seq_limit;
+            let seq_hit = print_seq && non_nop_seen >= seq_skip && seq_printed < seq_limit;
+            non_nop_seen += 1;
             let key = (shapes_on || seq_hit)
                 .then(|| thunk_shape_key(&self.schedule.thunks[i], name));
             if seq_hit && let Some(ref k) = key {
                 eprintln!("[thunk-seq] n={n} i={i} {k}");
+                seq_printed += 1;
             }
             // wait=false hands back the committed buffer (wait=true consumes it
             // and returns None); wait here, then read its GPU window.

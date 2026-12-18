@@ -577,6 +577,7 @@ impl MetalExecutable {
         let trace_thunks = thunk_range
             .as_ref()
             .map_or(self.schedule.thunks.len(), |r| r.len());
+        let mut trace_cbs: u32 = 1;
         let t_run_start = if trace {
             Some(std::time::Instant::now())
         } else {
@@ -647,12 +648,19 @@ impl MetalExecutable {
         let flush_deferred_host =
             |cmd_buf: &mut crate::mtl::CommandBuffer,
              enc: &mut Option<crate::mtl::ComputeCommandEncoder>,
-             deferred: &mut Vec<DeferredHostOp>| {
+             deferred: &mut Vec<DeferredHostOp>,
+             trace_cbs: &mut u32| {
                 if deferred.is_empty() {
                     return;
                 }
                 if let Some(active) = enc.take() {
                     active.end_encoding();
+                }
+                if trace {
+                    *trace_cbs += 1;
+                    eprintln!(
+                        "[metal-trace-sync] thunks={trace_thunks} at_thunk=? name=deferred_host"
+                    );
                 }
                 cmd_buf.commit();
                 cmd_buf.wait_until_completed();
@@ -1373,7 +1381,7 @@ impl MetalExecutable {
 
         macro_rules! e {
             () => {{
-                flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host);
+                flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host, &mut trace_cbs);
                 if enc.is_none() {
                     let dispatch_ty = if concurrent_cell.get() {
                         crate::mtl::MTLDispatchType::Concurrent
@@ -1405,20 +1413,38 @@ impl MetalExecutable {
                 if narrow_batch.is_some() {
                     flush_pending_narrow_batch(e!(), k, &self.arena.buffer, &mut narrow_batch);
                 }
-                flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host);
+                flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host, &mut trace_cbs);
                 if let Some(active) = enc.take() {
                     active.end_encoding();
                 }
             }};
         }
+        macro_rules! trace_sync {
+            ($at:expr) => {
+                if trace {
+                    trace_cbs += 1;
+                    let at: Option<usize> = $at;
+                    match at {
+                        Some(ti) => eprintln!(
+                            "[metal-trace-sync] thunks={trace_thunks} at_thunk={ti} name={}",
+                            crate::thunk::thunk_name(&self.schedule.thunks[ti])
+                        ),
+                        None => eprintln!(
+                            "[metal-trace-sync] thunks={trace_thunks} at_thunk=? name=deferred_host"
+                        ),
+                    }
+                }
+            };
+        }
         /// Commit + wait so MPS matmul / compute producers finish before a
         /// compute consumer reads the same arena slot (Gemma E2B gate→gelu).
         macro_rules! sync_gpu {
-            () => {{
-                flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host);
+            ($at:expr) => {{
+                flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host, &mut trace_cbs);
                 if let Some(active) = enc.take() {
                     active.end_encoding();
                 }
+                trace_sync!(Some($at));
                 cmd_buf.commit();
                 cmd_buf.wait_until_completed();
                 check_cmd_buf_status(&cmd_buf, "sync_gpu");
@@ -1753,6 +1779,7 @@ impl MetalExecutable {
                     // Metal *device* storage) are still host-representable and
                     // convert correctly here.
                     end_msl!();
+                    trace_sync!(Some(idx));
                     cmd_buf.commit();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -1772,6 +1799,7 @@ impl MetalExecutable {
                         continue;
                     }
                     end_msl!();
+                    trace_sync!(Some(idx));
                     cmd_buf.commit();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -2382,10 +2410,11 @@ impl MetalExecutable {
                         continue;
                     }
                     if arena_off_large(*src) || arena_off_large(*dst) {
-                        flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host);
+                        flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host, &mut trace_cbs);
                         if let Some(active) = enc.take() {
                             active.end_encoding();
                         }
+                        trace_sync!(Some(idx));
                         cmd_buf.commit();
                         cmd_buf.wait_until_completed();
                         cmd_buf = dev.queue.new_command_buffer().to_owned();
@@ -2397,7 +2426,7 @@ impl MetalExecutable {
                             len as usize,
                         );
                     } else {
-                        sync_gpu!();
+                        sync_gpu!(idx);
                         encode_gelu_approx_out(e!(), k, &self.arena.buffer, *src, *dst, len);
                     }
                 }
@@ -2425,10 +2454,11 @@ impl MetalExecutable {
                         && arena_off_large(*data)
                         && matches!(*dt, crate::thunk::HalfFlag::F32)
                     {
-                        flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host);
+                        flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host, &mut trace_cbs);
                         if let Some(active) = enc.take() {
                             active.end_encoding();
                         }
+                        trace_sync!(Some(idx));
                         cmd_buf.commit();
                         cmd_buf.wait_until_completed();
                         cmd_buf = dev.queue.new_command_buffer().to_owned();
@@ -4110,6 +4140,7 @@ impl MetalExecutable {
                         // this, a dY computed earlier in the same command
                         // buffer read as zeros, and so did every gradient.
                         end_msl!();
+                        trace_sync!(Some(idx));
                         cmd_buf.commit();
                         cmd_buf.wait_until_completed();
                         cmd_buf = dev.queue.new_command_buffer().to_owned();
@@ -5631,6 +5662,7 @@ impl MetalExecutable {
                     } else {
                         // Mid-shape concat — sync + host copy fallback.
                         end_msl!();
+                        trace_sync!(Some(idx));
                         cmd_buf.commit();
                         cmd_buf.wait_until_completed();
                         let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -6415,6 +6447,7 @@ impl MetalExecutable {
                             // Host kernel over the arena: the GPU work that
                             // wrote its inputs must have run first.
                             end_msl!();
+                            trace_sync!(Some(idx));
                             cmd_buf.commit();
                             cmd_buf.wait_until_completed();
                             cmd_buf = dev.queue.new_command_buffer().to_owned();
@@ -6454,6 +6487,7 @@ impl MetalExecutable {
                         // shared-storage buffers on Apple Silicon, so
                         // there's no copy.
                         end_msl!();
+                        trace_sync!(Some(idx));
                         cmd_buf.commit();
                         cmd_buf.wait_until_completed();
 
@@ -6528,6 +6562,7 @@ impl MetalExecutable {
                     // at planning time); `crate::spd::eval` widens f32→f64,
                     // runs `rlx_cpu::spd`, and narrows back.
                     end_msl!();
+                    trace_sync!(Some(idx));
                     cmd_buf.commit();
                     cmd_buf.wait_until_completed();
 
@@ -6584,6 +6619,7 @@ impl MetalExecutable {
                     max_list_entries,
                 } => {
                     end_msl!();
+                    trace_sync!(Some(idx));
                     cmd_buf.commit();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -6680,6 +6716,7 @@ impl MetalExecutable {
                     max_anisotropy,
                 } => {
                     end_msl!();
+                    trace_sync!(Some(idx));
                     cmd_buf.commit();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -6746,6 +6783,7 @@ impl MetalExecutable {
                     max_list_entries,
                 } => {
                     end_msl!();
+                    trace_sync!(Some(idx));
                     cmd_buf.commit();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -6798,6 +6836,7 @@ impl MetalExecutable {
                     max_list_entries,
                 } => {
                     end_msl!();
+                    trace_sync!(Some(idx));
                     cmd_buf.commit();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -6859,6 +6898,7 @@ impl MetalExecutable {
                     repeat_factor,
                 } => {
                     end_msl!();
+                    trace_sync!(Some(idx));
                     cmd_buf.commit();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -6926,6 +6966,7 @@ impl MetalExecutable {
                         // restart cmd_buf. No copies on Apple Silicon
                         // (shared-storage buffer is host-addressable).
                         end_msl!();
+                        trace_sync!(Some(idx));
                         cmd_buf.commit();
                         cmd_buf.wait_until_completed();
                         let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -6981,6 +7022,7 @@ impl MetalExecutable {
                     // against the unified-memory arena, restart cmd_buf. No
                     // copies on Apple Silicon.
                     end_msl!();
+                    trace_sync!(Some(idx));
                     cmd_buf.commit();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -7062,6 +7104,7 @@ impl MetalExecutable {
                     // run the compiled scan body loop on the CPU against the
                     // unified-memory arena, restart cmd_buf.
                     end_msl!();
+                    trace_sync!(Some(idx));
                     cmd_buf.commit();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -7072,6 +7115,7 @@ impl MetalExecutable {
                 }
                 Thunk::HostOp { desc } => {
                     end_msl!();
+                    trace_sync!(Some(idx));
                     cmd_buf.commit();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -7118,6 +7162,7 @@ impl MetalExecutable {
 
                 Thunk::CpuIndexing { thunk } => {
                     end_msl!();
+                    trace_sync!(Some(idx));
                     cmd_buf.commit();
                     cmd_buf.wait_until_completed();
                     check_cmd_buf_status(&cmd_buf, "CpuIndexing (scatter/gather host read)");
@@ -7138,6 +7183,7 @@ impl MetalExecutable {
                     n_mels,
                 } => {
                     end_msl!();
+                    trace_sync!(Some(idx));
                     cmd_buf.commit();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -7167,6 +7213,7 @@ impl MetalExecutable {
                     n_mels,
                 } => {
                     end_msl!();
+                    trace_sync!(Some(idx));
                     cmd_buf.commit();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -7253,6 +7300,7 @@ impl MetalExecutable {
                         // Ort / Bnns parity streams: unified-memory host fill.
                         rlx_ir::RngBackend::Ort | rlx_ir::RngBackend::Bnns => {
                             end_msl!();
+                            trace_sync!(Some(idx));
                             cmd_buf.commit();
                             cmd_buf.wait_until_completed();
                             let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -7319,6 +7367,7 @@ impl MetalExecutable {
                         }
                         rlx_ir::RngBackend::Ort | rlx_ir::RngBackend::Bnns => {
                             end_msl!();
+                            trace_sync!(Some(idx));
                             cmd_buf.commit();
                             cmd_buf.wait_until_completed();
                             let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -7358,6 +7407,7 @@ impl MetalExecutable {
                     dw_dil,
                 } => {
                     end_msl!();
+                    trace_sync!(Some(idx));
                     cmd_buf.commit();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -10447,7 +10497,7 @@ impl MetalExecutable {
                         // The grouped path below syncs for the same reason. This
                         // costs a flush per call but keeps the fused GEMV and
                         // still avoids the host sort/unpermute.
-                        sync_gpu!();
+                        sync_gpu!(idx);
                         encode_dequant_grouped_matmul_gguf_per_row(
                             e!(),
                             k,
@@ -10483,7 +10533,7 @@ impl MetalExecutable {
                         // first, then let the helper drive its own command
                         // buffer. `sync_gpu!` leaves `cmd_buf` fresh for the
                         // thunks that follow.
-                        sync_gpu!();
+                        sync_gpu!(idx);
                         encode_dequant_grouped_matmul_gguf(
                             &dev.queue,
                             k,
@@ -11271,12 +11321,18 @@ impl MetalExecutable {
                     .duration_since(t_commit_done.unwrap())
                     .as_secs_f64()
                     * 1e6;
+                let (start, end) = (first_cmd_buf.gpu_start_time(), cmd_buf.gpu_end_time());
+                let span_ms = if start > 0.0 && end > start {
+                    (end - start) * 1e3
+                } else {
+                    0.0
+                };
                 let queue_us = (block_us - gpu_us).max(0.0);
                 let tail_us = (wait_us - block_us).max(0.0);
                 eprintln!(
                     "[metal-trace] t0_ms={t0_ms:.3} t1_ms={t1_ms:.3} thunks={trace_thunks} \
 encode={enc_us:.1}µs commit={commit_us:.1}µs wait={wait_us:.1}µs \
-(gpu={gpu_us:.1} queue={queue_us:.1} tail={tail_us:.1})"
+(gpu={gpu_us:.1} queue={queue_us:.1} tail={tail_us:.1}) span_ms={span_ms:.3} cbs={trace_cbs}"
                 );
             }
             None
@@ -11297,7 +11353,7 @@ encode={enc_us:.1}µs commit={commit_us:.1}µs wait={wait_us:.1}µs \
                     * 1e6;
                 eprintln!(
                     "[metal-trace] t0_ms={t0_ms:.3} t1_ms={t1_ms:.3} thunks={trace_thunks} \
-encode={enc_us:.1}µs commit={commit_us:.1}µs (wait deferred)"
+encode={enc_us:.1}µs commit={commit_us:.1}µs (wait deferred) span_ms=0.000 cbs={trace_cbs}"
                 );
             }
             Some(cmd_buf)
@@ -11556,15 +11612,6 @@ mod q8_multi_scan_tests {
     //! the adjacency, disjointness, fence and width rules are pinned without a
     //! graph.
     use super::*;
-
-fn trace_clock_ms(t: std::time::Instant) -> f64 {
-    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let t0 = *T0.get_or_init(|| t);
-    t.checked_duration_since(t0)
-        .unwrap_or_default()
-        .as_secs_f64()
-        * 1e3
-}
     use rlx_ir::QuantScheme;
 
     fn gemv(x: usize, w: usize, dst: usize, k: u32, n: u32) -> Thunk {
