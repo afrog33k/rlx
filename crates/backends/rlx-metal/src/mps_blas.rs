@@ -496,3 +496,48 @@ pub fn encode_mps_sgemm_t_bufs(
         ];
     }
 }
+
+/// Mixed-precision `C[:, n0 .. n0 + t] = A · Bᵀ` where `A` is F16 `[m, k]`,
+/// `B` is F16 `[t, k]` row-major (dequantized GGUF row tile), and `C` is F32 `[m, n]`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mps_hgemm_f32out_bt_cols(
+    cmd_buf: &CommandBufferRef,
+    a_buf: &Buffer,
+    a_off: usize,
+    b_buf: &Buffer,
+    b_off: usize,
+    c_buf: &Buffer,
+    c_off: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+    n0: usize,
+    t: usize,
+) {
+    let _guard = CACHE_GUARD.read().expect("MPS cache guard poisoned");
+    unsafe {
+        let a_mat = get_or_build_matrix(a_buf, a_off, m, k, mps_dtype::Float16);
+        let b_mat = get_or_build_matrix(b_buf, b_off, t, k, mps_dtype::Float16);
+        let c_mat = get_or_build_matrix(c_buf, c_off, m, n, mps_dtype::Float32);
+        let kernel = get_or_build_kernel(m, k, t, false, true);
+        let sub_tile = n0 > 0 || t < n;
+        if sub_tile {
+            let origin = crate::mtl::MTLOrigin {
+                x: 0,
+                y: n0 as u64,
+                z: 0,
+            };
+            let _: () = msg_send![kernel, setResultMatrixOrigin: origin];
+        }
+        let _: () = msg_send![kernel,
+            encodeToCommandBuffer: cmd_buf
+            leftMatrix: a_mat
+            rightMatrix: b_mat
+            resultMatrix: c_mat
+        ];
+        if sub_tile {
+            let zero = crate::mtl::MTLOrigin::default();
+            let _: () = msg_send![kernel, setResultMatrixOrigin: zero];
+        }
+    }
+}

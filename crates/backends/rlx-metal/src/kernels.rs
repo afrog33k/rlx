@@ -12373,6 +12373,356 @@ kernel void gated_delta_net_sg(
     }
 }
 
+// ── Wave 13A Pillar 2: Chunkwise parallel WY/UT GatedDeltaNet (C=32, n=128) ──
+struct GdnChunk32Args {
+    ulong q_off;
+    ulong k_off;
+    ulong v_off;
+    ulong g_off;
+    ulong beta_off;
+    ulong state_off;
+    ulong dst_off;
+    ulong w_scr_off;
+    ulong u_scr_off;
+    ulong m_scr_off;
+    ulong g_scr_off;
+    uint batch;
+    uint seq;
+    uint heads;
+    uint use_carry;
+};
+
+kernel void gated_delta_net_chunk32_prep(
+    device const float* arena       [[buffer(0)]],
+    device float* scratch           [[buffer(1)]],
+    constant GdnChunk32Args& args   [[buffer(2)]],
+    uint3 tgpig                     [[threadgroup_position_in_grid]],
+    uint3 tpitg                     [[thread_position_in_threadgroup]]
+) {
+    constexpr uint C = 32u;
+    constexpr uint N = 128u;
+    constexpr uint PAD = 36u;
+    threadgroup float K_tile[C * PAD];
+    threadgroup float Q_tile[C * PAD];
+    threadgroup float T_sh[C * PAD];
+    threadgroup float G_sh[C];
+    threadgroup float beta_sh[C];
+
+    const uint lane = tpitg.x;
+    const uint sgid = tpitg.y;
+    const uint tid = sgid * 32u + lane;
+    const uint ci = tgpig.x;
+    const uint hi = tgpig.y;
+    const uint bi = tgpig.z;
+    const uint s = args.seq;
+    const uint h = args.heads;
+    if (bi >= args.batch || hi >= h || ci * C >= s) return;
+
+    const uint t0 = ci * C;
+    const uint L = min(C, s - t0);
+    const uint num_chunks = (s + C - 1u) / C;
+    const uint hs_n = h * N;
+
+    if (sgid == 0u) {
+        const ulong gb_base = (ulong(bi) * ulong(s) + ulong(t0)) * ulong(h) + ulong(hi);
+        const float gt = (lane < L) ? arena[args.g_off + gb_base + ulong(lane) * ulong(h)] : 0.0f;
+        const float bt = (lane < L) ? arena[args.beta_off + gb_base + ulong(lane) * ulong(h)] : 0.0f;
+        const float gsum = simd_prefix_inclusive_sum(gt);
+        G_sh[lane] = gsum;
+        beta_sh[lane] = bt;
+        if (lane < L) {
+            scratch[args.g_scr_off + (ulong(bi * h + hi) * ulong(s) + ulong(t0 + lane))] = gsum;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint lr = tid >> 5u;
+    const uint lc = tid & 31u;
+    const ulong bh_qkv = ulong(bi) * ulong(s) * ulong(hs_n) + ulong(t0) * ulong(hs_n) + ulong(hi * N);
+
+    simdgroup_float8x8 kk[4], qk[4];
+    for (uint nj = 0u; nj < 4u; ++nj) {
+        kk[nj] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        qk[nj] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    for (uint d0 = 0u; d0 < N; d0 += 32u) {
+        for (uint rr = lr; rr < C; rr += 4u) {
+            if (rr < L) {
+                const ulong qoff = bh_qkv + ulong(rr) * ulong(hs_n) + ulong(d0 + lc);
+                K_tile[rr * PAD + lc] = arena[args.k_off + qoff];
+                Q_tile[rr * PAD + lc] = arena[args.q_off + qoff];
+            } else {
+                K_tile[rr * PAD + lc] = 0.0f;
+                Q_tile[rr * PAD + lc] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kd = 0u; kd < 32u; kd += 8u) {
+            simdgroup_float8x8 km_a, qm_a;
+            simdgroup_load(km_a, K_tile + sgid * 8u * PAD + kd, PAD);
+            simdgroup_load(qm_a, Q_tile + sgid * 8u * PAD + kd, PAD);
+            for (uint nj = 0u; nj < 4u; ++nj) {
+                simdgroup_float8x8 km_b;
+                simdgroup_load(km_b, K_tile + nj * 8u * PAD + kd, PAD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(kk[nj], km_a, km_b, kk[nj]);
+                simdgroup_multiply_accumulate(qk[nj], qm_a, km_b, qk[nj]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint nj = 0u; nj < 4u; ++nj) {
+        simdgroup_store(qk[nj], Q_tile + sgid * 8u * PAD + nj * 8u, PAD);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const ulong m_base = args.m_scr_off + (ulong(bi * h + hi) * ulong(num_chunks) + ulong(ci)) * 1024ul;
+    for (uint idx = tid; idx < 1024u; idx += 128u) {
+        const uint r = idx >> 5u;
+        const uint c = idx & 31u;
+        const float val = (c <= r && r < L)
+            ? exp(clamp(G_sh[r] - G_sh[c], -88.0f, 88.0f)) * Q_tile[r * PAD + c]
+            : 0.0f;
+        scratch[m_base + idx] = val;
+    }
+
+    for (uint nj = 0u; nj < 4u; ++nj) {
+        simdgroup_store(kk[nj], K_tile + sgid * 8u * PAD + nj * 8u, PAD);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < 1024u; idx += 128u) {
+        const uint r = idx >> 5u;
+        const uint c = idx & 31u;
+        const float a = (c < r && r < L)
+            ? beta_sh[r] * exp(clamp(G_sh[r] - G_sh[c], -88.0f, 88.0f)) * K_tile[r * PAD + c]
+            : 0.0f;
+        K_tile[r * PAD + c] = a;
+        T_sh[r * PAD + c] = (r == c) ? 1.0f : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgid == 0u) {
+        for (uint i = 1u; i < L; ++i) {
+            if (lane < i) {
+                float sum = 0.0f;
+                for (uint r = lane; r < i; ++r) {
+                    sum = fma(-K_tile[i * PAD + r], T_sh[r * PAD + lane], sum);
+                }
+                T_sh[i * PAD + lane] = sum;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const ulong wu_bh = (ulong(bi * h + hi) * ulong(s) + ulong(t0)) * ulong(N);
+    for (uint d0 = 0u; d0 < N; d0 += 32u) {
+        for (uint rr = lr; rr < C; rr += 4u) {
+            if (rr < L) {
+                const ulong qoff = bh_qkv + ulong(rr) * ulong(hs_n) + ulong(d0 + lc);
+                const float bt = beta_sh[rr];
+                K_tile[rr * PAD + lc] = (bt * exp(clamp(G_sh[rr], -88.0f, 88.0f))) * arena[args.k_off + qoff];
+                Q_tile[rr * PAD + lc] = bt * arena[args.v_off + qoff];
+            } else {
+                K_tile[rr * PAD + lc] = 0.0f;
+                Q_tile[rr * PAD + lc] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 w_acc[4], u_acc[4];
+        for (uint nj = 0u; nj < 4u; ++nj) {
+            w_acc[nj] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            u_acc[nj] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+        for (uint kt = 0u; kt < C; kt += 8u) {
+            simdgroup_float8x8 tm;
+            simdgroup_load(tm, T_sh + sgid * 8u * PAD + kt, PAD);
+            for (uint nj = 0u; nj < 4u; ++nj) {
+                simdgroup_float8x8 km, vm;
+                simdgroup_load(km, K_tile + kt * PAD + nj * 8u, PAD);
+                simdgroup_load(vm, Q_tile + kt * PAD + nj * 8u, PAD);
+                simdgroup_multiply_accumulate(w_acc[nj], tm, km, w_acc[nj]);
+                simdgroup_multiply_accumulate(u_acc[nj], tm, vm, u_acc[nj]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint nj = 0u; nj < 4u; ++nj) {
+            simdgroup_store(w_acc[nj], K_tile + sgid * 8u * PAD + nj * 8u, PAD);
+            simdgroup_store(u_acc[nj], Q_tile + sgid * 8u * PAD + nj * 8u, PAD);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint rr = lr; rr < L; rr += 4u) {
+            const ulong out_idx = wu_bh + ulong(rr) * ulong(N) + ulong(d0 + lc);
+            scratch[args.w_scr_off + out_idx] = K_tile[rr * PAD + lc];
+            scratch[args.u_scr_off + out_idx] = Q_tile[rr * PAD + lc];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void gated_delta_net_chunk32_recur(
+    device float* arena             [[buffer(0)]],
+    device const float* scratch     [[buffer(1)]],
+    constant GdnChunk32Args& args   [[buffer(2)]],
+    uint3 tgpig                     [[threadgroup_position_in_grid]],
+    uint3 tpitg                     [[thread_position_in_threadgroup]]
+) {
+    constexpr uint C = 32u;
+    constexpr uint N = 128u;
+    constexpr uint PAD128 = 136u;
+    constexpr uint PAD32 = 36u;
+    threadgroup float Mat_sh[C * PAD128];
+    threadgroup float V_sh[C * PAD32];
+    threadgroup float M_sh[C * PAD32];
+    threadgroup float G_sh[C];
+
+    const uint lane = tpitg.x;
+    const uint sgid = tpitg.y;
+    const uint tid = sgid * 32u + lane;
+    const uint tile_x = tgpig.x;
+    const uint hi = tgpig.y;
+    const uint bi = tgpig.z;
+    const uint s = args.seq;
+    const uint h = args.heads;
+    if (bi >= args.batch || hi >= h || tile_x >= 4u) return;
+
+    const uint tile_col = tile_x * 32u;
+    const uint sg_col = sgid * 8u;
+    const uint col0 = tile_col + sg_col;
+    const uint hs_n = h * N;
+    const uint num_chunks = (s + C - 1u) / C;
+    const float scale = rsqrt(float(N));
+
+    device float* s_mat = arena + args.state_off + ulong(bi * h + hi) * ulong(N) * ulong(N);
+    simdgroup_float8x8 S_reg[16];
+    for (uint d = 0u; d < 16u; ++d) {
+        if (args.use_carry != 0u) {
+            simdgroup_load(S_reg[d], s_mat + ulong(d * 8u) * ulong(N) + col0, N);
+        } else {
+            S_reg[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    const short qid = short(lane >> 2u);
+    const short fm = (qid & 4) + ((short(lane) >> 1) & 3);
+    const short fn = ((qid & 2) << 1) + ((short(lane) & 1) << 1);
+
+    const uint lr = tid >> 5u;
+    const uint lc = tid & 31u;
+
+    for (uint ci = 0u; ci < num_chunks; ++ci) {
+        const uint t0 = ci * C;
+        const uint L = min(C, s - t0);
+        const ulong bh_g = ulong(bi * h + hi) * ulong(s) + ulong(t0);
+        const ulong bh_qkv = (ulong(bi) * ulong(s) + ulong(t0)) * ulong(hs_n) + ulong(hi * N);
+        const ulong wu_base = bh_g * ulong(N);
+        const ulong m_base = args.m_scr_off + (ulong(bi * h + hi) * ulong(num_chunks) + ulong(ci)) * 1024ul;
+
+        if (tid < L) {
+            G_sh[tid] = scratch[args.g_scr_off + bh_g + tid];
+        } else if (tid < C) {
+            G_sh[tid] = 0.0f;
+        }
+        for (uint rr = lr; rr < C; rr += 4u) {
+            if (rr < L) {
+                V_sh[rr * PAD32 + lc] = scratch[args.u_scr_off + wu_base + ulong(rr) * ulong(N) + ulong(tile_col + lc)];
+            } else {
+                V_sh[rr * PAD32 + lc] = 0.0f;
+            }
+        }
+        for (uint idx = tid; idx < 1024u; idx += 128u) {
+            const uint r = idx >> 5u;
+            const uint c = idx & 31u;
+            M_sh[r * PAD32 + c] = scratch[m_base + idx];
+        }
+        for (uint idx = tid; idx < C * N; idx += 128u) {
+            const uint r = idx >> 7u;
+            const uint d = idx & 127u;
+            Mat_sh[r * PAD128 + d] = (r < L) ? scratch[args.w_scr_off + wu_base + ulong(r) * ulong(N) + d] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint r = 0u; r < 4u; ++r) {
+            simdgroup_float8x8 ws = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (uint d = 0u; d < 16u; ++d) {
+                simdgroup_float8x8 wt;
+                simdgroup_load(wt, Mat_sh + r * 8u * PAD128 + d * 8u, PAD128);
+                simdgroup_multiply_accumulate(ws, wt, S_reg[d], ws);
+            }
+            simdgroup_float8x8 um;
+            simdgroup_load(um, V_sh + r * 8u * PAD32 + sg_col, PAD32);
+            um.thread_elements()[0] -= ws.thread_elements()[0];
+            um.thread_elements()[1] -= ws.thread_elements()[1];
+            simdgroup_store(um, V_sh + r * 8u * PAD32 + sg_col, PAD32);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint idx = tid; idx < C * N; idx += 128u) {
+            const uint r = idx >> 7u;
+            const uint d = idx & 127u;
+            Mat_sh[r * PAD128 + d] = (r < L)
+                ? exp(clamp(G_sh[r], -88.0f, 88.0f)) * arena[args.q_off + bh_qkv + ulong(r) * ulong(hs_n) + d]
+                : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint r = 0u; r < 4u; ++r) {
+            simdgroup_float8x8 y_acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (uint d = 0u; d < 16u; ++d) {
+                simdgroup_float8x8 qt;
+                simdgroup_load(qt, Mat_sh + r * 8u * PAD128 + d * 8u, PAD128);
+                simdgroup_multiply_accumulate(y_acc, qt, S_reg[d], y_acc);
+            }
+            for (uint mk = 0u; mk < 4u; ++mk) {
+                simdgroup_float8x8 mt, ut;
+                simdgroup_load(mt, M_sh + r * 8u * PAD32 + mk * 8u, PAD32);
+                simdgroup_load(ut, V_sh + mk * 8u * PAD32 + sg_col, PAD32);
+                simdgroup_multiply_accumulate(y_acc, mt, ut, y_acc);
+            }
+            const uint rt = r * 8u + uint(fm);
+            if (rt < L) {
+                const uint c = col0 + uint(fn);
+                const float2 v = float2(y_acc.thread_elements()[0], y_acc.thread_elements()[1]) * scale;
+                *(device float2*)(arena + args.dst_off + bh_qkv + ulong(rt) * ulong(hs_n) + c) = v;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float g_end = G_sh[L - 1u];
+        for (uint idx = tid; idx < C * N; idx += 128u) {
+            const uint r = idx >> 7u;
+            const uint d = idx & 127u;
+            Mat_sh[r * PAD128 + d] = (r < L)
+                ? exp(clamp(g_end - G_sh[r], -88.0f, 88.0f)) * arena[args.k_off + bh_qkv + ulong(r) * ulong(hs_n) + d]
+                : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float decay = exp(clamp(g_end, -88.0f, 88.0f));
+        for (uint d = 0u; d < 16u; ++d) {
+            S_reg[d].thread_elements()[0] *= decay;
+            S_reg[d].thread_elements()[1] *= decay;
+            for (uint tk = 0u; tk < 4u; ++tk) {
+                simdgroup_float8x8 kt, ut;
+                simdgroup_load(kt, Mat_sh + tk * 8u * PAD128 + d * 8u, PAD128, ulong2(0, 0), true);
+                simdgroup_load(ut, V_sh + tk * 8u * PAD32 + sg_col, PAD32);
+                simdgroup_multiply_accumulate(S_reg[d], kt, ut, S_reg[d]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint d = 0u; d < 16u; ++d) {
+        simdgroup_store(S_reg[d], s_mat + ulong(d * 8u) * ulong(N) + col0, N);
+    }
+}
+
 // ── Gated DeltaNet backward (f32) ────────────────────────────────────
 // One thread per (batch, head), matching the forward's dispatch. Each
 // thread replays its own scan forward into `hist` — the state entering
@@ -17973,6 +18323,8 @@ pub struct Kernels {
     pub fft_outer_r2_f32: LazyPipeline,
     pub gated_delta_net: LazyPipeline,
     pub gated_delta_net_sg: LazyPipeline,
+    pub gated_delta_net_chunk32_prep: LazyPipeline,
+    pub gated_delta_net_chunk32_recur: LazyPipeline,
     pub qwen4_gdn_lazy_fused3: LazyPipeline,
     pub qwen4_gdn_gated_rms_norm: LazyPipeline,
     pub qwen4_hc_collapse_q8_0: LazyPipeline,
@@ -18197,10 +18549,18 @@ pub struct Kernels {
     pub q5k_mm_steel_f16: LazyPipeline,
     pub q6k_mm_steel_f16: LazyPipeline,
     pub iq4_xs_mm_steel_f16: LazyPipeline,
+    /// Wave 13A: Coalesced F16 cast + dequant for prefill MPS (`m >= 64`).
+    pub cast_f32_to_f16_vec4: LazyPipeline,
+    pub dequant_q8_0_f16_fast: LazyPipeline,
+    pub dequant_q4k_f16_fast: LazyPipeline,
+    pub dequant_q5k_f16_fast: LazyPipeline,
+    pub dequant_q6k_f16_fast: LazyPipeline,
+    pub dequant_iq4xs_f16_fast: LazyPipeline,
     /// Token-grouped MoE GEMM (`dequant_gguf.msl`): route count, route
     /// scatter, then one 64×64 tile per (expert group, column band). Opt-in
     /// via `RLX_METAL_MOE_GEMM=1`.
     pub moe_route_count_u32: LazyPipeline,
+    pub moe_route_count_bm16_u32: LazyPipeline,
     pub moe_route_scatter_u32: LazyPipeline,
     pub moe_small_route_u32: LazyPipeline,
     pub nvfp4_mm_grouped_m8_f16: LazyPipeline,
@@ -18222,6 +18582,10 @@ pub struct Kernels {
     pub q4k_mm_grouped_steel_f16: LazyPipeline,
     pub q8_0_w13_swiglu_grouped_steel_f16: LazyPipeline,
     pub nvfp4_w13_swiglu_grouped_steel_f16: LazyPipeline,
+    /// Wave 13A Pillar 3: BM=16, BK=64, WN=4, transpose=true grouped MoE Steel.
+    pub iq4_xs_mm_grouped_steel_bm16_f16: LazyPipeline,
+    pub q4k_mm_grouped_steel_bm16_f16: LazyPipeline,
+    pub iq4_xs_gate_up_swiglu_grouped_steel_bm16_f16: LazyPipeline,
     pub q6k_mm_f32: LazyPipeline,
     /// Fused decode-layer MLP GEMVs (m == 1). Q4_K / Q5_0 gate+up + silu/gelu;
     /// Q4_K / Q5_0 / Q6_K down + residual. Produced by `fuse_decode_mlp*`
@@ -19101,6 +19465,8 @@ impl Kernels {
             fft_outer_r2_f32: pipeline("fft_outer_r2_f32"),
             gated_delta_net: pipeline("gated_delta_net"),
             gated_delta_net_sg: pipeline("gated_delta_net_sg"),
+            gated_delta_net_chunk32_prep: pipeline("gated_delta_net_chunk32_prep"),
+            gated_delta_net_chunk32_recur: pipeline("gated_delta_net_chunk32_recur"),
             qwen4_gdn_lazy_fused3: pipeline("qwen4_gdn_lazy_fused3"),
             qwen4_gdn_gated_rms_norm: pipeline("qwen4_gdn_gated_rms_norm"),
             qwen4_hc_collapse_q8_0: pipeline("qwen4_hc_collapse_q8_0"),
@@ -19257,7 +19623,14 @@ impl Kernels {
             q5k_mm_steel_f16: pipeline("q5k_mm_steel_f16"),
             q6k_mm_steel_f16: pipeline("q6k_mm_steel_f16"),
             iq4_xs_mm_steel_f16: pipeline("iq4_xs_mm_steel_f16"),
+            cast_f32_to_f16_vec4: pipeline("cast_f32_to_f16_vec4"),
+            dequant_q8_0_f16_fast: pipeline("dequant_q8_0_f16_fast"),
+            dequant_q4k_f16_fast: pipeline("dequant_q4k_f16_fast"),
+            dequant_q5k_f16_fast: pipeline("dequant_q5k_f16_fast"),
+            dequant_q6k_f16_fast: pipeline("dequant_q6k_f16_fast"),
+            dequant_iq4xs_f16_fast: pipeline("dequant_iq4xs_f16_fast"),
             moe_route_count_u32: pipeline("moe_route_count_u32"),
+            moe_route_count_bm16_u32: pipeline("moe_route_count_bm16_u32"),
             moe_route_scatter_u32: pipeline("moe_route_scatter_u32"),
             moe_small_route_u32: pipeline("moe_small_route_u32"),
             nvfp4_mm_grouped_m8_f16: pipeline("nvfp4_mm_grouped_m8_f16"),
@@ -19276,6 +19649,9 @@ impl Kernels {
             q4k_mm_grouped_steel_f16: pipeline("q4k_mm_grouped_steel_f16"),
             q8_0_w13_swiglu_grouped_steel_f16: pipeline("q8_0_w13_swiglu_grouped_steel_f16"),
             nvfp4_w13_swiglu_grouped_steel_f16: pipeline("nvfp4_w13_swiglu_grouped_steel_f16"),
+            iq4_xs_mm_grouped_steel_bm16_f16: pipeline("iq4_xs_mm_grouped_steel_bm16_f16"),
+            q4k_mm_grouped_steel_bm16_f16: pipeline("q4k_mm_grouped_steel_bm16_f16"),
+            iq4_xs_gate_up_swiglu_grouped_steel_bm16_f16: pipeline("iq4_xs_gate_up_swiglu_grouped_steel_bm16_f16"),
             q6k_mm_f32: pipeline("q6k_mm_f32"),
             q4k_swiglu_mv_f32: pipeline("q4k_swiglu_mv_f32"),
             q4k_swiglu_mv_f32_sg: pipeline("q4k_swiglu_mv_f32_sg"),
@@ -19403,6 +19779,38 @@ impl Kernels {
             })
             .as_ref()
             .ok_or_else(|| "rlx-metal: no device for q8_split_scratch".to_string())
+    }
+
+    pub(crate) const MPS_F16_X_BYTES: usize = 8 * 1024 * 1024;
+    pub(crate) const MPS_F16_W_BYTES: usize = 32 * 1024 * 1024;
+    pub(crate) const GDN_CHUNK_SCRATCH_BYTES: usize = 24 * 1024 * 1024;
+
+    pub(crate) fn gdn_chunk_scratch(&self) -> Result<&'static crate::mtl::Buffer, String> {
+        static SCRATCH: std::sync::OnceLock<Option<crate::mtl::Buffer>> = std::sync::OnceLock::new();
+        SCRATCH
+            .get_or_init(|| {
+                let dev = crate::device::metal_device()?;
+                Some(dev.device.new_buffer(
+                    Self::GDN_CHUNK_SCRATCH_BYTES as u64,
+                    crate::mtl::MTLResourceOptions::StorageModePrivate,
+                ))
+            })
+            .as_ref()
+            .ok_or_else(|| "rlx-metal: no device for gdn_chunk_scratch".to_string())
+    }
+
+    pub(crate) fn mps_f16_scratch(&self) -> Result<&'static crate::mtl::Buffer, String> {
+        static SCRATCH: std::sync::OnceLock<Option<crate::mtl::Buffer>> = std::sync::OnceLock::new();
+        SCRATCH
+            .get_or_init(|| {
+                let dev = crate::device::metal_device()?;
+                Some(dev.device.new_buffer(
+                    (Self::MPS_F16_X_BYTES + Self::MPS_F16_W_BYTES) as u64,
+                    crate::mtl::MTLResourceOptions::StorageModePrivate,
+                ))
+            })
+            .as_ref()
+            .ok_or_else(|| "rlx-metal: no device for mps_f16_scratch".to_string())
     }
 
     pub(crate) const SDPA_VERIFY_SCRATCH_BYTES: usize = 16 * 1024 * 1024;

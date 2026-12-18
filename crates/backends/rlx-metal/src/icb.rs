@@ -897,6 +897,7 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                 ))
             .then_some(2)
         }
+        Thunk::MoeGateUpSwiGluSteelGguf { .. } => None,
         Thunk::MoeW13SwiGluGguf {
             m,
             k_dim,
@@ -918,15 +919,17 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
             n,
             num_experts,
             skip_plan,
+            bm16,
             scheme,
             ..
-        } => crate::backend::encode::ops::moe_steel_grouped_ok(
-            *scheme,
-            *m as usize,
-            *k_dim as usize,
-            *n as usize,
-            *num_experts as usize,
-        )
+        } => (!*bm16
+            && crate::backend::encode::ops::moe_steel_grouped_ok(
+                *scheme,
+                *m as usize,
+                *k_dim as usize,
+                *n as usize,
+                *num_experts as usize,
+            ))
         .then_some(if *skip_plan { 1 } else { 3 }),
         // One-row GEMM through the `_off` kernels: `A`/`C` are arena operands,
         // `B` (the weights) has its own buffer slot and may be weight-tagged.
@@ -1864,6 +1867,7 @@ fn encode_icb_commands(
             if matches!(
                 t,
                 Thunk::DequantGroupedMatMulGguf { .. }
+                    | Thunk::MoeGateUpSwiGluSteelGguf { .. }
                     | Thunk::MoeW13SwiGluGguf { .. }
                     | Thunk::MoeSteelGroupedGguf { .. }
             ) {
@@ -4774,6 +4778,7 @@ fn encode_thunk_into_icb(
             direct_topk,
             x_is_f16,
             skip_plan,
+            bm16: _,
             scheme,
             scale,
         } => {

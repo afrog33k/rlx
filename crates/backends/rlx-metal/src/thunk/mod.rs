@@ -1101,7 +1101,22 @@ pub enum Thunk {
         scheme: rlx_ir::quant::QuantScheme,
         scale: Option<usize>,
     },
-    /// Rung B grouped steel MoE (`BM=32, BN=64`) with optional FP16 input,
+    /// Fused Rung B `gate + up + SwiGLU` grouped steel MoE (`BM=16, BK=64, WN=4, transpose=true`).
+    MoeGateUpSwiGluSteelGguf {
+        input: usize,
+        w_gate: usize,
+        w_up: usize,
+        expert_idx: usize,
+        dst: usize,
+        m: u32,
+        k_dim: u32,
+        n: u32,
+        num_experts: u32,
+        direct_topk: u32,
+        dst_f16: bool,
+        scheme: rlx_ir::quant::QuantScheme,
+    },
+    /// Rung B grouped steel MoE (`BM=32/16, BN=64`) with optional FP16 input,
     /// `direct_topk`, and shared route plan (`skip_plan`).
     MoeSteelGroupedGguf {
         input: usize,
@@ -1115,6 +1130,7 @@ pub enum Thunk {
         direct_topk: u32,
         x_is_f16: bool,
         skip_plan: bool,
+        bm16: bool,
         scheme: rlx_ir::quant::QuantScheme,
         scale: Option<usize>,
     },
@@ -2793,6 +2809,7 @@ pub fn thunk_name(t: &Thunk) -> &'static str {
         Thunk::SplineActivationBackwardCoeff { .. } => "spline_activation_backward_coeff",
         Thunk::DequantGroupedMatMulGguf { .. } => "dequant_grouped_matmul_gguf",
         Thunk::MoeGateUpSwiGluGguf { .. } => "moe_gate_up_swiglu_gguf",
+        Thunk::MoeGateUpSwiGluSteelGguf { .. } => "moe_gate_up_swiglu_steel_gguf",
         Thunk::MoeW13SwiGluGguf { .. } => "moe_w13_swiglu_gguf",
         Thunk::MoeSteelGroupedGguf { .. } => "moe_steel_grouped_gguf",
         Thunk::DequantGroupedMatMulMlx { .. } => "dequant_grouped_matmul_mlx",
@@ -2919,6 +2936,7 @@ impl Thunk {
             | Thunk::DequantMatMulGguf { .. }
             | Thunk::DequantGroupedMatMulGguf { .. }
             | Thunk::MoeGateUpSwiGluGguf { .. }
+            | Thunk::MoeGateUpSwiGluSteelGguf { .. }
             | Thunk::MoeW13SwiGluGguf { .. }
             | Thunk::MoeSteelGroupedGguf { .. }
             | Thunk::DequantGroupedMatMulMlx { .. }
@@ -3937,7 +3955,9 @@ pub(crate) fn hazard_io(
     }
     if matches!(
         t,
-        Thunk::MoeW13SwiGluGguf { .. } | Thunk::MoeSteelGroupedGguf { .. }
+        Thunk::MoeGateUpSwiGluSteelGguf { .. }
+            | Thunk::MoeW13SwiGluGguf { .. }
+            | Thunk::MoeSteelGroupedGguf { .. }
     ) {
         return None;
     }
@@ -5219,7 +5239,10 @@ pub(crate) fn fuse_moe_steel(thunks: &mut [Thunk], values: &SlotValues) {
         }
 
         // Check for an immediately preceding `Op::Tile` (`Thunk::Concat` with
-        // identical 1-wide segments from the same `x_src`).
+        // identical 1-wide segments from the same `x_src`). Keep `raw_concat`
+        // so `fused_pair` can check `dead(..., &[i, j], j)` while the single-
+        // matmul fallback checks `dead(..., &[i], i)`.
+        let mut raw_concat: Option<(usize, usize, u32, usize, usize)> = None;
         let mut concat_idx: Option<usize> = None;
         let mut direct_in = w13_in;
         let mut direct_topk = 1u32;
@@ -5242,14 +5265,10 @@ pub(crate) fn fuse_moe_steel(thunks: &mut [Thunk], values: &SlotValues) {
                     && c_inputs.iter().all(|&(o, ax)| o == c_inputs[0].0 && ax == 1)
                 {
                     let x_src = c_inputs[0].0;
+                    let x_bytes = outer as usize * inner as usize * 4;
+                    raw_concat = Some((ci, c_dst, dst_axis, x_src, x_bytes));
                     if values.dead(thunks, ci, c_dst, &[i], i)
-                        && values.unwritten(
-                            thunks,
-                            ci + 1..i,
-                            &[],
-                            x_src,
-                            outer as usize * inner as usize * 4,
-                        )
+                        && values.unwritten(thunks, ci + 1..i, &[], x_src, x_bytes)
                     {
                         concat_idx = Some(ci);
                         direct_in = x_src;
@@ -5259,9 +5278,176 @@ pub(crate) fn fuse_moe_steel(thunks: &mut [Thunk], values: &SlotValues) {
             }
         }
 
-        // Check for `rlx.metal.moe_swiglu` + `w2` (`DequantGroupedMatMulGguf`) right after `w13`.
+        // Check for standalone `gate + up + SiLU + Mul` (+ `down`) pattern (`GgufIQ4XS`, `m > 64`).
         let mut fused_pair = false;
-        if w13_n.is_multiple_of(2)
+        if w13_scale.is_none()
+            && matches!(w13_scheme, rlx_ir::quant::QuantScheme::GgufIQ4XS)
+            && crate::backend::encode::ops::moe_prefill_bm16()
+        {
+            if let Some(j) = (i + 1..len).find(|&idx| !matches!(thunks[idx], Thunk::Nop))
+                && let Thunk::DequantGroupedMatMulGguf {
+                    input: u_in,
+                    w_q: w_up,
+                    expert_idx: u_eidx,
+                    dst: u_dst,
+                    m: um,
+                    k_dim: uk,
+                    n: un,
+                    num_experts: une,
+                    scheme: u_scheme,
+                    scale: scale_up,
+                } = thunks[j]
+                && u_in == w13_in
+                && u_eidx == w13_eidx
+                && um == m
+                && uk == k_dim
+                && un == w13_n
+                && une == num_experts
+                && u_scheme == w13_scheme
+                && scale_up.is_none()
+                && w13_dst != u_dst
+                && is_weight_off(w13_w) == is_weight_off(w_up)
+                && values.unwritten(thunks, i + 1..j, &[], w13_in, m as usize * k_dim as usize * 4)
+                && values.unwritten(thunks, i + 1..j, &[], w13_eidx, m as usize * 4)
+                && let Some(a) = (j + 1..len).find(|&idx| !matches!(thunks[idx], Thunk::Nop))
+                && let Thunk::ActivationOut {
+                    src: act_src,
+                    dst: s_dst,
+                    len: alen,
+                    act: rlx_ir::op::Activation::Silu,
+                    dt: HalfFlag::F32,
+                } = thunks[a]
+                && alen == m.saturating_mul(w13_n)
+                && (act_src == w13_dst || act_src == u_dst)
+                && let Some(b) = (a + 1..len).find(|&idx| !matches!(thunks[idx], Thunk::Nop))
+                && let Thunk::BinaryFull {
+                    lhs,
+                    rhs,
+                    dst: out_dst,
+                    len: blen,
+                    op: rlx_ir::op::BinaryOp::Mul,
+                    dt: HalfFlag::F32,
+                } = thunks[b]
+                && blen == alen
+                && ((lhs == s_dst && rhs == (if act_src == w13_dst { u_dst } else { w13_dst }))
+                    || (rhs == s_dst && lhs == (if act_src == w13_dst { u_dst } else { w13_dst })))
+                && values.dead(thunks, i, w13_dst, &[a, b], b)
+                && values.dead(thunks, j, u_dst, &[a, b], b)
+                && values.dead(thunks, a, s_dst, &[b], b)
+            {
+                // Re-check optional preceding Tile Concat liveness across BOTH i and j.
+                let mut gu_concat: Option<usize> = None;
+                let mut gu_in = w13_in;
+                let mut gu_topk = 1u32;
+                if let Some((ci, c_dst, dst_axis, x_src, x_bytes)) = raw_concat
+                    && values.dead(thunks, ci, c_dst, &[i, j], j)
+                    && values.unwritten(thunks, ci + 1..j, &[], x_src, x_bytes)
+                {
+                    gu_concat = Some(ci);
+                    gu_in = x_src;
+                    gu_topk = dst_axis;
+                }
+
+                let mut chained_w2: Option<usize> = None;
+                if let Some(w2_idx) = (b + 1..len).find(|&idx| !matches!(thunks[idx], Thunk::Nop))
+                    && let Thunk::DequantGroupedMatMulGguf {
+                        input: w2_in,
+                        w_q: w2_w,
+                        expert_idx: w2_eidx,
+                        dst: w2_dst,
+                        m: w2_m,
+                        k_dim: w2_k,
+                        n: w2_n,
+                        num_experts: w2_ne,
+                        scheme: w2_scheme,
+                        scale: w2_scale,
+                    } = thunks[w2_idx]
+                    && w2_in == out_dst
+                    && w2_eidx == w13_eidx
+                    && w2_m == m
+                    && w2_k == w13_n
+                    && w2_ne == num_experts
+                    && matches!(
+                        w2_scheme,
+                        rlx_ir::quant::QuantScheme::GgufQ4K
+                            | rlx_ir::quant::QuantScheme::GgufIQ4XS
+                    )
+                    && w2_scale.is_none()
+                    && crate::backend::encode::ops::moe_steel_grouped_ok(
+                        w2_scheme,
+                        w2_m as usize,
+                        w2_k as usize,
+                        w2_n as usize,
+                        w2_ne as usize,
+                    )
+                    && values.dead(thunks, b, out_dst, &[w2_idx], w2_idx)
+                    && values.unwritten(thunks, i + 1..w2_idx, &[], w13_eidx, m as usize * 4)
+                {
+                    chained_w2 = Some(w2_idx);
+                    let _ = w2_w;
+                    let _ = w2_dst;
+                }
+
+                if let Some(ci) = gu_concat {
+                    thunks[ci] = Thunk::Nop;
+                }
+                let (final_w_gate, final_w_up) = if act_src == w13_dst {
+                    (w13_w, w_up)
+                } else {
+                    (w_up, w13_w)
+                };
+                thunks[i] = Thunk::MoeGateUpSwiGluSteelGguf {
+                    input: gu_in,
+                    w_gate: final_w_gate,
+                    w_up: final_w_up,
+                    expert_idx: w13_eidx,
+                    dst: out_dst,
+                    m,
+                    k_dim,
+                    n: w13_n,
+                    num_experts,
+                    direct_topk: gu_topk,
+                    dst_f16: chained_w2.is_some(),
+                    scheme: w13_scheme,
+                };
+                thunks[j] = Thunk::Nop;
+                thunks[a] = Thunk::Nop;
+                thunks[b] = Thunk::Nop;
+                if let Some(w2_idx) = chained_w2
+                    && let Thunk::DequantGroupedMatMulGguf {
+                        w_q: w2_w,
+                        expert_idx: w2_eidx,
+                        dst: w2_dst,
+                        m: w2_m,
+                        k_dim: w2_k,
+                        n: w2_n,
+                        num_experts: w2_ne,
+                        scheme: w2_scheme,
+                        ..
+                    } = thunks[w2_idx]
+                {
+                    thunks[w2_idx] = Thunk::MoeSteelGroupedGguf {
+                        input: out_dst,
+                        w_q: w2_w,
+                        expert_idx: w2_eidx,
+                        dst: w2_dst,
+                        m: w2_m,
+                        k_dim: w2_k,
+                        n: w2_n,
+                        num_experts: w2_ne,
+                        direct_topk: 1,
+                        x_is_f16: true,
+                        skip_plan: true,
+                        bm16: true,
+                        scheme: w2_scheme,
+                        scale: None,
+                    };
+                }
+                fused_pair = true;
+            }
+        }
+        // Check for `rlx.metal.moe_swiglu` + `w2` (`DequantGroupedMatMulGguf`) right after `w13`.
+        if !fused_pair && w13_n.is_multiple_of(2)
             && matches!(
                 w13_scheme,
                 rlx_ir::quant::QuantScheme::GgufQ8_0 | rlx_ir::quant::QuantScheme::GgufNVFP4
@@ -5394,6 +5580,7 @@ pub(crate) fn fuse_moe_steel(thunks: &mut [Thunk], values: &SlotValues) {
                                     direct_topk: 1,
                                     x_is_f16: true,
                                     skip_plan: true,
+                                    bm16: false,
                                     scheme: w2_scheme,
                                     scale: final_w2_scale,
                                 };
@@ -5408,6 +5595,11 @@ pub(crate) fn fuse_moe_steel(thunks: &mut [Thunk], values: &SlotValues) {
             if let Some(ci) = concat_idx {
                 thunks[ci] = Thunk::Nop;
             }
+            let use_bm16 = crate::backend::encode::ops::moe_prefill_bm16()
+                && matches!(
+                    w13_scheme,
+                    rlx_ir::quant::QuantScheme::GgufIQ4XS | rlx_ir::quant::QuantScheme::GgufQ4K
+                );
             thunks[i] = Thunk::MoeSteelGroupedGguf {
                 input: direct_in,
                 w_q: w13_w,
@@ -5420,6 +5612,7 @@ pub(crate) fn fuse_moe_steel(thunks: &mut [Thunk], values: &SlotValues) {
                 direct_topk,
                 x_is_f16: false,
                 skip_plan: false,
+                bm16: use_bm16,
                 scheme: w13_scheme,
                 scale: w13_scale,
             };

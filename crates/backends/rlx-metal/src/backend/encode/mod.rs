@@ -8800,6 +8800,23 @@ impl MetalExecutable {
                     let steel = crate::backend::encode::ops::steel_gemm();
                     let use_q8_0_mm_steel = use_q8_0_mm_sg && steel;
                     let use_nvfp4_mm_steel = use_nvfp4_mm_sg && steel;
+                    let use_prefill_mps_f16 = use_gpu_dequant
+                        && !*x_f16
+                        && !*dst_f16
+                        && m_u >= 64
+                        && n_u >= 64
+                        && (m_u as u64) * (k_u as u64) * (n_u as u64) >= 64 * 1024 * 1024
+                        && m_u * k_u <= crate::kernels::Kernels::MPS_F16_X_BYTES / 2
+                        && crate::mps_blas::mps_supports_matmul()
+                        && rlx_ir::env::var("RLX_METAL_PREFILL_MPS_F16").as_deref() != Some("0")
+                        && match scheme {
+                            rlx_ir::QuantScheme::GgufQ8_0 => k_u.is_multiple_of(32),
+                            rlx_ir::QuantScheme::GgufQ4K
+                            | rlx_ir::QuantScheme::GgufQ5K
+                            | rlx_ir::QuantScheme::GgufQ6K
+                            | rlx_ir::QuantScheme::GgufIQ4XS => k_u.is_multiple_of(256),
+                            _ => false,
+                        };
                     let use_fused_q5k_mm_xs = use_gpu_dequant
                         && m_u > 1
                         && m_u <= q4k_gemm_max_m
@@ -9003,6 +9020,78 @@ impl MetalExecutable {
                             n: n_u,
                             scheme: *scheme,
                         });
+                    } else if use_prefill_mps_f16
+                        && let Ok(scr) = k.mps_f16_scratch()
+                    {
+                        let x_elems = (m_u * k_u) as u32;
+                        {
+                            let enc = e!();
+                            enc.set_compute_pipeline_state(&k.cast_f32_to_f16_vec4);
+                            enc.set_buffer(0, Some(&self.arena.buffer), 0);
+                            let x_u = *x as u64;
+                            let scr_x_u = 0u64;
+                            enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
+                            enc.set_buffer(2, Some(scr), 0);
+                            enc.set_bytes(3, 8, &scr_x_u as *const u64 as *const _);
+                            enc.set_bytes(4, 4, &x_elems as *const u32 as *const _);
+                            let threads = x_elems.div_ceil(4) as u64;
+                            enc.dispatch_threads(
+                                crate::mtl::MTLSize { width: threads, height: 1, depth: 1 },
+                                crate::mtl::MTLSize { width: 256u64.min(threads).max(1), height: 1, depth: 1 },
+                            );
+                        }
+                        let blk_elems = scheme.gguf_block_size() as usize;
+                        let blk_bytes = scheme.gguf_block_bytes() as usize;
+                        let row_bytes = (k_u / blk_elems) * blk_bytes;
+                        let tile_rows = (crate::kernels::Kernels::MPS_F16_W_BYTES / 2 / k_u).max(1);
+                        let (dequant_pipe, blks_per_tg) = match scheme {
+                            rlx_ir::QuantScheme::GgufQ8_0 => (&k.dequant_q8_0_f16_fast, 64u64),
+                            rlx_ir::QuantScheme::GgufQ4K => (&k.dequant_q4k_f16_fast, 8u64),
+                            rlx_ir::QuantScheme::GgufQ5K => (&k.dequant_q5k_f16_fast, 8u64),
+                            rlx_ir::QuantScheme::GgufQ6K => (&k.dequant_q6k_f16_fast, 8u64),
+                            rlx_ir::QuantScheme::GgufIQ4XS => (&k.dequant_iq4xs_f16_fast, 8u64),
+                            _ => unreachable!("use_prefill_mps_f16 scheme guard"),
+                        };
+                        let w_dst_off = crate::kernels::Kernels::MPS_F16_X_BYTES as u64;
+                        let mut n0 = 0usize;
+                        while n0 < n_u {
+                            let t = tile_rows.min(n_u - n0);
+                            let num_blocks = (t * (k_u / blk_elems)) as u32;
+                            {
+                                let enc = e!();
+                                enc.set_compute_pipeline_state(dequant_pipe);
+                                enc.set_buffer(0, Some(w_chain_buf), 0);
+                                let w_u = (w_chain + n0 * row_bytes) as u64;
+                                enc.set_bytes(1, 8, &w_u as *const u64 as *const _);
+                                enc.set_buffer(2, Some(scr), 0);
+                                enc.set_bytes(3, 8, &w_dst_off as *const u64 as *const _);
+                                enc.set_bytes(4, 4, &num_blocks as *const u32 as *const _);
+                                enc.dispatch_thread_groups(
+                                    crate::mtl::MTLSize {
+                                        width: (num_blocks as u64).div_ceil(blks_per_tg),
+                                        height: 1,
+                                        depth: 1,
+                                    },
+                                    crate::mtl::MTLSize { width: 256, height: 1, depth: 1 },
+                                );
+                            }
+                            end_msl!();
+                            crate::mps_blas::encode_mps_hgemm_f32out_bt_cols(
+                                &cmd_buf,
+                                scr,
+                                0,
+                                scr,
+                                crate::kernels::Kernels::MPS_F16_X_BYTES,
+                                &self.arena.buffer,
+                                *dst,
+                                m_u,
+                                k_u,
+                                n_u,
+                                n0,
+                                t,
+                            );
+                            n0 += t;
+                        }
                     } else if crate::thunk::is_weight_off(*w_q)
                         // These fused kernels read the weight buffer themselves
                         // (`resolve_off` below), and compile reserves them no
@@ -10918,6 +11007,42 @@ impl MetalExecutable {
                     );
                 }
 
+                Thunk::MoeGateUpSwiGluSteelGguf {
+                    input,
+                    w_gate,
+                    w_up,
+                    expert_idx,
+                    dst,
+                    m,
+                    k_dim,
+                    n,
+                    num_experts,
+                    direct_topk,
+                    dst_f16,
+                    scheme,
+                } => {
+                    let (w_buf, w_gate_raw) = self.resolve_off(*w_gate);
+                    let (_, w_up_raw) = self.resolve_off(*w_up);
+                    encode_moe_gate_up_swiglu_steel(
+                        e!(),
+                        k,
+                        &self.arena.buffer,
+                        w_buf,
+                        *input,
+                        w_gate_raw,
+                        w_up_raw,
+                        *expert_idx,
+                        *dst,
+                        *m as usize,
+                        *k_dim as usize,
+                        *n as usize,
+                        *num_experts as usize,
+                        *direct_topk as usize,
+                        *dst_f16,
+                        *scheme,
+                    );
+                }
+
                 Thunk::MoeW13SwiGluGguf {
                     input,
                     w_q,
@@ -10968,6 +11093,7 @@ impl MetalExecutable {
                     direct_topk,
                     x_is_f16,
                     skip_plan,
+                    bm16,
                     scheme,
                     scale,
                 } => {
@@ -10989,6 +11115,7 @@ impl MetalExecutable {
                         *direct_topk as usize,
                         *x_is_f16,
                         *skip_plan,
+                        *bm16,
                         *scheme,
                         scale,
                     );
