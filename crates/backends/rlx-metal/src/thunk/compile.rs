@@ -5249,7 +5249,7 @@ impl ThunkSchedule {
                         .expect("valid Qwen4HcCombineRmsNormMix attrs");
                     let out_base = (off(node.id) / 4) as u64;
                     let comb_elems = (spec.m * spec.hc * spec.d) as u64;
-                    let w0_q = off(node.inputs[4]);
+                    let w0_q = if spec.n0 > 0 { off(node.inputs[4]) } else { 0 };
                     let w1_q = if spec.n1 > 0 {
                         off(node.inputs[5])
                     } else {
@@ -5263,13 +5263,21 @@ impl ThunkSchedule {
                             gamma_off: (off(node.inputs[3]) / 4) as u64,
                             combine_out_off: out_base,
                             norm_out_off: out_base + comb_elems,
-                            w0_byte_off: crate::thunk::raw_off(w0_q) as u64,
+                            w0_byte_off: if spec.n0 > 0 {
+                                crate::thunk::raw_off(w0_q) as u64
+                            } else {
+                                0
+                            },
                             w1_byte_off: if spec.n1 > 0 {
                                 crate::thunk::raw_off(w1_q) as u64
                             } else {
                                 0
                             },
-                            out0_off: out_base + 2 * comb_elems,
+                            out0_off: if spec.n0 > 0 {
+                                out_base + 2 * comb_elems
+                            } else {
+                                0
+                            },
                             out1_off: if spec.n1 > 0 {
                                 out_base + 2 * comb_elems + (spec.m * spec.n0) as u64
                             } else {

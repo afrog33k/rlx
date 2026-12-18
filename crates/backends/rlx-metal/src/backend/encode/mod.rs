@@ -8799,13 +8799,19 @@ impl MetalExecutable {
                     // SMEM. Preferred over the `8×1` F16 tiles when enabled.
                     let steel = crate::backend::encode::ops::steel_gemm();
                     let use_q8_0_mm_steel = use_q8_0_mm_sg && steel;
+                    let use_q8_0_mm_narrow = use_q8_0_mm_steel
+                        && m_u >= 32
+                        && n_u <= 32
+                        && k_u.is_multiple_of(32)
+                        && !rlx_ir::env::flag("RLX_METAL_Q8_NARROW_DISABLE");
                     let use_nvfp4_mm_steel = use_nvfp4_mm_sg && steel;
                     let use_prefill_mps_f16 = use_gpu_dequant
                         && !*x_f16
                         && !*dst_f16
                         && m_u >= 64
                         && n_u >= 64
-                        && (m_u as u64) * (k_u as u64) * (n_u as u64) >= 64 * 1024 * 1024
+                        && (m_u as u64) * (k_u as u64) * (n_u as u64)
+                            >= crate::backend::encode::ops::prefill_mps_min_macs()
                         && m_u * k_u <= crate::kernels::Kernels::MPS_F16_X_BYTES / 2
                         && crate::mps_blas::mps_supports_matmul()
                         && rlx_ir::env::var("RLX_METAL_PREFILL_MPS_F16").as_deref() != Some("0")
@@ -9166,6 +9172,20 @@ impl MetalExecutable {
                                 *x,
                                 w_raw,
                                 *dst,
+                                k_u,
+                                n_u,
+                            );
+                        } else if use_q8_0_mm_narrow {
+                            let enc = e!();
+                            encode_q8_0_mm_narrow_f16_wb(
+                                enc,
+                                k,
+                                &self.arena.buffer,
+                                w_buf,
+                                *x,
+                                w_raw,
+                                *dst,
+                                m_u,
                                 k_u,
                                 n_u,
                             );
@@ -9782,6 +9802,21 @@ impl MetalExecutable {
                         encode_qk_mm_f32_xs_wb(
                             enc,
                             &k.q4k_mm_f32_xs,
+                            &self.arena.buffer,
+                            w_chain_buf,
+                            *x,
+                            w_chain,
+                            *dst,
+                            m_u,
+                            k_u,
+                            n_u,
+                        );
+                    } else if use_q8_0_mm_narrow {
+                        let enc = e!();
+                        bind_gguf_weight(enc, w_chain_buf);
+                        encode_q8_0_mm_narrow_f16_wb(
+                            enc,
+                            k,
                             &self.arena.buffer,
                             w_chain_buf,
                             *x,

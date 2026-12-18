@@ -752,16 +752,20 @@ kernel void qwen4_hc_combine_rms_norm_m8(
     const ulong g_row_off = ulong(h) * 2048ul;
     const float w_inj = 2.0f * (1.0f / (1.0f + exp(-(arena[args.inject_off + ulong(r) * args.hc + h] * args.inv_hc))));
 
-    float xr[8];
-    float local_sum = 0.0f;
-    #pragma unroll
-    for (uint k = 0u; k < 8u; ++k) {
-        const uint idx = tid + k * 256u;
-        const float c = arena[args.res_off + stream_off + idx] + arena[args.y_off + y_row_off + idx] * w_inj;
-        xr[k] = c;
-        local_sum += c;
-        arena[args.combine_out_off + stream_off + idx] = c;
+    float4 xr0, xr1;
+    const uint idx0 = tid * 4u;
+    const uint idx1 = 1024u + tid * 4u;
+    {
+        const float4 c0 = *(device const float4*)(arena + args.res_off + stream_off + idx0)
+                        + *(device const float4*)(arena + args.y_off + y_row_off + idx0) * w_inj;
+        const float4 c1 = *(device const float4*)(arena + args.res_off + stream_off + idx1)
+                        + *(device const float4*)(arena + args.y_off + y_row_off + idx1) * w_inj;
+        xr0 = c0;
+        xr1 = c1;
+        *(device float4*)(arena + args.combine_out_off + stream_off + idx0) = c0;
+        *(device float4*)(arena + args.combine_out_off + stream_off + idx1) = c1;
     }
+    float local_sum = (xr0.x + xr0.y + xr0.z + xr0.w) + (xr1.x + xr1.y + xr1.z + xr1.w);
 
     local_sum = simd_sum(local_sum);
     if (lane == 0u) {
@@ -770,12 +774,9 @@ kernel void qwen4_hc_combine_rms_norm_m8(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float mean = ((red[0] + red[1]) + (red[2] + red[3]) + (red[4] + red[5]) + (red[6] + red[7])) * n_inv;
 
-    float local_sq = 0.0f;
-    #pragma unroll
-    for (uint k = 0u; k < 8u; ++k) {
-        const float diff = xr[k] - mean;
-        local_sq += diff * diff;
-    }
+    const float4 d0 = xr0 - mean;
+    const float4 d1 = xr1 - mean;
+    float local_sq = dot(d0, d0) + dot(d1, d1);
     local_sq = simd_sum(local_sq);
     if (lane == 0u) {
         red[8u + uint(sgid)] = local_sq;
@@ -784,11 +785,10 @@ kernel void qwen4_hc_combine_rms_norm_m8(
     const float dev = (red[8] + red[9]) + (red[10] + red[11]) + (red[12] + red[13]) + (red[14] + red[15]);
     const float inv_rms = rsqrt(dev * n_inv + mean * mean + args.eps);
 
-    #pragma unroll
-    for (uint k = 0u; k < 8u; ++k) {
-        const uint idx = tid + k * 256u;
-        arena[args.norm_out_off + stream_off + idx] = xr[k] * inv_rms * arena[args.gamma_off + g_row_off + idx];
-    }
+    *(device float4*)(arena + args.norm_out_off + stream_off + idx0) =
+        xr0 * inv_rms * *(device const float4*)(arena + args.gamma_off + g_row_off + idx0);
+    *(device float4*)(arena + args.norm_out_off + stream_off + idx1) =
+        xr1 * inv_rms * *(device const float4*)(arena + args.gamma_off + g_row_off + idx1);
 }
 
 // Q8_0 multi-projection reading each 8704 B weight row once across m <= 8 rows (hc == 4, d == 2048).

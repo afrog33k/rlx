@@ -418,13 +418,13 @@ pub struct HcCollapseMatch {
 pub struct HcCombineRmsNormMixMatch {
     pub combine_out: NodeId,
     pub norm_out: NodeId,
-    pub out0: NodeId,
+    pub out0: Option<NodeId>,
     pub out1: Option<NodeId>,
     pub residual: NodeId,
     pub y: NodeId,
     pub inject_raw: NodeId,
     pub gamma: NodeId,
-    pub w0_q: NodeId,
+    pub w0_q: Option<NodeId>,
     pub w1_q: Option<NodeId>,
     pub spec: HcCombineRmsNormMixSpec,
     pub internal_nodes: Vec<NodeId>,
@@ -1278,11 +1278,14 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
             continue;
         }
         let leading: usize = flat_dims[..flat_dims.len() - 2].iter().product();
-        if !(1..=QWEN4_HC_COMBINE_MAX_M).contains(&leading) {
+        let prefill_combine = leading > QWEN4_HC_COMBINE_MAX_M
+            && leading <= 4096
+            && rlx_ir::env::var("RLX_METAL_HC_COMBINE_PREFILL_DISABLE").as_deref() != Some("1");
+        if !(1..=QWEN4_HC_COMBINE_MAX_M).contains(&leading) && !prefill_combine {
             continue;
         }
         let m = leading;
-        if m > 1 && rlx_ir::env::flag("RLX_METAL_HC_COMBINE_M8_DISABLE") {
+        if m > 1 && m <= QWEN4_HC_COMBINE_MAX_M && rlx_ir::env::flag("RLX_METAL_HC_COMBINE_M8_DISABLE") {
             continue;
         }
 
@@ -1428,6 +1431,47 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
             continue;
         }
 
+        let avail = |id: NodeId| {
+            id.0 < combine_out.0
+                || matches!(
+                    graph.node(id).op,
+                    Op::Input { .. } | Op::Param { .. } | Op::Constant { .. }
+                )
+        };
+        if !(avail(residual) && avail(y) && avail(inject_raw) && avail(gamma)) {
+            continue;
+        }
+
+        if m > QWEN4_HC_COMBINE_MAX_M {
+            if !Qwen4MetalKernelKind::HcCombineRmsNormM8.is_apple8_safe() {
+                continue;
+            }
+            matches.push(HcCombineRmsNormMixMatch {
+                combine_out,
+                norm_out,
+                out0: None,
+                out1: None,
+                residual,
+                y,
+                inject_raw,
+                gamma,
+                w0_q: None,
+                w1_q: None,
+                spec: HcCombineRmsNormMixSpec {
+                    n0: 0,
+                    n1: 0,
+                    hc: 4,
+                    d: 2048,
+                    inv_hc,
+                    eps: *eps,
+                    silu_scale0: 0.0,
+                    m,
+                },
+                internal_nodes: internal,
+            });
+            continue;
+        }
+
         // Collect 1 or 2 `DequantMatMul(Q8_0)` consumers of `norm_out`.
         let mut q8_projs: Vec<(NodeId, NodeId, usize)> = Vec::new();
         for u in graph.users(norm_out) {
@@ -1473,21 +1517,7 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
             silu_scale0 = sv;
         }
 
-        // Every operand bound at `combine_out` must already exist in `id_map`.
-        let avail = |id: NodeId| {
-            id.0 < combine_out.0
-                || matches!(
-                    graph.node(id).op,
-                    Op::Input { .. } | Op::Param { .. } | Op::Constant { .. }
-                )
-        };
-        if !(avail(residual)
-            && avail(y)
-            && avail(inject_raw)
-            && avail(gamma)
-            && avail(w0_q)
-            && w1_q.is_none_or(avail))
-        {
+        if !(avail(w0_q) && w1_q.is_none_or(avail)) {
             continue;
         }
 
@@ -1504,13 +1534,13 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
         matches.push(HcCombineRmsNormMixMatch {
             combine_out,
             norm_out,
-            out0,
+            out0: Some(out0),
             out1,
             residual,
             y,
             inject_raw,
             gamma,
-            w0_q,
+            w0_q: Some(w0_q),
             w1_q,
             spec: HcCombineRmsNormMixSpec {
                 n0,
@@ -1596,7 +1626,9 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
     for (idx, m) in found.hc_combine_rms_norm_mix.iter().enumerate() {
         combine_by_anchor.insert(m.combine_out, m);
         combine_out_redirect.insert(m.norm_out, idx);
-        combine_out_redirect.insert(m.out0, idx);
+        if let Some(o0) = m.out0 {
+            combine_out_redirect.insert(o0, idx);
+        }
         if let Some(o1) = m.out1 {
             combine_out_redirect.insert(o1, idx);
         }
@@ -1604,8 +1636,8 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
 
     let mut out = Graph::new(graph.name.clone());
     let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-    let mut combine_slices: Vec<(NodeId, NodeId, Option<NodeId>)> =
-        vec![(NodeId(0), NodeId(0), None); found.hc_combine_rms_norm_mix.len()];
+    let mut combine_slices: Vec<(NodeId, Option<NodeId>, Option<NodeId>)> =
+        vec![(NodeId(0), None, None); found.hc_combine_rms_norm_mix.len()];
 
     let nodes: Vec<Node> = graph.nodes().to_vec();
     for node in &nodes {
@@ -1764,8 +1796,10 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
                 id_map[&m.y],
                 id_map[&m.inject_raw],
                 id_map[&m.gamma],
-                id_map[&m.w0_q],
             ];
+            if let Some(w0) = m.w0_q {
+                inputs.push(id_map[&w0]);
+            }
             if let Some(w1) = m.w1_q {
                 inputs.push(id_map[&w1]);
             }
@@ -1824,27 +1858,29 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
                 vec![norm_n],
                 graph.shape(m.norm_out).clone(),
             );
-            let o0_n = out.add_node(
-                Op::Narrow {
-                    axis: 0,
-                    start: 2 * comb_elems,
-                    len: out0_elems,
-                },
-                vec![packed],
-                Shape::new(&[out0_elems], DType::F32),
-            );
-            let o0_shaped = out.add_node(
-                Op::Reshape {
-                    new_shape: graph
-                        .shape(m.out0)
-                        .dims()
-                        .iter()
-                        .map(|d| d.unwrap_static() as i64)
-                        .collect(),
-                },
-                vec![o0_n],
-                graph.shape(m.out0).clone(),
-            );
+            let o0_shaped = m.out0.map(|o0| {
+                let o0_n = out.add_node(
+                    Op::Narrow {
+                        axis: 0,
+                        start: 2 * comb_elems,
+                        len: out0_elems,
+                    },
+                    vec![packed],
+                    Shape::new(&[out0_elems], DType::F32),
+                );
+                out.add_node(
+                    Op::Reshape {
+                        new_shape: graph
+                            .shape(o0)
+                            .dims()
+                            .iter()
+                            .map(|d| d.unwrap_static() as i64)
+                            .collect(),
+                    },
+                    vec![o0_n],
+                    graph.shape(o0).clone(),
+                )
+            });
             let o1_shaped = m.out1.map(|o1| {
                 let o1_n = out.add_node(
                     Op::Narrow {
@@ -1880,8 +1916,8 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
             let (norm_s, o0_s, o1_s) = combine_slices[idx];
             let mapped = if node.id == m.norm_out {
                 norm_s
-            } else if node.id == m.out0 {
-                o0_s
+            } else if Some(node.id) == m.out0 {
+                o0_s.expect("out0 present")
             } else {
                 o1_s.expect("out1 present")
             };
@@ -2828,5 +2864,48 @@ mod tests {
             .nodes()
             .iter()
             .any(|n| matches!(&n.op, Op::RmsNorm { .. } | Op::DequantMatMul { .. })));
+    }
+
+    #[test]
+    fn wave13b_pillar4_hc_prefill_ir_match_and_lower() {
+        let f = DType::F32;
+        let m = 512usize;
+        let mut g = Graph::new("hc_combine_prefill_m512");
+        let res = g.input("res", Shape::new(&[1, m, 4, 2048], f));
+        let y = g.input("y", Shape::new(&[1, m, 2048], f));
+        let inj_raw = g.input("inj_raw", Shape::new(&[m, 4], f));
+        let gamma = g.param("gamma", Shape::new(&[8192], f));
+        let ones = g.param("ones", Shape::new(&[2048], f));
+        let zeros = g.param("zeros", Shape::new(&[2048], f));
+        let w0 = g.param("w0", Shape::new(&[1024], DType::U8));
+        let inv_hc = scalar_const(&mut g, 0.25);
+        let two = scalar_const(&mut g, 2.0);
+        let scaled = g.add_node(Op::Binary(BinaryOp::Mul), vec![inj_raw, inv_hc], Shape::new(&[m, 4], f));
+        let sig = g.add_node(Op::Activation(Activation::Sigmoid), vec![scaled], Shape::new(&[m, 4], f));
+        let w = g.add_node(Op::Binary(BinaryOp::Mul), vec![sig, two], Shape::new(&[m, 4], f));
+        let w_s = g.add_node(Op::Reshape { new_shape: vec![1, m as i64, 4, 1] }, vec![w], Shape::new(&[1, m, 4, 1], f));
+        let y_s = g.add_node(Op::Reshape { new_shape: vec![1, m as i64, 1, 2048] }, vec![y], Shape::new(&[1, m, 1, 2048], f));
+        let comb = g.add_node(Op::GatedResidual, vec![res, y_s, w_s], Shape::new(&[1, m, 4, 2048], f));
+        let flat = g.add_node(Op::Reshape { new_shape: vec![m as i64, 4, 2048] }, vec![comb], Shape::new(&[m, 4, 2048], f));
+        let normed = g.add_node(Op::RmsNorm { axis: -1, eps: 1e-6 }, vec![flat, ones, zeros], Shape::new(&[m, 4, 2048], f));
+        let g2 = g.add_node(Op::Reshape { new_shape: vec![4, 2048] }, vec![gamma], Shape::new(&[4, 2048], f));
+        let scaled_n = g.add_node(Op::Binary(BinaryOp::Mul), vec![normed, g2], Shape::new(&[m, 4, 2048], f));
+        let norm_out = g.add_node(Op::Reshape { new_shape: vec![m as i64, 8192] }, vec![scaled_n], Shape::new(&[m, 8192], f));
+        let out0 = g.add_node(Op::DequantMatMul { scheme: QuantScheme::GgufQ8_0 }, vec![norm_out, w0], Shape::new(&[m, 64], f));
+        g.set_outputs(vec![comb, norm_out, out0]);
+
+        let matched = pure_ir_match_hc_combine_rms_norm_mix(&g);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].spec.m, 512);
+        assert_eq!(matched[0].spec.n0, 0);
+        assert_eq!(matched[0].spec.n1, 0);
+        assert!(matched[0].out0.is_none());
+
+        let lowered = lower_qwen4_pure_ir(g);
+        assert!(lowered.nodes().iter().any(|n| {
+            matches!(&n.op, Op::Custom { name, .. } if name == OP_METAL_HC_COMBINE_RMS_NORM_MIX)
+        }));
+        assert!(lowered.nodes().iter().any(|n| matches!(&n.op, Op::DequantMatMul { .. })));
+        assert!(!lowered.nodes().iter().any(|n| matches!(&n.op, Op::RmsNorm { .. })));
     }
 }
