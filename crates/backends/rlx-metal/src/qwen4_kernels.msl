@@ -914,6 +914,8 @@ kernel void qwen4_gdn_gated_rms_norm(
 
 // Prefill HC collapse (Q8_0, k == 256, m > 8): BM=32, BN=32, BK=64, PAD=72 (9.0 KiB SMEM).
 // Grid: (ceil(d / 32), ceil(m / 32), 1), threads: (128, 1, 1).
+// Prefill HC collapse (Q8_0, k == 256, m > 8): BM=32, BN=64, BK=32, PAD=40, PAD_A=264 (21.5 KiB SMEM).
+// Grid: (ceil(d / 64), ceil(m / 32), 1), threads: (128, 1, 1).
 kernel void qwen4_hc_collapse_prefill_q8_0(
     device float* arena                  [[buffer(0)]],
     constant Qwen4HcCollapseArgs& args   [[buffer(1)]],
@@ -930,9 +932,9 @@ kernel void qwen4_hc_collapse_prefill_q8_0(
     if (m_u == 0u || d_u == 0u || hc_u == 0u || k_u != 256u) return;
 
     constexpr uint BM = 32u;
-    constexpr uint BN = 32u;
-    constexpr uint BK = 64u;
-    constexpr uint PAD = 72u;
+    constexpr uint BN = 64u;
+    constexpr uint BK = 32u;
+    constexpr uint PAD = 40u;
     constexpr uint PAD_A = 264u;
     threadgroup half As[BM * PAD_A];
     threadgroup half Bs[BN * PAD];
@@ -944,19 +946,18 @@ kernel void qwen4_hc_collapse_prefill_q8_0(
     const uint wc = uint(sgid) & 1u;
     const uint ar = tix >> 2u;
     const uint ak = (tix & 3u) * 16u;
-    const uint col_in = tix >> 2u;
-    const uint sub4 = tix & 3u;
-    const uint sb_half = sub4 >> 1u;
-    const uint kq = (sub4 & 1u) * 16u;
+    const uint col_in = tix >> 1u;
+    const uint il0 = tix & 1u;
+    const uint kq = il0 * 16u;
     const uint r_load = row0 + ar;
     const uint c_load = col0 + col_in;
     const bool row_ok = r_load < m_u;
     const bool col_ok = c_load < d_u;
     const uint clamped_c = col_ok ? c_load : (d_u - 1u);
 
-    float out_acc[2][2][2];
+    float out_acc[2][4][2];
     for (uint mi = 0u; mi < 2u; ++mi) {
-        for (uint ni = 0u; ni < 2u; ++ni) {
+        for (uint ni = 0u; ni < 4u; ++ni) {
             out_acc[mi][ni][0] = 0.0f;
             out_acc[mi][ni][1] = 0.0f;
         }
@@ -980,54 +981,58 @@ kernel void qwen4_hc_collapse_prefill_q8_0(
             }
         }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint h_idx = 0u; h_idx < hc_u; ++h_idx) {
-        simdgroup_float8x8 gate_acc[2][2];
+        simdgroup_float8x8 gate_acc[2][4];
         for (uint mi = 0u; mi < 2u; ++mi) {
-            for (uint ni = 0u; ni < 2u; ++ni) {
+            for (uint ni = 0u; ni < 4u; ++ni) {
                 gate_acc[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             }
         }
         device const uchar* w_row_ptr = w_base + (ulong(h_idx) * d_u + clamped_c) * 272ul;
 
-        for (uint g = 0u; g < 4u; ++g) {
-            threadgroup half* bdst = Bs + col_in * PAD + sb_half * 32u + kq;
+        for (uint blk = 0u; blk < 8u; ++blk) {
+            half4 b_reg[4];
             if (col_ok) {
-                const uint blk_idx = g * 2u + sb_half;
-                device const uchar* bp = w_row_ptr + ulong(blk_idx) * 34ul;
+                device const uchar* bp = w_row_ptr + ulong(blk) * 34ul;
                 const half d_scale = half(q4m_read_f16(bp, 0u));
                 #pragma unroll
                 for (uint u = 0u; u < 4u; ++u) {
                     const packed_char4 q4 = *(device const packed_char4*)(bp + 2u + kq + u * 4u);
-                    *(threadgroup half4*)(bdst + u * 4u) = half4(half(q4.x), half(q4.y), half(q4.z), half(q4.w)) * d_scale;
+                    b_reg[u] = half4(half(q4.x), half(q4.y), half(q4.z), half(q4.w)) * d_scale;
                 }
             } else {
                 #pragma unroll
-                for (uint u = 0u; u < 4u; ++u) {
-                    *(threadgroup half4*)(bdst + u * 4u) = half4(0.0h);
-                }
+                for (uint u = 0u; u < 4u; ++u) b_reg[u] = half4(0.0h);
+            }
+            if (h_idx > 0u || blk > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup half* bdst = Bs + col_in * PAD + kq;
+            #pragma unroll
+            for (uint u = 0u; u < 4u; ++u) {
+                *(threadgroup half4*)(bdst + u * 4u) = b_reg[u];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             for (uint ks = 0u; ks < BK; ks += 8u) {
-                simdgroup_half8x8 a0, a1, w0, w1;
-                simdgroup_load(a0, As + (wr * 16u + 0u) * PAD_A + g * 64u + ks, PAD_A);
-                simdgroup_load(a1, As + (wr * 16u + 8u) * PAD_A + g * 64u + ks, PAD_A);
-                simdgroup_load(w0, Bs + (wc * 16u + 0u) * PAD + ks, PAD, ulong2(0, 0), true);
-                simdgroup_load(w1, Bs + (wc * 16u + 8u) * PAD + ks, PAD, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(gate_acc[0][0], a0, w0, gate_acc[0][0]);
-                simdgroup_multiply_accumulate(gate_acc[0][1], a0, w1, gate_acc[0][1]);
-                simdgroup_multiply_accumulate(gate_acc[1][0], a1, w0, gate_acc[1][0]);
-                simdgroup_multiply_accumulate(gate_acc[1][1], a1, w1, gate_acc[1][1]);
+                simdgroup_half8x8 a0, a1;
+                simdgroup_load(a0, As + (wr * 16u + 0u) * PAD_A + blk * 32u + ks, PAD_A);
+                simdgroup_load(a1, As + (wr * 16u + 8u) * PAD_A + blk * 32u + ks, PAD_A);
+                #pragma unroll
+                for (uint ni = 0u; ni < 4u; ++ni) {
+                    simdgroup_half8x8 w;
+                    simdgroup_load(w, Bs + (wc * 32u + ni * 8u) * PAD + ks, PAD, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(gate_acc[0][ni], a0, w, gate_acc[0][ni]);
+                    simdgroup_multiply_accumulate(gate_acc[1][ni], a1, w, gate_acc[1][ni]);
+                }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
         for (uint mi = 0u; mi < 2u; ++mi) {
             const uint r = row0 + wr * 16u + mi * 8u + uint(fm);
             if (r < m_u) {
-                for (uint ni = 0u; ni < 2u; ++ni) {
-                    const uint c = col0 + wc * 16u + ni * 8u + uint(fn);
+                for (uint ni = 0u; ni < 4u; ++ni) {
+                    const uint c = col0 + wc * 32u + ni * 8u + uint(fn);
                     if (c < d_u) {
                         const ulong xn_base = args.xn_off + (ulong(r) * hc_u + h_idx) * d_u + c;
                         const float g0 = gate_acc[mi][ni].thread_elements()[0];
@@ -1048,8 +1053,8 @@ kernel void qwen4_hc_collapse_prefill_q8_0(
     for (uint mi = 0u; mi < 2u; ++mi) {
         const uint r = row0 + wr * 16u + mi * 8u + uint(fm);
         if (r < m_u) {
-            for (uint ni = 0u; ni < 2u; ++ni) {
-                const uint c = col0 + wc * 16u + ni * 8u + uint(fn);
+            for (uint ni = 0u; ni < 4u; ++ni) {
+                const uint c = col0 + wc * 32u + ni * 8u + uint(fn);
                 if (c < d_u) {
                     const ulong dst_base = args.out_off + ulong(r) * d_u + c;
                     const float v0 = out_acc[mi][ni][0] * inv_hc;
@@ -1070,8 +1075,8 @@ kernel void qwen4_hc_collapse_prefill_q8_0(
     }
 }
 
-// Prefill HC collapse (Q6_K, k == 256, m > 8): BM=32, BN=32, BK=64, PAD=72 (9.0 KiB SMEM).
-// Grid: (ceil(d / 32), ceil(m / 32), 1), threads: (128, 1, 1).
+// Prefill HC collapse (Q6_K, k == 256, m > 8): BM=32, BN=64, BK=32, PAD=40, PAD_A=264 (21.5 KiB SMEM).
+// Grid: (ceil(d / 64), ceil(m / 32), 1), threads: (128, 1, 1).
 kernel void qwen4_hc_collapse_prefill_q6_k(
     device float* arena                  [[buffer(0)]],
     constant Qwen4HcCollapseArgs& args   [[buffer(1)]],
@@ -1088,9 +1093,9 @@ kernel void qwen4_hc_collapse_prefill_q6_k(
     if (m_u == 0u || d_u == 0u || hc_u == 0u || k_u != 256u) return;
 
     constexpr uint BM = 32u;
-    constexpr uint BN = 32u;
-    constexpr uint BK = 64u;
-    constexpr uint PAD = 72u;
+    constexpr uint BN = 64u;
+    constexpr uint BK = 32u;
+    constexpr uint PAD = 40u;
     constexpr uint PAD_A = 264u;
     threadgroup half As[BM * PAD_A];
     threadgroup half Bs[BN * PAD];
@@ -1102,20 +1107,19 @@ kernel void qwen4_hc_collapse_prefill_q6_k(
     const uint wc = uint(sgid) & 1u;
     const uint ar = tix >> 2u;
     const uint ak = (tix & 3u) * 16u;
-    const uint col_in = tix >> 2u;
-    const uint sub4 = tix & 3u;
-    const uint sb_half = sub4 >> 1u;
-    const uint kq = (sub4 & 1u) * 16u;
-    const uint is = kq >> 4u;
+    const uint col_in = tix >> 1u;
+    const uint il0 = tix & 1u;
+    const uint kq = il0 * 16u;
+    const uint is = il0;
     const uint r_load = row0 + ar;
     const uint c_load = col0 + col_in;
     const bool row_ok = r_load < m_u;
     const bool col_ok = c_load < d_u;
     const uint clamped_c = col_ok ? c_load : (d_u - 1u);
 
-    float out_acc[2][2][2];
+    float out_acc[2][4][2];
     for (uint mi = 0u; mi < 2u; ++mi) {
-        for (uint ni = 0u; ni < 2u; ++ni) {
+        for (uint ni = 0u; ni < 4u; ++ni) {
             out_acc[mi][ni][0] = 0.0f;
             out_acc[mi][ni][1] = 0.0f;
         }
@@ -1139,21 +1143,22 @@ kernel void qwen4_hc_collapse_prefill_q6_k(
             }
         }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint h_idx = 0u; h_idx < hc_u; ++h_idx) {
-        simdgroup_float8x8 gate_acc[2][2];
+        simdgroup_float8x8 gate_acc[2][4];
         for (uint mi = 0u; mi < 2u; ++mi) {
-            for (uint ni = 0u; ni < 2u; ++ni) {
+            for (uint ni = 0u; ni < 4u; ++ni) {
                 gate_acc[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             }
         }
         device const uchar* w_row_ptr = w_base + (ulong(h_idx) * d_u + clamped_c) * 210ul;
         const float dall = col_ok ? q4m_read_f16(w_row_ptr, 208u) : 0.0f;
 
-        for (uint g = 0u; g < 4u; ++g) {
-            threadgroup half* bdst = Bs + col_in * PAD + sb_half * 32u + kq;
+        for (uint blk = 0u; blk < 8u; ++blk) {
+            half4 b_reg[4];
             if (col_ok) {
-                const uint sb = g * 2u + sb_half;
+                const uint sb = blk;
                 const uint h = sb >> 2u;
                 const uint qp = sb & 3u;
                 const float dl = dall * float(int8_t(w_row_ptr[192u + h * 8u + 2u * qp + is]));
@@ -1172,35 +1177,39 @@ kernel void qwen4_hc_collapse_prefill_q6_k(
                         const uint qh_bits = (uint(qh4[t]) >> qh_shift) & 3u;
                         fv[t] = dl * float(int(ql_nib | (qh_bits << 4u)) - 32);
                     }
-                    *(threadgroup half4*)(bdst + u * 4u) = half4(fv);
+                    b_reg[u] = half4(fv);
                 }
             } else {
                 #pragma unroll
-                for (uint u = 0u; u < 4u; ++u) {
-                    *(threadgroup half4*)(bdst + u * 4u) = half4(0.0h);
-                }
+                for (uint u = 0u; u < 4u; ++u) b_reg[u] = half4(0.0h);
+            }
+            if (h_idx > 0u || blk > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup half* bdst = Bs + col_in * PAD + kq;
+            #pragma unroll
+            for (uint u = 0u; u < 4u; ++u) {
+                *(threadgroup half4*)(bdst + u * 4u) = b_reg[u];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             for (uint ks = 0u; ks < BK; ks += 8u) {
-                simdgroup_half8x8 a0, a1, w0, w1;
-                simdgroup_load(a0, As + (wr * 16u + 0u) * PAD_A + g * 64u + ks, PAD_A);
-                simdgroup_load(a1, As + (wr * 16u + 8u) * PAD_A + g * 64u + ks, PAD_A);
-                simdgroup_load(w0, Bs + (wc * 16u + 0u) * PAD + ks, PAD, ulong2(0, 0), true);
-                simdgroup_load(w1, Bs + (wc * 16u + 8u) * PAD + ks, PAD, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(gate_acc[0][0], a0, w0, gate_acc[0][0]);
-                simdgroup_multiply_accumulate(gate_acc[0][1], a0, w1, gate_acc[0][1]);
-                simdgroup_multiply_accumulate(gate_acc[1][0], a1, w0, gate_acc[1][0]);
-                simdgroup_multiply_accumulate(gate_acc[1][1], a1, w1, gate_acc[1][1]);
+                simdgroup_half8x8 a0, a1;
+                simdgroup_load(a0, As + (wr * 16u + 0u) * PAD_A + blk * 32u + ks, PAD_A);
+                simdgroup_load(a1, As + (wr * 16u + 8u) * PAD_A + blk * 32u + ks, PAD_A);
+                #pragma unroll
+                for (uint ni = 0u; ni < 4u; ++ni) {
+                    simdgroup_half8x8 w;
+                    simdgroup_load(w, Bs + (wc * 32u + ni * 8u) * PAD + ks, PAD, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(gate_acc[0][ni], a0, w, gate_acc[0][ni]);
+                    simdgroup_multiply_accumulate(gate_acc[1][ni], a1, w, gate_acc[1][ni]);
+                }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
         for (uint mi = 0u; mi < 2u; ++mi) {
             const uint r = row0 + wr * 16u + mi * 8u + uint(fm);
             if (r < m_u) {
-                for (uint ni = 0u; ni < 2u; ++ni) {
-                    const uint c = col0 + wc * 16u + ni * 8u + uint(fn);
+                for (uint ni = 0u; ni < 4u; ++ni) {
+                    const uint c = col0 + wc * 32u + ni * 8u + uint(fn);
                     if (c < d_u) {
                         const ulong xn_base = args.xn_off + (ulong(r) * hc_u + h_idx) * d_u + c;
                         const float g0 = gate_acc[mi][ni].thread_elements()[0];
@@ -1221,8 +1230,8 @@ kernel void qwen4_hc_collapse_prefill_q6_k(
     for (uint mi = 0u; mi < 2u; ++mi) {
         const uint r = row0 + wr * 16u + mi * 8u + uint(fm);
         if (r < m_u) {
-            for (uint ni = 0u; ni < 2u; ++ni) {
-                const uint c = col0 + wc * 16u + ni * 8u + uint(fn);
+            for (uint ni = 0u; ni < 4u; ++ni) {
+                const uint c = col0 + wc * 32u + ni * 8u + uint(fn);
                 if (c < d_u) {
                     const ulong dst_base = args.out_off + ulong(r) * d_u + c;
                     const float v0 = out_acc[mi][ni][0] * inv_hc;
