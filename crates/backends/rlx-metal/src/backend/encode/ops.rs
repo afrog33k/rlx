@@ -2652,18 +2652,18 @@ pub(crate) fn encode_sdpa(
         // (≈Br× less DRAM than sdpa_long). Handles causal / padding / sliding /
         // additive bias / no mask (a speculative check's bias ran 25× slower in
         // sdpa_long, one thread per head). Off with RLX_METAL_PREFILL_FA=0.
-        // FlashAttention-2-style prefill (`sdpa_prefill_fa2_d{64,128}`): 32 query
-        // rows per threadgroup with Q and O in simdgroup-matrix registers. 3-6×
-        // the scalar/MMA `sdpa_prefill_fa` at head_dim 128 over long sequences;
-        // same masks and layouts. Symmetric head_dim 64 or 128 only; short
-        // queries keep the 8-row kernel. Off with RLX_METAL_PREFILL_FA2=0.
+        // FlashAttention-2-style prefill (`sdpa_prefill_fa2_d{64,128,256}`):
+        // 32 query rows per threadgroup (d64/128) or 8 query rows with 4-way
+        // d-split (d256) and Q/O in simdgroup-matrix registers.
+        // Same masks and layouts. Symmetric head_dim 64, 128, or 256 only;
+        // short queries keep the 8-row/hd256 kernel. Off with RLX_METAL_PREFILL_FA2=0.
         let use_prefill_fa2 = seq >= 16
             && !use_mma
             && !use_fa2
             && !use_splitk
             && !use_fa
             && matches!(dt, HalfFlag::F32)
-            && (head_dim == 128 || head_dim == 64)
+            && (head_dim == 128 || head_dim == 64 || head_dim == 256)
             && (v_head_dim == 0 || v_head_dim == head_dim)
             // float4 row loads/stores: every operand 16-byte aligned.
             && [q, k_off, v, out].iter().all(|o| o % 16 == 0)
@@ -2727,7 +2727,9 @@ pub(crate) fn encode_sdpa(
             &k.sdpa_fa_f32
         } else if use_prefill_fa2 {
             crate::prefill_stats::record_sdpa_prefill_fa();
-            if head_dim == 128 {
+            if head_dim == 256 {
+                &k.sdpa_prefill_fa2_d256
+            } else if head_dim == 128 {
                 &k.sdpa_prefill_fa2_d128
             } else if use_prefill_fa3 && fa3_rows == 64 {
                 &k.sdpa_prefill_fa3_d64_q64
@@ -2995,19 +2997,34 @@ pub(crate) fn encode_sdpa(
             enc.dispatch_thread_groups(grid, tg);
         } else if use_prefill_fa2 {
             // 32 query rows (4 simdgroups x 8) per threadgroup; FA3 at 64
-            // rows uses 8 simdgroups.
-            let rows = if use_prefill_fa3 { fa3_rows } else { 32 };
-            let grid = crate::mtl::MTLSize {
-                width: seq.div_ceil(rows) as u64,
-                height: heads as u64,
-                depth: batch as u64,
-            };
-            let tg = crate::mtl::MTLSize {
-                width: (rows * 4) as u64,
-                height: 1,
-                depth: 1,
-            };
-            enc.dispatch_thread_groups(grid, tg);
+            // rows uses 8 simdgroups; head_dim=256 uses 8 query rows (4-way
+            // d-split, 128 threads, 14.77 KiB zero-spill threadgroup memory).
+            if head_dim == 256 {
+                let grid = crate::mtl::MTLSize {
+                    width: seq.div_ceil(8) as u64,
+                    height: heads as u64,
+                    depth: batch as u64,
+                };
+                let tg = crate::mtl::MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                };
+                enc.dispatch_thread_groups(grid, tg);
+            } else {
+                let rows = if use_prefill_fa3 { fa3_rows } else { 32 };
+                let grid = crate::mtl::MTLSize {
+                    width: seq.div_ceil(rows) as u64,
+                    height: heads as u64,
+                    depth: batch as u64,
+                };
+                let tg = crate::mtl::MTLSize {
+                    width: (rows * 4) as u64,
+                    height: 1,
+                    depth: 1,
+                };
+                enc.dispatch_thread_groups(grid, tg);
+            }
         } else if use_prefill_fa {
             // Br=8 query rows per threadgroup; grid = (q_tiles, heads, batch).
             // Scalar variant: 128 threads to stage the K/V tiles. MMA variant:
@@ -11969,4 +11986,268 @@ pub(crate) fn encode_moe_grouped_mm(
             depth: 1,
         },
     );
+}
+
+#[cfg(test)]
+mod sdpa_fa2_d256_tests {
+    use super::encode_sdpa;
+    use crate::mtl::MTLResourceOptions;
+
+    #[allow(clippy::too_many_arguments)]
+    fn cpu_sdpa_ref(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        mask: &[f32],
+        batch: usize,
+        seq_q: usize,
+        seq_k: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        mask_kind: u32,
+        window: usize,
+        bhsd: bool,
+        softcap: f32,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0f32; q.len()];
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let gqa = heads / kv_heads;
+        let q_off = seq_k - seq_q;
+        let idx_q = |bi: usize, hi: usize, qi: usize, di: usize| -> usize {
+            if bhsd {
+                ((bi * heads + hi) * seq_q + qi) * head_dim + di
+            } else {
+                ((bi * seq_q + qi) * heads + hi) * head_dim + di
+            }
+        };
+        let idx_kv = |bi: usize, hi: usize, ki: usize, di: usize| -> usize {
+            let kvh = hi / gqa;
+            if bhsd {
+                ((bi * kv_heads + kvh) * seq_k + ki) * head_dim + di
+            } else {
+                ((bi * seq_k + ki) * kv_heads + kvh) * head_dim + di
+            }
+        };
+        for bi in 0..batch {
+            for hi in 0..heads {
+                for qi in 0..seq_q {
+                    let mut scores = vec![f32::NEG_INFINITY; seq_k];
+                    let mut max_s = f32::NEG_INFINITY;
+                    let abs_q = q_off + qi;
+                    for (ki, score_slot) in scores.iter_mut().enumerate() {
+                        if mask_kind == 1 && ki > abs_q {
+                            continue;
+                        }
+                        if mask_kind == 2 && mask[bi * seq_k + ki] < 0.5 {
+                            continue;
+                        }
+                        if mask_kind == 4 {
+                            let lo = abs_q.saturating_sub(window);
+                            if ki < lo || ki > abs_q {
+                                continue;
+                            }
+                        }
+                        let mut dot = 0.0f32;
+                        for di in 0..head_dim {
+                            dot += q[idx_q(bi, hi, qi, di)] * k[idx_kv(bi, hi, ki, di)];
+                        }
+                        let mut s = dot * scale;
+                        if softcap > 0.0 {
+                            s = (s / softcap).tanh() * softcap;
+                        }
+                        if mask_kind == 3 {
+                            let mb = mask[((bi * heads + hi) * seq_q + qi) * seq_k + ki];
+                            if mb <= -1e8 {
+                                continue;
+                            }
+                            s += mb;
+                        }
+                        *score_slot = s;
+                        max_s = max_s.max(s);
+                    }
+                    let mut sum = 0.0f32;
+                    for ki in 0..seq_k {
+                        if scores[ki].is_finite() && max_s.is_finite() {
+                            scores[ki] = (scores[ki] - max_s).exp();
+                            sum += scores[ki];
+                        } else {
+                            scores[ki] = 0.0;
+                        }
+                    }
+                    let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+                    for di in 0..head_dim {
+                        let mut acc = 0.0f32;
+                        for (ki, &w) in scores.iter().enumerate() {
+                            acc += w * inv * v[idx_kv(bi, hi, ki, di)];
+                        }
+                        out[idx_q(bi, hi, qi, di)] = acc;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_gpu_sdpa_d256(
+        batch: usize,
+        seq_q: usize,
+        seq_k: usize,
+        heads: usize,
+        kv_heads: usize,
+        mask_kind: u32,
+        window: u32,
+        bhsd: bool,
+        softcap: f32,
+    ) {
+        let head_dim = 256usize;
+        let device = crate::mtl::Device::system_default().expect("Metal device");
+        let queue = device.new_command_queue();
+        let kk = crate::kernels::kernels();
+        let qv: Vec<f32> = (0..batch * seq_q * heads * head_dim)
+            .map(|i| (((i * 17 + 3) % 31) as f32 - 15.0) * 0.03)
+            .collect();
+        let kv: Vec<f32> = (0..batch * seq_k * kv_heads * head_dim)
+            .map(|i| (((i * 13 + 5) % 29) as f32 - 14.0) * 0.03)
+            .collect();
+        let vv: Vec<f32> = (0..batch * seq_k * kv_heads * head_dim)
+            .map(|i| (((i * 19 + 7) % 37) as f32 - 18.0) * 0.03)
+            .collect();
+        let mv: Vec<f32> = match mask_kind {
+            2 => (0..batch * seq_k)
+                .map(|i| {
+                    let ki = i % seq_k;
+                    if ki < seq_k.saturating_sub(5) || ki == seq_k - 1 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                })
+                .collect(),
+            3 => {
+                let mut m = vec![-1e9f32; batch * heads * seq_q * seq_k];
+                for bi in 0..batch {
+                    for hi in 0..heads {
+                        for qi in 0..seq_q {
+                            for ki in 0..seq_k {
+                                if ki <= (seq_k - seq_q + qi) && (ki >= 16 || qi >= 8) {
+                                    m[((bi * heads + hi) * seq_q + qi) * seq_k + ki] =
+                                        (((bi * 11 + hi * 7 + qi * 3 + ki * 5) % 11) as f32 - 5.0)
+                                            * 0.12;
+                                }
+                            }
+                            m[((bi * heads + hi) * seq_q + qi) * seq_k + (seq_k - seq_q + qi)] =
+                                -0.15;
+                        }
+                    }
+                }
+                m
+            }
+            _ => vec![0.0f32; 64],
+        };
+        let align256 = |x: usize| x.div_ceil(256) * 256;
+        let q_off = 0usize;
+        let k_off = align256(qv.len() * 4);
+        let v_off = align256(k_off + kv.len() * 4);
+        let m_off = align256(v_off + vv.len() * 4);
+        let o_off = align256(m_off + mv.len() * 4);
+        let total = align256(o_off + qv.len() * 4);
+        let buf = device.new_buffer(total as u64, MTLResourceOptions::StorageModeShared);
+        unsafe {
+            let p = buf.contents() as *mut u8;
+            std::ptr::write_bytes(p, 0, total);
+            std::ptr::copy_nonoverlapping(qv.as_ptr() as *const u8, p.add(q_off), qv.len() * 4);
+            std::ptr::copy_nonoverlapping(kv.as_ptr() as *const u8, p.add(k_off), kv.len() * 4);
+            std::ptr::copy_nonoverlapping(vv.as_ptr() as *const u8, p.add(v_off), vv.len() * 4);
+            std::ptr::copy_nonoverlapping(mv.as_ptr() as *const u8, p.add(m_off), mv.len() * 4);
+        }
+        let cb = queue.new_command_buffer();
+        let enc =
+            cb.compute_command_encoder_with_dispatch_type(crate::mtl::MTLDispatchType::Serial);
+        encode_sdpa(
+            enc,
+            kk,
+            &buf,
+            q_off,
+            k_off,
+            v_off,
+            m_off,
+            o_off,
+            batch as u32,
+            seq_q as u32,
+            heads as u32,
+            kv_heads as u32,
+            head_dim as u32,
+            head_dim as u32,
+            crate::thunk::HalfFlag::F32,
+            seq_q as u32,
+            mask_kind,
+            window,
+            seq_k as u32,
+            seq_k as u32,
+            u32::from(bhsd),
+            0.0,
+            softcap,
+            false,
+        );
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        assert!(
+            cb.error_string().is_none(),
+            "sdpa d256 cb error (mask_kind={mask_kind}): {:?}",
+            cb.error_string()
+        );
+        let mut got = vec![0.0f32; qv.len()];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (buf.contents() as *const u8).add(o_off),
+                got.as_mut_ptr() as *mut u8,
+                qv.len() * 4,
+            );
+        }
+        let cpu = cpu_sdpa_ref(
+            &qv,
+            &kv,
+            &vv,
+            &mv,
+            batch,
+            seq_q,
+            seq_k,
+            heads,
+            kv_heads,
+            head_dim,
+            mask_kind,
+            window as usize,
+            bhsd,
+            softcap,
+        );
+        let max_err = got
+            .iter()
+            .zip(&cpu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let tol = if softcap > 0.0 { 5e-3 } else { 1.5e-3 };
+        assert!(
+            max_err.is_finite() && max_err <= tol,
+            "sdpa d256 mask={mask_kind} bhsd={bhsd} sq={seq_q} sk={seq_k} max_err={max_err} > tol={tol}"
+        );
+    }
+
+    #[test]
+    fn sdpa_fa2_d256_cpu_parity_all_masks_and_layouts() {
+        // Aligned & unaligned shapes across masks 0..=4, GQA, BHSD, and softcap.
+        for mask in [0u32, 1, 2, 3, 4] {
+            run_gpu_sdpa_d256(1, 32, 64, 4, 2, mask, 20, false, 0.0);
+            run_gpu_sdpa_d256(2, 19, 35, 4, 2, mask, 12, true, 0.0);
+        }
+        run_gpu_sdpa_d256(1, 77, 77, 4, 2, 1, 0, false, 0.0);
+        run_gpu_sdpa_d256(1, 77, 77, 4, 2, 4, 20, false, 0.0);
+        run_gpu_sdpa_d256(1, 24, 48, 4, 2, 1, 0, false, 30.0);
+
+        // Verify RLX_METAL_PREFILL_FA2=0 fallback path still matches CPU.
+        let _off = rlx_ir::env::scoped("RLX_METAL_PREFILL_FA2", "0");
+        run_gpu_sdpa_d256(1, 19, 35, 4, 2, 1, 0, false, 0.0);
+    }
 }

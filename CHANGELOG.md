@@ -23,6 +23,8 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ## [Unreleased]
 
+- **Metal (`rlx-metal`)**: Add `sdpa_prefill_fa2_d256` (8 query rows with 4-way head-dim split and Q/KV/O in 14.77 KiB zero-spill threadgroup memory) for `head_dim == 256` prefill (`seq >= 16`, disable with `RLX_METAL_PREFILL_FA2=0`).
+
 ## [0.2.20] — 2026-12-11
 
 ### Added
