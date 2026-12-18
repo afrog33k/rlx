@@ -6924,6 +6924,174 @@ kernel void argmax_reduce_f32(
     }
 }
 
+inline bool topk_pair_better(float va, uint ia, float vb, uint ib) {
+    const uint NONE = 0xffffffffu;
+    if (ia == NONE) return false;
+    if (ib == NONE) return true;
+    return va > vb || (va == vb && ia < ib);
+}
+
+// Two-stage split-K Top-K for small k (2 <= k <= 16) on wide last axes
+// (e.g. vocab=151936): stage 1 scans disjoint splits in L1/DRAM in parallel
+// across `splits` TGs per row and emits (float val, uint idx) pairs into
+// `scr` (`q8_split_scratch`), 2 words per candidate.
+kernel void topk_small_k_split_f32(
+    device const char* arena [[buffer(0)]],
+    constant ulong& src_off  [[buffer(1)]],
+    device uint* scr         [[buffer(2)]],
+    constant uint& axis_dim  [[buffer(3)]],
+    constant uint& splits    [[buffer(4)]],
+    constant uint& k         [[buffer(5)]],
+    uint t                   [[thread_index_in_threadgroup]],
+    ushort sgid              [[simdgroup_index_in_threadgroup]],
+    ushort slid              [[thread_index_in_simdgroup]],
+    uint2 tgid               [[threadgroup_position_in_grid]]
+) {
+    const uint NONE = 0xffffffffu;
+    uint split = tgid.x;
+    uint o = tgid.y;
+    device const float* row = (device const float*)(arena + src_off) + (ulong)o * (ulong)axis_dim;
+    uint chunk = (axis_dim + splits - 1u) / splits;
+    uint lo = split * chunk;
+    uint hi = min(lo + chunk, axis_dim);
+
+    threadgroup float sg_v[8];
+    threadgroup uint  sg_i[8];
+    float pv = INFINITY;
+    uint  pi = 0u;
+
+    ulong out_base = ((ulong)o * (ulong)splits + (ulong)split) * (ulong)k * 2ul;
+    for (uint ki = 0u; ki < k; ++ki) {
+        float bv = -INFINITY;
+        uint  bi = NONE;
+        for (uint i = lo + t; i < hi; i += 256u) {
+            float v = row[i];
+            bool after = (ki == 0u) || (v < pv) || (v == pv && i > pi);
+            if (after && (bi == NONE || v > bv)) {
+                bv = v;
+                bi = i;
+            }
+        }
+        // Within-simdgroup reduction (32 -> 1), 0 barriers.
+        for (ushort delta = 16; delta > 0; delta >>= 1) {
+            float ov = simd_shuffle_down(bv, delta);
+            uint  oi = simd_shuffle_down(bi, delta);
+            if (topk_pair_better(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (slid == 0) {
+            sg_v[sgid] = bv;
+            sg_i[sgid] = bi;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgid == 0) {
+            float mv = (slid < 8) ? sg_v[slid] : -INFINITY;
+            uint  mi = (slid < 8) ? sg_i[slid] : NONE;
+            for (ushort delta = 4; delta > 0; delta >>= 1) {
+                float ov = simd_shuffle_down(mv, delta);
+                uint  oi = simd_shuffle_down(mi, delta);
+                if (topk_pair_better(ov, oi, mv, mi)) {
+                    mv = ov;
+                    mi = oi;
+                }
+            }
+            if (slid == 0) {
+                ulong p = out_base + (ulong)ki * 2ul;
+                scr[p + 0ul] = as_type<uint>(mv);
+                scr[p + 1ul] = mi;
+                sg_v[0] = mv;
+                sg_i[0] = mi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        pv = sg_v[0];
+        pi = sg_i[0];
+    }
+}
+
+// Stage 2: merge `splits * k <= 512` (val, idx) candidates per row in SMEM
+// and write the top `k` indices as float into `arena + dst_off`.
+kernel void topk_small_k_reduce_f32(
+    device char* arena       [[buffer(0)]],
+    device const uint* scr   [[buffer(1)]],
+    constant ulong& dst_off  [[buffer(2)]],
+    constant uint& splits    [[buffer(3)]],
+    constant uint& k         [[buffer(4)]],
+    uint t                   [[thread_index_in_threadgroup]],
+    ushort sgid              [[simdgroup_index_in_threadgroup]],
+    ushort slid              [[thread_index_in_simdgroup]],
+    uint o                   [[threadgroup_position_in_grid]]
+) {
+    const uint NONE = 0xffffffffu;
+    uint ncand = splits * k;
+    threadgroup float cand_v[512];
+    threadgroup uint  cand_i[512];
+    threadgroup float sg_v[8];
+    threadgroup uint  sg_i[8];
+
+    ulong in_base = (ulong)o * (ulong)ncand * 2ul;
+    for (uint c = t; c < ncand; c += 256u) {
+        ulong p = in_base + (ulong)c * 2ul;
+        cand_v[c] = as_type<float>(scr[p + 0ul]);
+        cand_i[c] = scr[p + 1ul];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float* dst = (device float*)(arena + dst_off) + (ulong)o * (ulong)k;
+    float pv = INFINITY;
+    uint  pi = 0u;
+    for (uint ki = 0u; ki < k; ++ki) {
+        float bv = -INFINITY;
+        uint  bi = NONE;
+        for (uint c = t; c < ncand; c += 256u) {
+            uint ci = cand_i[c];
+            if (ci != NONE) {
+                float cv = cand_v[c];
+                bool after = (ki == 0u) || (cv < pv) || (cv == pv && ci > pi);
+                if (after && topk_pair_better(cv, ci, bv, bi)) {
+                    bv = cv;
+                    bi = ci;
+                }
+            }
+        }
+        for (ushort delta = 16; delta > 0; delta >>= 1) {
+            float ov = simd_shuffle_down(bv, delta);
+            uint  oi = simd_shuffle_down(bi, delta);
+            if (topk_pair_better(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (slid == 0) {
+            sg_v[sgid] = bv;
+            sg_i[sgid] = bi;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgid == 0) {
+            float mv = (slid < 8) ? sg_v[slid] : -INFINITY;
+            uint  mi = (slid < 8) ? sg_i[slid] : NONE;
+            for (ushort delta = 4; delta > 0; delta >>= 1) {
+                float ov = simd_shuffle_down(mv, delta);
+                uint  oi = simd_shuffle_down(mi, delta);
+                if (topk_pair_better(ov, oi, mv, mi)) {
+                    mv = ov;
+                    mi = oi;
+                }
+            }
+            if (slid == 0) {
+                dst[ki] = float(mi);
+                sg_v[0] = mv;
+                sg_i[0] = mi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        pv = sg_v[0];
+        pi = sg_i[0];
+    }
+}
+
 // Reduce over a contiguous axis range. Input layout [outer, reduced, inner];
 // output [outer, inner]. One thread per output element walks `reduced`
 // values with stride `inner`. `op_kind`: 0=Sum 1=Mean 2=Max 3=Min 4=Prod.
@@ -17698,6 +17866,8 @@ pub struct Kernels {
     pub topk_lastax: LazyPipeline,
     pub argmax_split_f32: LazyPipeline,
     pub argmax_reduce_f32: LazyPipeline,
+    pub topk_small_k_split_f32: LazyPipeline,
+    pub topk_small_k_reduce_f32: LazyPipeline,
     pub grouped_matmul: LazyPipeline,
     pub grouped_gemv_splitk: LazyPipeline,
     pub grouped_gemv_splitk_bt: LazyPipeline,
@@ -18833,6 +19003,8 @@ impl Kernels {
             topk_lastax: pipeline("topk_lastax"),
             argmax_split_f32: pipeline("argmax_split_f32"),
             argmax_reduce_f32: pipeline("argmax_reduce_f32"),
+            topk_small_k_split_f32: pipeline("topk_small_k_split_f32"),
+            topk_small_k_reduce_f32: pipeline("topk_small_k_reduce_f32"),
             grouped_matmul: pipeline("grouped_matmul"),
             grouped_gemv_splitk: pipeline("grouped_gemv_splitk"),
             grouped_gemv_splitk_bt: pipeline("grouped_gemv_splitk_bt"),

@@ -166,6 +166,10 @@ struct Pipes {
     sconv_res_ar_mix_2304_icb: ComputePipelineState,
     gqa_block_attn: ComputePipelineState,
     gqa_block_attn_icb: ComputePipelineState,
+    gqa_block_attn_splitk: ComputePipelineState,
+    gqa_block_attn_splitk_icb: ComputePipelineState,
+    gqa_block_attn_combine: ComputePipelineState,
+    gqa_block_attn_combine_icb: ComputePipelineState,
     dyn_conv: ComputePipelineState,
     dyn_conv_icb: ComputePipelineState,
     bf16_bsa_p1: ComputePipelineState,
@@ -302,6 +306,10 @@ fn build_pipes() -> Result<Pipes, String> {
         sconv_res_ar_mix_2304_icb: make("rlx_sconv_res_ar_mix_2304", true)?,
         gqa_block_attn: make("rlx_gqa_block_attn", false)?,
         gqa_block_attn_icb: make("rlx_gqa_block_attn", true)?,
+        gqa_block_attn_splitk: make("rlx_gqa_block_attn_splitk", false)?,
+        gqa_block_attn_splitk_icb: make("rlx_gqa_block_attn_splitk", true)?,
+        gqa_block_attn_combine: make("rlx_gqa_block_attn_combine", false)?,
+        gqa_block_attn_combine_icb: make("rlx_gqa_block_attn_combine", true)?,
         dyn_conv: make("rlx_dyn_conv", false)?,
         dyn_conv_icb: make("rlx_dyn_conv", true)?,
         bf16_bsa_p1: make("rlx_bf16_bias_softcap_argmax_p1", false)?,
@@ -361,6 +369,13 @@ fn scratch_priv(slot: &'static OnceLock<Option<crate::mtl::Buffer>>, bytes: usiz
     })
     .as_ref()
     .ok_or_else(|| format!("{tag}: no metal device"))
+}
+
+const GQA_BLOCK_SCRATCH_BYTES: usize = 16 * 1 * 16 * 32 * (256 + 2) * 4;
+
+fn gqa_block_splitk_scratch() -> Result<&'static crate::mtl::Buffer, String> {
+    static SCR: OnceLock<Option<crate::mtl::Buffer>> = OnceLock::new();
+    scratch_priv(&SCR, GQA_BLOCK_SCRATCH_BYTES, "rlx.metal.gqa_block_attn.splitk")
 }
 
 fn gqa_bounds_scratch() -> Result<&'static crate::mtl::Buffer, String> {
@@ -6948,13 +6963,73 @@ struct GqaBlockAttnParams {
     hd: u32,
     mask_b_stride: u32,
     scale: f32,
+    bias_mode: u32,
+    bias_h_stride: u32,
+    bias_q_stride: u32,
+    split_k: u32,
+    q_tile_sz: u32,
+    n_q_tiles: u32,
 }
 
 #[derive(Debug)]
 struct GqaBlockAttnKernel;
 
 impl GqaBlockAttnKernel {
+    fn split_k_params(attrs: &[u8]) -> Option<(u32, u32, u32)> {
+        if rlx_ir::env::var("RLX_METAL_GQA_BLOCK_SPLITK").as_deref() == Some("0") {
+            return None;
+        }
+        let batch = read_u32(attrs, 0);
+        let sq = read_u32(attrs, 1);
+        let total = read_u32(attrs, 2);
+        let nh = read_u32(attrs, 5);
+        let nkv = read_u32(attrs, 6);
+        let hd = read_u32(attrs, 7);
+        if total < 128
+            || batch == 0
+            || sq == 0
+            || sq > 16
+            || !(hd == 128 || hd == 256)
+            || nkv == 0
+            || !nh.is_multiple_of(nkv)
+        {
+            return None;
+        }
+        let group = nh / nkv;
+        let q_tile_sz = if hd <= 128 { 32 } else { 16 };
+        let n_q_tiles = (sq * group).div_ceil(q_tile_sz);
+        let row_bytes = (batch as usize)
+            .checked_mul(sq as usize)?
+            .checked_mul(nh as usize)?
+            .checked_mul(hd as usize + 2)?
+            .checked_mul(4)?;
+        let max_sk_scr = GQA_BLOCK_SCRATCH_BYTES / row_bytes.max(1);
+        let base_tgs = (batch * nkv * n_q_tiles).max(1);
+        let desired_sk = if total >= 1024 {
+            16
+        } else if total >= 256 {
+            8
+        } else {
+            4
+        };
+        let max_sk_tgs = (256 / base_tgs).max(1);
+        let max_sk_len = (total / 32).max(1);
+        let split_k = desired_sk
+            .min(max_sk_scr as u32)
+            .min(max_sk_tgs)
+            .min(max_sk_len);
+        if split_k < 2 {
+            return None;
+        }
+        let _ = gqa_block_splitk_scratch().ok()?;
+        Some((split_k, q_tile_sz, n_q_tiles))
+    }
+
     fn pack(d_attrs: &[u8], offs: &[usize; 7]) -> GqaBlockAttnParams {
+        let bias_mode = if d_attrs.len() >= 52 { read_u32(d_attrs, 10) } else { 0 };
+        let bias_h_stride = if d_attrs.len() >= 52 { read_u32(d_attrs, 11) } else { 0 };
+        let bias_q_stride = if d_attrs.len() >= 52 { read_u32(d_attrs, 12) } else { 0 };
+        let (split_k, q_tile_sz, n_q_tiles) = Self::split_k_params(d_attrs).unwrap_or((1, 1, 1));
         GqaBlockAttnParams {
             q_off: offs[0] as u64,
             pk_off: offs[1] as u64,
@@ -6973,6 +7048,12 @@ impl GqaBlockAttnKernel {
             hd: read_u32(d_attrs, 7),
             mask_b_stride: read_u32(d_attrs, 8),
             scale: read_f32(d_attrs, 9),
+            bias_mode,
+            bias_h_stride,
+            bias_q_stride,
+            split_k,
+            q_tile_sz,
+            n_q_tiles,
         }
     }
 }
@@ -6981,9 +7062,24 @@ impl MetalGpuKernel for GqaBlockAttnKernel {
     fn name(&self) -> &str { NAME_GQA_BLOCK_ATTN }
     fn supports_icb(&self) -> bool { true }
     fn supports_64bit_offsets(&self) -> bool { true }
-    fn io_pure_output(&self) -> bool { true }
+    fn io_pure_output(&self) -> bool { false }
+    fn io_pure_output_with_attrs(&self, attrs: &[u8]) -> bool {
+        Self::split_k_params(attrs).is_none()
+    }
+    fn icb_cmd_count(&self, attrs: &[u8]) -> u64 {
+        if Self::split_k_params(attrs).is_some() { 2 } else { 1 }
+    }
+    fn icb_internal_barriers(&self, attrs: &[u8]) -> u64 {
+        if Self::split_k_params(attrs).is_some() { 1 } else { 0 }
+    }
+    fn io_scratch_tag(&self, attrs: &[u8]) -> Option<u64> {
+        Self::split_k_params(attrs).map(|_| 26)
+    }
+    fn icb_resources(&self) -> Vec<&'static crate::mtl::Buffer> {
+        gqa_block_splitk_scratch().ok().into_iter().collect()
+    }
     fn encode(&self, d: &MetalGpuDispatch) -> Result<(), String> {
-        let p = &pipes()?.gqa_block_attn;
+        let ps = pipes()?;
         let mut bufs = [d.arena; 7];
         let mut offs = [0usize; 7];
         for i in 0..6 {
@@ -6995,8 +7091,44 @@ impl MetalGpuKernel for GqaBlockAttnKernel {
         bufs[6] = ob;
         offs[6] = oo;
         let params = Self::pack(d.attrs, &offs);
+        if params.split_k >= 2 {
+            let scr = gqa_block_splitk_scratch()?;
+            d.encoder.set_compute_pipeline_state(&ps.gqa_block_attn_splitk);
+            for (i, b) in bufs[..6].iter().enumerate() {
+                d.encoder.set_buffer(i as u64, Some(*b), 0);
+            }
+            d.encoder.set_buffer(6, Some(scr), 0);
+            d.encoder.set_bytes(
+                7,
+                std::mem::size_of::<GqaBlockAttnParams>() as u64,
+                &params as *const _ as *const _,
+            );
+            d.encoder.dispatch_thread_groups(
+                MTLSize {
+                    width: params.split_k as u64,
+                    height: (params.nkv as u64) * (params.n_q_tiles as u64),
+                    depth: params.batch as u64,
+                },
+                MTLSize { width: 256, height: 1, depth: 1 },
+            );
+            d.encoder.memory_barrier_buffers();
+            let n_heads_tot = (params.batch as u64) * (params.sq as u64) * (params.nh as u64);
+            d.encoder.set_compute_pipeline_state(&ps.gqa_block_attn_combine);
+            d.encoder.set_buffer(0, Some(scr), 0);
+            d.encoder.set_buffer(1, Some(bufs[6]), 0);
+            d.encoder.set_bytes(
+                2,
+                std::mem::size_of::<GqaBlockAttnParams>() as u64,
+                &params as *const _ as *const _,
+            );
+            d.encoder.dispatch_thread_groups(
+                MTLSize { width: n_heads_tot, height: 1, depth: 1 },
+                MTLSize { width: 32, height: 1, depth: 1 },
+            );
+            return Ok(());
+        }
         let n_heads_tot = (params.batch as u64) * (params.sq as u64) * (params.nh as u64);
-        d.encoder.set_compute_pipeline_state(p);
+        d.encoder.set_compute_pipeline_state(&ps.gqa_block_attn);
         for (i, b) in bufs.iter().enumerate() {
             d.encoder.set_buffer(i as u64, Some(*b), 0);
         }
@@ -7008,7 +7140,7 @@ impl MetalGpuKernel for GqaBlockAttnKernel {
         Ok(())
     }
     fn encode_icb(&self, d: &MetalIcbDispatch) -> Result<bool, String> {
-        let p = &pipes()?.gqa_block_attn_icb;
+        let ps = pipes()?;
         let mut bufs = [d.arena; 7];
         let mut offs = [0usize; 7];
         for i in 0..6 {
@@ -7020,9 +7152,41 @@ impl MetalGpuKernel for GqaBlockAttnKernel {
         bufs[6] = ob;
         offs[6] = oo;
         let params = Self::pack(d.attrs, &offs);
+        if params.split_k >= 2 {
+            let scr = gqa_block_splitk_scratch()?;
+            write_constants(d, &params);
+            d.cmd.set_compute_pipeline_state(&ps.gqa_block_attn_splitk_icb);
+            for (i, b) in bufs[..6].iter().enumerate() {
+                d.cmd.set_kernel_buffer(i as u64, Some(*b), 0);
+            }
+            d.cmd.set_kernel_buffer(6, Some(scr), 0);
+            d.cmd.set_kernel_buffer(7, Some(d.constants), d.cb_off as u64);
+            d.cmd.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: params.split_k as u64,
+                    height: (params.nkv as u64) * (params.n_q_tiles as u64),
+                    depth: params.batch as u64,
+                },
+                MTLSize { width: 256, height: 1, depth: 1 },
+            );
+            let (c1, cb1) = d.cmd_at(1);
+            c1.set_barrier();
+            write_constants_at(d, cb1, &params);
+            let n_heads_tot = (params.batch as u64) * (params.sq as u64) * (params.nh as u64);
+            c1.set_compute_pipeline_state(&ps.gqa_block_attn_combine_icb);
+            c1.set_kernel_buffer(0, Some(scr), 0);
+            c1.set_kernel_buffer(1, Some(bufs[6]), 0);
+            c1.set_kernel_buffer(2, Some(d.constants), cb1 as u64);
+            c1.concurrent_dispatch_threadgroups(
+                MTLSize { width: n_heads_tot, height: 1, depth: 1 },
+                MTLSize { width: 32, height: 1, depth: 1 },
+            );
+            d.resources.borrow_mut().push(scr);
+            return Ok(true);
+        }
         let n_heads_tot = (params.batch as u64) * (params.sq as u64) * (params.nh as u64);
         write_constants(d, &params);
-        d.cmd.set_compute_pipeline_state(p);
+        d.cmd.set_compute_pipeline_state(&ps.gqa_block_attn_icb);
         for (i, b) in bufs.iter().enumerate() {
             d.cmd.set_kernel_buffer(i as u64, Some(*b), 0);
         }
@@ -7073,6 +7237,56 @@ fn unwrap_repeat_kv(
             return Some((all_id, edims[2]));
         }
     }
+    // `qwen4exp::attention::repeat_kv` pattern: Concat(axis=2, [Narrow(all, 2, h*hd, hd); factor for h in 0..nkv]).
+    if let Op::Concat { axis: 2 } = rep_n.op
+        && rep_n.inputs.len() == nh
+    {
+        let mut src_id: Option<NodeId> = None;
+        let mut h_indices: Vec<usize> = Vec::with_capacity(nh);
+        let mut ok = true;
+        for &inp in &rep_n.inputs {
+            let n = g.node(inp);
+            let Op::Narrow { axis: 2, start, len } = n.op else {
+                ok = false;
+                break;
+            };
+            if len != hd || !start.is_multiple_of(hd) || n.inputs.len() != 1 {
+                ok = false;
+                break;
+            }
+            let base = n.inputs[0];
+            match src_id {
+                None => src_id = Some(base),
+                Some(prev) if prev == base => {}
+                Some(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+            h_indices.push(start / hd);
+        }
+        if ok && let Some(all_id) = src_id {
+            if let Some(all_dims) = static_dims(&g.node(all_id).shape)
+                && all_dims.len() == 3
+                && all_dims[0] == batch
+                && all_dims[1] == total
+                && all_dims[2] >= hd
+                && all_dims[2].is_multiple_of(hd)
+            {
+                let nkv = all_dims[2] / hd;
+                if nkv > 0 && nh.is_multiple_of(nkv) && nh > nkv {
+                    let factor = nh / nkv;
+                    let matches_order = h_indices
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &h)| h == i / factor);
+                    if matches_order {
+                        return Some((all_id, nkv));
+                    }
+                }
+            }
+        }
+    }
     Some((rep_id, nh))
 }
 
@@ -7119,13 +7333,19 @@ fn rewrite_gqa_block_attn(g: &mut Graph) -> usize {
             num_heads,
             head_dim,
             v_head_dim: None,
-            mask_kind: rlx_ir::op::MaskKind::Custom,
+            mask_kind,
             score_scale,
             attn_logit_softcap: None,
         } = node.op
         else {
             continue;
         };
+        if !matches!(
+            mask_kind,
+            rlx_ir::op::MaskKind::Custom | rlx_ir::op::MaskKind::Bias
+        ) {
+            continue;
+        }
         if node.inputs.len() != 4 || num_heads == 0 || head_dim == 0 || head_dim > 256 {
             continue;
         }
@@ -7158,28 +7378,71 @@ fn rewrite_gqa_block_attn(g: &mut Graph) -> usize {
         if past_sk != past_sv || blk_sk != blk_sv {
             continue;
         }
-        let Some(m_dims) = static_dims(&g.node(mask_id).shape) else { continue };
-        let mask_b_stride = if (m_dims.as_slice() == [batch, total]
-            || m_dims.as_slice() == [batch, 1, total]
-            || m_dims.as_slice() == [batch, 1, 1, total])
-            && batch > 0
-        {
-            if batch == 1 { 0 } else { total }
-        } else if m_dims.as_slice() == [1, total]
-            || m_dims.as_slice() == [1, 1, total]
-            || m_dims.as_slice() == [1, 1, 1, total]
-            || m_dims.as_slice() == [total]
-        {
-            0
-        } else {
-            continue;
-        };
-        let inputs = vec![q_id, past_k, blk_k, past_v, blk_v, mask_id];
+        let (effective_mask_id, bias_mode, mask_b_stride, bias_h_stride, bias_q_stride) =
+            if matches!(mask_kind, rlx_ir::op::MaskKind::Custom) {
+                let Some(m_dims) = static_dims(&g.node(mask_id).shape) else { continue };
+                let b_str = if (m_dims.as_slice() == [batch, total]
+                    || m_dims.as_slice() == [batch, 1, total]
+                    || m_dims.as_slice() == [batch, 1, 1, total])
+                    && batch > 0
+                {
+                    if batch == 1 { 0 } else { total }
+                } else if m_dims.as_slice() == [1, total]
+                    || m_dims.as_slice() == [1, 1, total]
+                    || m_dims.as_slice() == [1, 1, 1, total]
+                    || m_dims.as_slice() == [total]
+                {
+                    0
+                } else {
+                    continue;
+                };
+                (mask_id, 0u32, b_str, 0usize, 0usize)
+            } else {
+                // `MaskKind::Bias`: peel optional `Op::Expand` from `[b|1, 1, sq, total]`.
+                if sq > 16 {
+                    continue;
+                }
+                let mut cur_mask = mask_id;
+                if let Op::Expand { .. } = &g.node(cur_mask).op
+                    && g.node(cur_mask).inputs.len() == 1
+                {
+                    let inner = g.node(cur_mask).inputs[0];
+                    if let Some(idims) = static_dims(&g.node(inner).shape)
+                        && (idims.as_slice() == [batch, 1, sq, total]
+                            || idims.as_slice() == [1, 1, sq, total])
+                    {
+                        cur_mask = inner;
+                    }
+                }
+                let Some(m_dims) = static_dims(&g.node(cur_mask).shape) else { continue };
+                if m_dims.as_slice() == [batch, num_heads, sq, total] {
+                    (
+                        cur_mask,
+                        1u32,
+                        if batch == 1 { 0 } else { num_heads * sq * total },
+                        sq * total,
+                        total,
+                    )
+                } else if m_dims.as_slice() == [batch, 1, sq, total] {
+                    (
+                        cur_mask,
+                        1u32,
+                        if batch == 1 { 0 } else { sq * total },
+                        0usize,
+                        total,
+                    )
+                } else if m_dims.as_slice() == [1, 1, sq, total] {
+                    (cur_mask, 1u32, 0usize, 0usize, total)
+                } else {
+                    continue;
+                }
+            };
+        let inputs = vec![q_id, past_k, blk_k, past_v, blk_v, effective_mask_id];
         if inputs.iter().any(|id| id.0 >= node.id.0) {
             continue;
         }
         let scale = score_scale.unwrap_or_else(|| 1.0 / (head_dim as f32).sqrt());
-        let mut attrs = Vec::with_capacity(40);
+        let mut attrs = Vec::with_capacity(52);
         for v in [
             batch as u32,
             sq as u32,
@@ -7191,6 +7454,9 @@ fn rewrite_gqa_block_attn(g: &mut Graph) -> usize {
             head_dim as u32,
             mask_b_stride as u32,
             scale.to_bits(),
+            bias_mode,
+            bias_h_stride as u32,
+            bias_q_stride as u32,
         ] {
             attrs.extend_from_slice(&v.to_le_bytes());
         }
@@ -13502,6 +13768,12 @@ struct GqaBlockAttnParams {
     uint hd;
     uint mask_b_stride;
     float scale;
+    uint bias_mode;
+    uint bias_h_stride;
+    uint bias_q_stride;
+    uint split_k;
+    uint q_tile_sz;
+    uint n_q_tiles;
 };
 
 kernel void rlx_gqa_block_attn(
@@ -13522,6 +13794,7 @@ kernel void rlx_gqa_block_attn(
     if (row >= b_sq) return;
     const uint hi = tg - row * p.nh;
     const uint b = row / p.sq;
+    const uint q_row = row - b * p.sq;
     const uint group = p.nh / p.nkv;
     const uint kvh = hi / group;
 
@@ -13530,7 +13803,9 @@ kernel void rlx_gqa_block_attn(
     device const float* bk_b = (device const float*)(bk_buf + p.bk_off) + (ulong)b * p.blk_s * p.nkv * p.hd;
     device const float* pv_b = (device const float*)(pv_buf + p.pv_off) + (ulong)b * p.past_s * p.nkv * p.hd;
     device const float* bv_b = (device const float*)(bv_buf + p.bv_off) + (ulong)b * p.blk_s * p.nkv * p.hd;
-    device const float* mr = (device const float*)(m_buf + p.m_off) + (ulong)b * p.mask_b_stride;
+    device const float* mr = (device const float*)(m_buf + p.m_off)
+        + (ulong)b * p.mask_b_stride
+        + ((p.bias_mode != 0u) ? ((ulong)hi * p.bias_h_stride + (ulong)q_row * p.bias_q_stride) : 0ul);
     device float* out_r = (device float*)(out_buf + p.out_off) + ((ulong)row * p.nh + hi) * p.hd;
 
     float q_reg[8];
@@ -13546,7 +13821,13 @@ kernel void rlx_gqa_block_attn(
     const ulong kv_h_off = (ulong)kvh * p.hd;
 
     for (uint k = sgid; k < p.total; k += 4u) {
-        if (mr[k] < 0.5f) continue;
+        float b_val = 0.0f;
+        if (p.bias_mode == 0u) {
+            if (mr[k] < 0.5f) continue;
+        } else {
+            b_val = mr[k];
+            if (b_val <= -1.0e8f) continue;
+        }
         device const float* kr;
         device const float* vr;
         if (k < p.past_s) {
@@ -13562,7 +13843,7 @@ kernel void rlx_gqa_block_attn(
         for (uint j = 0u, d = lane; d < p.hd; ++j, d += 32u) {
             dot = fma(q_reg[j], kr[d], dot);
         }
-        const float score = simd_sum(dot) * p.scale;
+        const float score = simd_sum(dot) * p.scale + b_val;
         const float m_new = max(m_s, score);
         const float alpha = (m_s == -INFINITY) ? 0.0f : exp(m_s - m_new);
         const float beta = exp(score - m_new);
@@ -13603,6 +13884,220 @@ kernel void rlx_gqa_block_attn(
             const float v = sg_acc[0][d] * w0 + sg_acc[1][d] * w1 + sg_acc[2][d] * w2 + sg_acc[3][d] * w3;
             out_r[d] = v * inv_l;
         }
+    }
+}
+
+// GQA-tiled split-K Pass 1: Grid = (split_k, nkv * n_q_tiles, batch), Threads = (256, 1, 1).
+// TG shared memory = 8 * 256 * 4 * 2 = 16,384 bytes (<= 32 KiB, Apple8-safe).
+kernel void rlx_gqa_block_attn_splitk(
+    device const uchar* q_buf   [[buffer(0)]],
+    device const uchar* pk_buf  [[buffer(1)]],
+    device const uchar* bk_buf  [[buffer(2)]],
+    device const uchar* pv_buf  [[buffer(3)]],
+    device const uchar* bv_buf  [[buffer(4)]],
+    device const uchar* m_buf   [[buffer(5)]],
+    device float*       scr     [[buffer(6)]],
+    constant GqaBlockAttnParams& p [[buffer(7)]],
+    uint3 tgid  [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]])
+{
+    threadgroup float k_sh[8u * 256u];
+    threadgroup float v_sh[8u * 256u];
+    threadgroup uint  tg_any;
+
+    const uint sp = tgid.x;
+    const uint kvh = tgid.y / p.n_q_tiles;
+    const uint qt = tgid.y - kvh * p.n_q_tiles;
+    const uint b = tgid.z;
+    if (sp >= p.split_k || kvh >= p.nkv || b >= p.batch) return;
+
+    const uint tid = tpitg.x;
+    const uint sgid = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint group = p.nh / p.nkv;
+    const uint q_per_sg = (p.hd <= 128u) ? 4u : 2u;
+    const uint n_elems = (p.hd <= 128u) ? 4u : 8u;
+    const uint d_shift = (p.hd == 256u) ? 8u : 7u;
+    const uint d_mask = p.hd - 1u;
+
+    device const float* q_b = (device const float*)(q_buf + p.q_off) + (ulong)b * p.sq * p.nh * p.hd;
+    device const float* pk_b = (device const float*)(pk_buf + p.pk_off) + (ulong)b * p.past_s * p.nkv * p.hd;
+    device const float* bk_b = (device const float*)(bk_buf + p.bk_off) + (ulong)b * p.blk_s * p.nkv * p.hd;
+    device const float* pv_b = (device const float*)(pv_buf + p.pv_off) + (ulong)b * p.past_s * p.nkv * p.hd;
+    device const float* bv_b = (device const float*)(bv_buf + p.bv_off) + (ulong)b * p.blk_s * p.nkv * p.hd;
+    device const float* m_b = (device const float*)(m_buf + p.m_off) + (ulong)b * p.mask_b_stride;
+
+    float q_reg[4][8];
+    float acc[4][8];
+    float m_s[4];
+    float l_s[4];
+    bool  active[4];
+    uint  q_row[4];
+    uint  q_hi[4];
+    device const float* br[4];
+
+    for (uint qi = 0u; qi < q_per_sg; ++qi) {
+        const uint lq = qt * p.q_tile_sz + sgid * q_per_sg + qi;
+        active[qi] = (lq < p.sq * group);
+        m_s[qi] = -INFINITY;
+        l_s[qi] = 0.0f;
+        if (active[qi]) {
+            const uint qr_idx = lq / group;
+            const uint hi = kvh * group + (lq - qr_idx * group);
+            q_row[qi] = qr_idx;
+            q_hi[qi] = hi;
+            device const float* qp = q_b + ((ulong)qr_idx * p.nh + hi) * p.hd;
+            for (uint j = 0u; j < n_elems; ++j) {
+                q_reg[qi][j] = qp[lane + j * 32u];
+                acc[qi][j] = 0.0f;
+            }
+            if (p.bias_mode != 0u) {
+                br[qi] = m_b + (ulong)hi * p.bias_h_stride + (ulong)qr_idx * p.bias_q_stride;
+            }
+        }
+    }
+
+    const uint chunk = (p.total + p.split_k - 1u) / p.split_k;
+    const uint k_start = sp * chunk;
+    const uint k_end = min(p.total, k_start + chunk);
+    const uint kv_stride = p.nkv * p.hd;
+    const ulong kv_h_off = (ulong)kvh * p.hd;
+
+    for (uint k_base = k_start; k_base < k_end; k_base += 8u) {
+        const uint tile_len = min(8u, k_end - k_base);
+        if (p.bias_mode == 0u) {
+            if (tid == 0u) {
+                uint any = 0u;
+                for (uint bk = 0u; bk < tile_len; ++bk) {
+                    if (m_b[k_base + bk] >= 0.5f) {
+                        any = 1u;
+                        break;
+                    }
+                }
+                tg_any = any;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tg_any == 0u) continue;
+        }
+
+        const uint load_elems = tile_len * p.hd;
+        for (uint idx = tid; idx < load_elems; idx += 256u) {
+            const uint bk = idx >> d_shift;
+            const uint d = idx & d_mask;
+            const uint k = k_base + bk;
+            device const float* kp;
+            device const float* vp;
+            if (k < p.past_s) {
+                const ulong off = (ulong)k * kv_stride + kv_h_off + d;
+                kp = pk_b + off;
+                vp = pv_b + off;
+            } else {
+                const ulong off = (ulong)(k - p.past_s) * kv_stride + kv_h_off + d;
+                kp = bk_b + off;
+                vp = bv_b + off;
+            }
+            k_sh[idx] = *kp;
+            v_sh[idx] = *vp;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint bk = 0u; bk < tile_len; ++bk) {
+            const uint k = k_base + bk;
+            if (p.bias_mode == 0u && m_b[k] < 0.5f) continue;
+            float kv_val[8];
+            float vv_val[8];
+            const uint row_base = bk * p.hd;
+            for (uint j = 0u; j < n_elems; ++j) {
+                const uint d = lane + j * 32u;
+                kv_val[j] = k_sh[row_base + d];
+                vv_val[j] = v_sh[row_base + d];
+            }
+            for (uint qi = 0u; qi < q_per_sg; ++qi) {
+                if (!active[qi]) continue;
+                float b_val = 0.0f;
+                if (p.bias_mode != 0u) {
+                    b_val = br[qi][k];
+                    if (b_val <= -1.0e8f) continue;
+                }
+                float dot = 0.0f;
+                for (uint j = 0u; j < n_elems; ++j) {
+                    dot = fma(q_reg[qi][j], kv_val[j], dot);
+                }
+                const float score = simd_sum(dot) * p.scale + b_val;
+                const float m_new = max(m_s[qi], score);
+                const float alpha = (m_s[qi] == -INFINITY) ? 0.0f : exp(m_s[qi] - m_new);
+                const float beta = exp(score - m_new);
+                l_s[qi] = l_s[qi] * alpha + beta;
+                m_s[qi] = m_new;
+                for (uint j = 0u; j < n_elems; ++j) {
+                    acc[qi][j] = acc[qi][j] * alpha + beta * vv_val[j];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint scr_stride = p.hd + 2u;
+    for (uint qi = 0u; qi < q_per_sg; ++qi) {
+        if (!active[qi]) continue;
+        const ulong row_slot = ((ulong)sp * p.batch * p.sq + (ulong)b * p.sq + q_row[qi]) * p.nh + q_hi[qi];
+        device float* dst = scr + row_slot * scr_stride;
+        if (lane == 0u) {
+            dst[0] = m_s[qi];
+            dst[1] = l_s[qi];
+        }
+        for (uint j = 0u; j < n_elems; ++j) {
+            dst[2u + lane + j * 32u] = acc[qi][j];
+        }
+    }
+}
+
+// GQA-tiled split-K Pass 2: Grid = (batch * sq * nh, 1, 1), Threads = (32, 1, 1).
+kernel void rlx_gqa_block_attn_combine(
+    device const float* scr     [[buffer(0)]],
+    device uchar*       out_buf [[buffer(1)]],
+    constant GqaBlockAttnParams& p [[buffer(2)]],
+    uint  tg   [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    const uint total_rows = p.batch * p.sq * p.nh;
+    if (tg >= total_rows) return;
+    const uint scr_stride = p.hd + 2u;
+    const uint row_stride = total_rows;
+    device float* out_r = (device float*)(out_buf + p.out_off) + (ulong)tg * p.hd;
+
+    float m_all = -INFINITY;
+    for (uint sp = 0u; sp < p.split_k; ++sp) {
+        const ulong row_slot = (ulong)sp * row_stride + tg;
+        m_all = max(m_all, scr[row_slot * scr_stride]);
+    }
+    if (m_all == -INFINITY) {
+        for (uint d = lane; d < p.hd; d += 32u) {
+            out_r[d] = 0.0f;
+        }
+        return;
+    }
+
+    const uint n_elems = (p.hd <= 128u) ? 4u : 8u;
+    float acc[8];
+    for (uint j = 0u; j < n_elems; ++j) acc[j] = 0.0f;
+    float l_all = 0.0f;
+
+    for (uint sp = 0u; sp < p.split_k; ++sp) {
+        const ulong row_slot = (ulong)sp * row_stride + tg;
+        device const float* src = scr + row_slot * scr_stride;
+        const float m_sp = src[0];
+        if (m_sp == -INFINITY) continue;
+        const float w = exp(m_sp - m_all);
+        l_all += src[1] * w;
+        for (uint j = 0u; j < n_elems; ++j) {
+            acc[j] += src[2u + uint(lane) + j * 32u] * w;
+        }
+    }
+
+    const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+    for (uint j = 0u; j < n_elems; ++j) {
+        out_r[uint(lane) + j * 32u] = acc[j] * inv_l;
     }
 }
 

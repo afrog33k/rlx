@@ -27,6 +27,8 @@ struct Llada2GateParams {
     topk_group: u32,
     top_k: u32,
     routed_scaling: f32,
+    apply_softmax: u32,
+    _pad: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -36,10 +38,12 @@ struct ParsedGateAttrs {
     top_k: u32,
     routed_scaling: f32,
     num_experts: u32,
+    apply_softmax: bool,
 }
 
 impl ParsedGateAttrs {
     fn from_bytes(attrs: &[u8]) -> Self {
+        let apply_softmax = attrs.get(20).copied().unwrap_or(0) != 0;
         if attrs.len() >= 20 {
             Self {
                 n_group: u32::from_le_bytes(attrs[0..4].try_into().unwrap()),
@@ -47,6 +51,7 @@ impl ParsedGateAttrs {
                 top_k: u32::from_le_bytes(attrs[8..12].try_into().unwrap()),
                 routed_scaling: f32::from_le_bytes(attrs[12..16].try_into().unwrap()),
                 num_experts: u32::from_le_bytes(attrs[16..20].try_into().unwrap()),
+                apply_softmax,
             }
         } else {
             Self {
@@ -55,6 +60,7 @@ impl ParsedGateAttrs {
                 top_k: 8,
                 routed_scaling: 2.5,
                 num_experts: 256,
+                apply_softmax,
             }
         }
     }
@@ -97,6 +103,8 @@ struct Llada2GateParams {
     uint topk_group;
     uint top_k;
     float routed_scaling;
+    uint apply_softmax;
+    uint _pad;
 };
 
 kernel void llada2_group_limited_gate(
@@ -117,17 +125,38 @@ kernel void llada2_group_limited_gate(
     device const float* sig_ptr = (device const float*)(sig_buf + p.sig_off) + ulong(t) * num_experts;
     device const float* route_ptr = (device const float*)(route_buf + p.route_off) + ulong(t) * num_experts;
     device float* out_ptr = (device float*)(out_buf + p.out_off) + ulong(t) * (top_k * 2u);
+    threadgroup float tg_picked_sig[64];
 
     if (n_group == 1u && topk_group == 1u && num_experts <= 256u) {
+        threadgroup uint tg_picked[64];
         float rv[8];
         uint n_slots = (num_experts - tid + 31u) / 32u;
         if (tid >= num_experts) n_slots = 0u;
-        for (uint s = 0u; s < 8u; ++s) {
-            uint e = tid + 32u * s;
-            rv[s] = (e < num_experts) ? route_ptr[e] : as_type<float>(0xff800000u);
+        if (p.apply_softmax != 0u) {
+            float lmax = as_type<float>(0xff800000u);
+            for (uint s = 0u; s < n_slots; ++s) {
+                uint e = tid + 32u * s;
+                float x = sig_ptr[e];
+                rv[s] = x;
+                lmax = max(lmax, x);
+            }
+            float gmax = simd_max(lmax);
+            float lsum = 0.0f;
+            for (uint s = 0u; s < n_slots; ++s) {
+                float ex = exp(rv[s] - gmax);
+                rv[s] = ex;
+                lsum += ex;
+            }
+            float inv_sum = 1.0f / simd_sum(lsum);
+            for (uint s = 0u; s < n_slots; ++s) {
+                rv[s] *= inv_sum;
+            }
+        } else {
+            for (uint s = 0u; s < 8u; ++s) {
+                uint e = tid + 32u * s;
+                rv[s] = (e < num_experts) ? route_ptr[e] : as_type<float>(0xff800000u);
+            }
         }
-        uint picked[64];
-        float picked_sig[64];
         for (uint ki = 0u; ki < top_k; ++ki) {
             float bv = as_type<float>(0xff800000u);
             uint bi = 0xFFFFFFFFu;
@@ -148,11 +177,12 @@ kernel void llada2_group_limited_gate(
                     bi = i2;
                 }
             }
+            float best_v = simd_broadcast(bv, 0u);
             uint best_i = simd_broadcast(bi, 0u);
             if (best_i < num_experts) {
                 if (tid == 0u) {
-                    picked[ki] = best_i;
-                    picked_sig[ki] = sig_ptr[best_i];
+                    tg_picked[ki] = best_i;
+                    tg_picked_sig[ki] = (p.apply_softmax != 0u) ? best_v : sig_ptr[best_i];
                 }
                 for (uint s = 0u; s < n_slots; ++s) {
                     if (tid + 32u * s == best_i) {
@@ -163,11 +193,11 @@ kernel void llada2_group_limited_gate(
         }
         if (tid == 0u) {
             float sum = 0.0f;
-            for (uint ki = 0u; ki < top_k; ++ki) sum += picked_sig[ki];
+            for (uint ki = 0u; ki < top_k; ++ki) sum += tg_picked_sig[ki];
             float norm = (top_k > 1u) ? (1.0f / (sum + 1e-20f)) : 1.0f;
             for (uint ki = 0u; ki < top_k; ++ki) {
-                out_ptr[ki] = float(picked[ki]);
-                out_ptr[top_k + ki] = picked_sig[ki] * norm * p.routed_scaling;
+                out_ptr[ki] = float(tg_picked[ki]);
+                out_ptr[top_k + ki] = tg_picked_sig[ki] * norm * p.routed_scaling;
             }
         }
         return;
@@ -259,16 +289,15 @@ kernel void llada2_group_limited_gate(
 
     if (tid == 0u) {
         float sum = 0.0f;
-        float picked_sig[64];
         for (uint ki = 0u; ki < top_k; ++ki) {
             float sv = sig_ptr[s_picked[ki]];
-            picked_sig[ki] = sv;
+            tg_picked_sig[ki] = sv;
             sum += sv;
         }
         float norm = (top_k > 1u) ? (1.0f / (sum + 1e-20f)) : 1.0f;
         for (uint ki = 0u; ki < top_k; ++ki) {
             out_ptr[ki] = float(s_picked[ki]);
-            out_ptr[top_k + ki] = picked_sig[ki] * norm * p.routed_scaling;
+            out_ptr[top_k + ki] = tg_picked_sig[ki] * norm * p.routed_scaling;
         }
     }
 }
@@ -369,6 +398,8 @@ impl MetalGpuKernel for Llada2GateMetalGpu {
             topk_group: a.topk_group,
             top_k: a.top_k,
             routed_scaling: a.routed_scaling,
+            apply_softmax: u32::from(a.apply_softmax),
+            _pad: 0,
         };
         d.encoder.set_compute_pipeline_state(p);
         d.encoder.set_buffer(0, Some(sig_buf), 0);
@@ -428,6 +459,8 @@ impl MetalGpuKernel for Llada2GateMetalGpu {
             topk_group: a.topk_group,
             top_k: a.top_k,
             routed_scaling: a.routed_scaling,
+            apply_softmax: u32::from(a.apply_softmax),
+            _pad: 0,
         };
         assert!(std::mem::size_of::<Llada2GateParams>() <= crate::icb::CONSTANTS_BYTES_PER_CMD);
         unsafe {
@@ -482,6 +515,26 @@ impl MetalKernel for Llada2GateMetal {
         let sig = bytemuck::cast_slice::<u8, f32>(sig_bytes);
         let route = bytemuck::cast_slice::<u8, f32>(route_bytes);
         let out = bytemuck::cast_slice_mut::<u8, f32>(out_bytes);
+        let parsed = ParsedGateAttrs::from_bytes(attrs);
+        if parsed.apply_softmax {
+            let ne = parsed.num_experts as usize;
+            let mut soft = vec![0.0f32; sig.len()];
+            for (src_row, dst_row) in sig.chunks_exact(ne).zip(soft.chunks_exact_mut(ne)) {
+                let m = src_row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0f32;
+                for (d, &x) in dst_row.iter_mut().zip(src_row.iter()) {
+                    let e = (x - m).exp();
+                    *d = e;
+                    sum += e;
+                }
+                let inv = 1.0f32 / sum;
+                for d in dst_row.iter_mut() {
+                    *d *= inv;
+                }
+            }
+            let base_attrs = if attrs.len() >= 20 { &attrs[..20] } else { attrs };
+            return rlx_cpu::llada2_gate::execute_gate_f32(&soft, &soft, out, base_attrs);
+        }
         rlx_cpu::llada2_gate::execute_gate_f32(sig, route, out, attrs)
     }
 }

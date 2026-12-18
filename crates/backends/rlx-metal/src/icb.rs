@@ -209,6 +209,9 @@ pub struct IcbSegment {
     /// External GPU input buffers bound by recorded commands (`SHARED_INPUT_TAG`);
     /// residency must be declared in `execute_on`.
     pub shared_input_buffers: Vec<Buffer>,
+    /// Bit-exact BF16 shadow buffer (`BF16_SHADOW_TAG`) bound by recorded
+    /// `Thunk::Sgemm { b_bf16: true }` commands; declared read-only in `execute_on`.
+    pub bf16_shadow_buffer: Option<Buffer>,
     /// Weight transposes this segment builds on the device before its first
     /// execution after a bind (see [`DownTranspose`]).
     pub down_transposes: Vec<DownTranspose>,
@@ -289,12 +292,17 @@ impl IcbSegment {
         unsafe {
             let _: () = msg_send![enc, useResource: const_ref
                 usage: RESOURCE_USAGE_READ];
-            let mut rw: Vec<*const crate::mtl::BufferRef> =
-                Vec::with_capacity(2 + self.resources.len() + self.owned.len() + self.shared_input_buffers.len());
-            rw.push(arena as &crate::mtl::BufferRef as *const _);
             if let Some(wb) = weight_buffer {
-                rw.push(wb as &crate::mtl::BufferRef as *const _);
+                let _: () = msg_send![enc, useResource: (wb as &crate::mtl::BufferRef)
+                    usage: RESOURCE_USAGE_READ];
             }
+            if let Some(sb) = &self.bf16_shadow_buffer {
+                let _: () = msg_send![enc, useResource: (sb as &crate::mtl::BufferRef)
+                    usage: RESOURCE_USAGE_READ];
+            }
+            let mut rw: Vec<*const crate::mtl::BufferRef> =
+                Vec::with_capacity(1 + self.resources.len() + self.owned.len() + self.shared_input_buffers.len());
+            rw.push(arena as &crate::mtl::BufferRef as *const _);
             for buf in &self.resources {
                 rw.push(*buf as &crate::mtl::BufferRef as *const _);
             }
@@ -1073,7 +1081,8 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
             axis_dim,
             k,
         } => {
-            if crate::backend::encode::ops::topk_argmax_split_ok(*outer, *axis_dim, *k) > 0
+            if (crate::backend::encode::ops::topk_argmax_split_ok(*outer, *axis_dim, *k) > 0
+                || crate::backend::encode::ops::topk_small_k_split_ok(*outer, *axis_dim, *k) > 0)
                 && !crate::thunk::is_weight_off(*src)
                 && !crate::thunk::is_weight_off(*dst)
             {
@@ -1280,9 +1289,24 @@ pub fn icb_resolve_off_with_shared<'a>(
     weight_buffer: Option<&'a Buffer>,
     shared_input_buffer: Option<&'a Buffer>,
 ) -> (&'a Buffer, usize) {
+    icb_resolve_off_full(tagged, arena, weight_buffer, shared_input_buffer, None)
+}
+
+pub fn icb_resolve_off_full<'a>(
+    tagged: usize,
+    arena: &'a Buffer,
+    weight_buffer: Option<&'a Buffer>,
+    shared_input_buffer: Option<&'a Buffer>,
+    bf16_shadow_buffer: Option<&'a Buffer>,
+) -> (&'a Buffer, usize) {
     if crate::thunk::is_weight_off(tagged) {
         (
             weight_buffer.expect("weight-tagged offset without a weight buffer"),
+            crate::thunk::raw_off(tagged),
+        )
+    } else if crate::thunk::is_bf16_shadow_off(tagged) {
+        (
+            bf16_shadow_buffer.expect("bf16-shadow-tagged offset without a bf16 shadow buffer"),
             crate::thunk::raw_off(tagged),
         )
     } else if crate::thunk::is_shared_input_off(tagged) {
@@ -1330,6 +1354,24 @@ pub fn compile_segments_with_shared(
     arena: &Buffer,
     weight_buffer: Option<&Buffer>,
     shared_input_buffer: Option<&Buffer>,
+    dev: &Device,
+) -> Vec<IcbRange> {
+    compile_segments_with_shared_and_shadow(
+        thunks,
+        arena,
+        weight_buffer,
+        shared_input_buffer,
+        None,
+        dev,
+    )
+}
+
+pub fn compile_segments_with_shared_and_shadow(
+    thunks: &[Thunk],
+    arena: &Buffer,
+    weight_buffer: Option<&Buffer>,
+    shared_input_buffer: Option<&Buffer>,
+    bf16_shadow_buffer: Option<&Buffer>,
     dev: &Device,
 ) -> Vec<IcbRange> {
     let has_weight = weight_buffer.is_some();
@@ -1435,6 +1477,7 @@ pub fn compile_segments_with_shared(
                 arena,
                 weight_buffer,
                 shared_input_buffer,
+                bf16_shadow_buffer,
                 dev,
                 barriers.as_ref(),
             )
@@ -1613,6 +1656,7 @@ fn encode_icb_commands(
     arena: &Buffer,
     weight_buffer: Option<&Buffer>,
     shared_input_buffer: Option<&Buffer>,
+    bf16_shadow_buffer: Option<&Buffer>,
     barriers: Option<&std::collections::HashSet<usize>>,
     down_t_slab: Option<&(std::sync::Arc<Buffer>, std::collections::HashMap<(usize, u32, u32), u64>)>,
     q8_col_slab: Option<&(std::sync::Arc<Buffer>, std::collections::HashMap<(usize, u32, u32), u64>)>,
@@ -1743,6 +1787,7 @@ fn encode_icb_commands(
             arena,
             weight_buffer,
             shared_input_buffer,
+            bf16_shadow_buffer,
             constants,
             cb_off,
             kk,
@@ -1764,6 +1809,7 @@ fn encode_icb_commands(
             }
             Thunk::TopK { outer, axis_dim, k, .. } => {
                 crate::backend::encode::ops::topk_argmax_split_ok(*outer, *axis_dim, *k) > 0
+                    || crate::backend::encode::ops::topk_small_k_split_ok(*outer, *axis_dim, *k) > 0
             }
             _ => false,
         };
@@ -1830,6 +1876,7 @@ fn build_segment_with_alt(
     arena: &Buffer,
     weight_buffer: Option<&Buffer>,
     shared_input_buffer: Option<&Buffer>,
+    bf16_shadow_buffer: Option<&Buffer>,
     dev: &Device,
     barriers: Option<&std::collections::HashSet<usize>>,
 ) -> Option<IcbSegment> {
@@ -1883,6 +1930,7 @@ fn build_segment_with_alt(
         arena,
         weight_buffer,
         shared_input_buffer,
+        bf16_shadow_buffer,
         barriers,
         down_t_slab.as_ref(),
         q8_col_slab.as_ref(),
@@ -1928,6 +1976,7 @@ fn build_segment_with_alt(
                 arena,
                 weight_buffer,
                 shared_input_buffer,
+                bf16_shadow_buffer,
                 alt_barriers.as_ref(),
                 down_t_slab.as_ref(),
                 q8_col_slab.as_ref(),
@@ -1949,7 +1998,12 @@ fn build_segment_with_alt(
         })
     });
 
-    let mut resources: Vec<&'static Buffer> = extra.into_inner();
+    let mut resources: Vec<&'static Buffer> = Vec::new();
+    for b in extra.into_inner() {
+        if !resources.iter().any(|r| std::ptr::eq(*r as *const _, b as *const _)) {
+            resources.push(b);
+        }
+    }
     for (t, _) in icb_thunks {
         if let Thunk::CustomGpuOp { kernel, .. } = t {
             for b in kernel.icb_resources() {
@@ -1970,6 +2024,7 @@ fn build_segment_with_alt(
         resources,
         owned,
         shared_input_buffers,
+        bf16_shadow_buffer: bf16_shadow_buffer.cloned(),
         down_transposes,
         q8_repacks,
         down_t_dirty: std::cell::Cell::new(true),
@@ -1993,6 +2048,7 @@ fn build_segment(
         arena,
         weight_buffer,
         shared_input_buffer,
+        None,
         dev,
         barriers,
     )
@@ -2626,6 +2682,7 @@ fn encode_thunk_into_icb(
     arena: &Buffer,
     weight_buffer: Option<&Buffer>,
     shared_input_buffer: Option<&Buffer>,
+    bf16_shadow_buffer: Option<&Buffer>,
     constants_buf: &Buffer,
     cb_off: usize,
     k: &IcbKernels,
@@ -4784,9 +4841,9 @@ fn encode_thunk_into_icb(
             a, b, c, m, k: kk_dim, n, dt, b_f16, b_bf16, a_f16, ta, tb,
         } => {
             let kernels = crate::kernels::kernels();
-            let (a_buf, a_off) = icb_resolve_off(*a, arena, weight_buffer);
-            let (b_buf, b_off) = icb_resolve_off(*b, arena, weight_buffer);
-            let (c_buf, c_off) = icb_resolve_off(*c, arena, weight_buffer);
+            let (a_buf, a_off) = icb_resolve_off_full(*a, arena, weight_buffer, shared_input_buffer, bf16_shadow_buffer);
+            let (b_buf, b_off) = icb_resolve_off_full(*b, arena, weight_buffer, shared_input_buffer, bf16_shadow_buffer);
+            let (c_buf, c_off) = icb_resolve_off_full(*c, arena, weight_buffer, shared_input_buffer, bf16_shadow_buffer);
             write_u64_at(0, a_off as u64);
             write_u64_at(8, b_off as u64);
             write_u64_at(16, c_off as u64);
@@ -4835,10 +4892,14 @@ fn encode_thunk_into_icb(
                     } else {
                         (256u64, kernels.gemv_f16w_splitk8_rows_off.icb(), (32u64, 16u64))
                     }
-                } else if nu.is_multiple_of(64) && nu >= 64 {
+                } else if nu <= 2048 && nu.is_multiple_of(16) {
+                    (16u64, kernels.gemv_bf16w_splitk8_n16_rows_off.icb(), (2u64, 32u64))
+                } else if nu <= 4096 && nu.is_multiple_of(32) {
+                    (32u64, kernels.gemv_bf16w_splitk8_n32_rows_off.icb(), (4u64, 32u64))
+                } else if nu.is_multiple_of(64) && nu.div_ceil(256) < 64 {
                     (64u64, kernels.gemv_bf16w_splitk8_n64_rows_off.icb(), (8u64, 64u64))
                 } else {
-                    (32u64, kernels.gemv_bf16w_splitk8_rows_off.icb(), (32u64, 16u64))
+                    (256u64, kernels.gemv_bf16w_splitk8_rows_off.icb(), (32u64, 16u64))
                 };
                 cmd.set_compute_pipeline_state(pipe);
                 cmd.set_kernel_buffer(0, Some(&**arena), 0);
@@ -5208,6 +5269,47 @@ fn encode_thunk_into_icb(
                 c1.concurrent_dispatch_threadgroups(
                     MTLSize { width: *outer as u64, height: 1, depth: 1 },
                     MTLSize { width: 32, height: 1, depth: 1 },
+                );
+                resources.borrow_mut().push(scr);
+                return;
+            }
+            let k_splits = crate::backend::encode::ops::topk_small_k_split_ok(*outer, *axis_dim, *top_k);
+            if k_splits > 0
+                && let Ok(scr) = kk.q8_split_scratch()
+            {
+                write_u64_at(0, *src as u64);
+                write_u32_at(8, *axis_dim);
+                write_u32_at(12, k_splits);
+                write_u32_at(16, *top_k);
+                let cb1 = cb_off + CONSTANTS_BYTES_PER_CMD;
+                unsafe {
+                    let p = constants_buf.contents() as *mut u8;
+                    std::ptr::write(p.add(cb1) as *mut u64, *dst as u64);
+                    std::ptr::write(p.add(cb1 + 8) as *mut u32, k_splits);
+                    std::ptr::write(p.add(cb1 + 12) as *mut u32, *top_k);
+                }
+                cmd.set_compute_pipeline_state(kk.topk_small_k_split_f32.icb());
+                cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_at(0));
+                cmd.set_kernel_buffer(2, Some(scr), 0);
+                cmd.set_kernel_buffer(3, Some(&**constants_buf), cb_at(8));
+                cmd.set_kernel_buffer(4, Some(&**constants_buf), cb_at(12));
+                cmd.set_kernel_buffer(5, Some(&**constants_buf), cb_at(16));
+                cmd.concurrent_dispatch_threadgroups(
+                    MTLSize { width: k_splits as u64, height: *outer as u64, depth: 1 },
+                    MTLSize { width: 256, height: 1, depth: 1 },
+                );
+                let c1 = icb.indirect_compute_command_at_index((cmd_idx + 1) as u64);
+                c1.set_barrier();
+                c1.set_compute_pipeline_state(kk.topk_small_k_reduce_f32.icb());
+                c1.set_kernel_buffer(0, Some(&**arena), 0);
+                c1.set_kernel_buffer(1, Some(scr), 0);
+                c1.set_kernel_buffer(2, Some(&**constants_buf), cb1 as u64);
+                c1.set_kernel_buffer(3, Some(&**constants_buf), (cb1 + 8) as u64);
+                c1.set_kernel_buffer(4, Some(&**constants_buf), (cb1 + 12) as u64);
+                c1.concurrent_dispatch_threadgroups(
+                    MTLSize { width: *outer as u64, height: 1, depth: 1 },
+                    MTLSize { width: 256, height: 1, depth: 1 },
                 );
                 resources.borrow_mut().push(scr);
                 return;

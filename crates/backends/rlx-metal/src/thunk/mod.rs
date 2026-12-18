@@ -15,6 +15,17 @@ pub(crate) const WEIGHT_BUF_TAG: usize = 1usize << 63;
 /// prefill chunk executable without duplicating gigabytes in the chunk arena).
 pub(crate) const SHARED_INPUT_TAG: usize = 1usize << 62;
 
+/// Bit 60 marks an offset into [`MetalExecutable`]'s BF16 shadow weight MTLBuffer
+/// (static F32 linear weights whose low 16 mantissa bits are all zero, packed as
+/// bit-exact BF16 so `m <= 8` decode uses the 2x-bandwidth BF16 GEMV kernels).
+/// Note: bit 61 (`1 << 61`) is reserved for synthetic `scratch_priv` hazard tags.
+pub(crate) const BF16_SHADOW_TAG: usize = 1usize << 60;
+
+#[inline]
+pub(crate) fn is_bf16_shadow_off(off: usize) -> bool {
+    (off & BF16_SHADOW_TAG) != 0
+}
+
 #[inline]
 pub(crate) fn tag_weight_off(off: usize) -> usize {
     debug_assert_eq!(
@@ -47,7 +58,7 @@ pub(crate) fn is_shared_input_off(off: usize) -> bool {
 
 #[inline]
 pub(crate) fn raw_off(off: usize) -> usize {
-    off & !(WEIGHT_BUF_TAG | SHARED_INPUT_TAG)
+    off & !(WEIGHT_BUF_TAG | SHARED_INPUT_TAG | BF16_SHADOW_TAG)
 }
 
 #[inline]
@@ -3948,7 +3959,7 @@ pub(crate) fn hazard_io(
         let bb = *k as usize * *n as usize * if *b_f16 || *b_bf16 { 2 } else { hf(*dt) };
         let cb = *m as usize * *n as usize * hf(*dt);
         let mut reads = vec![ByteRange::new(*a, ab)];
-        if !is_weight_off(*b) {
+        if !is_weight_off(*b) && !is_bf16_shadow_off(*b) {
             reads.push(ByteRange::new(*b, bb));
         }
         return Some((reads, vec![ByteRange::new(*c, cb)]));

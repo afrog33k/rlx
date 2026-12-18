@@ -1542,10 +1542,39 @@ pub fn pure_ir_match(graph: &Graph) -> Qwen4PureIrMatches {
 /// Apple8-safe, ICB-compatible MSL kernels, followed by dead-code elimination.
 pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
     let found = pure_ir_match(&graph);
+    let mut gate_softmax_rewrites: HashMap<NodeId, NodeId> = HashMap::new();
+    if rlx_ir::env::var("RLX_METAL_FUSE_GATE_SOFTMAX").as_deref() != Some("0") {
+        for node in graph.nodes() {
+            if let Op::Custom { name, attrs, .. } = &node.op
+                && name == crate::llada2_gate::OP_NAME
+                && node.inputs.len() == 2
+                && node.inputs[0] == node.inputs[1]
+                && attrs.len() == 20
+            {
+                let n_group = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                let topk_group = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                let num_experts = u32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                if n_group == 1 && topk_group == 1 && (1..=256).contains(&num_experts) {
+                    let prod = graph.node(node.inputs[0]);
+                    if let Op::Softmax { axis } = &prod.op
+                        && prod.shape.dtype() == DType::F32
+                        && prod.inputs.len() == 1
+                        && (*axis == -1 || (*axis >= 0 && (*axis as usize) + 1 == prod.shape.rank()))
+                        && prod.shape.dims().last().is_some_and(|d| {
+                            matches!(d, rlx_ir::Dim::Static(n) if *n == num_experts as usize)
+                        })
+                    {
+                        gate_softmax_rewrites.insert(node.id, prod.inputs[0]);
+                    }
+                }
+            }
+        }
+    }
     if found.gdn_lazy_fused3.is_empty()
         && found.gdn_gated_rms_norm.is_empty()
         && found.hc_collapse.is_empty()
         && found.hc_combine_rms_norm_mix.is_empty()
+        && gate_softmax_rewrites.is_empty()
     {
         return graph;
     }
@@ -1865,6 +1894,25 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
         // or if it appears before `gdn_node` and is a graph output, we keep its copy here unless
         // already inserted).
         if id_map.contains_key(&node.id) {
+            continue;
+        }
+
+        if let Some(&logits_id) = gate_softmax_rewrites.get(&node.id)
+            && let Op::Custom { name, num_inputs, attrs } = &node.op
+        {
+            let mut new_attrs = attrs.clone();
+            new_attrs.push(1u8);
+            let mapped_logits = id_map[&logits_id];
+            let new_id = out.add_node(
+                Op::Custom {
+                    name: name.clone(),
+                    num_inputs: *num_inputs,
+                    attrs: new_attrs,
+                },
+                vec![mapped_logits, mapped_logits],
+                node.shape.clone(),
+            );
+            id_map.insert(node.id, new_id);
             continue;
         }
 

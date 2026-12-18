@@ -13005,6 +13005,18 @@ pub(crate) fn topk_argmax_split_ok(outer: u32, axis_dim: u32, k_val: u32) -> u32
     }
 }
 
+pub(crate) fn topk_small_k_split_ok(outer: u32, axis_dim: u32, k_val: u32) -> u32 {
+    if (2..=16).contains(&k_val)
+        && axis_dim >= 4096
+        && (outer as u64 * 32 * k_val as u64 * 2) <= 524_288
+        && rlx_ir::env::var("RLX_METAL_TOPK_SPLIT").as_deref() != Some("0")
+    {
+        32
+    } else {
+        0
+    }
+}
+
 pub(crate) fn encode_topk(
     enc: &crate::mtl::ComputeCommandEncoderRef,
     k: &crate::kernels::Kernels,
@@ -13041,6 +13053,38 @@ pub(crate) fn encode_topk(
         enc.dispatch_thread_groups(
             crate::mtl::MTLSize { width: outer as u64, height: 1, depth: 1 },
             crate::mtl::MTLSize { width: 32, height: 1, depth: 1 },
+        );
+        enc.memory_barrier_buffers();
+        return;
+    }
+    let k_splits = topk_small_k_split_ok(outer, axis_dim, k_val);
+    if k_splits > 0
+        && let Ok(scr) = k.q8_split_scratch()
+    {
+        enc.memory_barrier_buffers();
+        let s_u = src as u64;
+        let d_u = dst as u64;
+        enc.set_compute_pipeline_state(&k.topk_small_k_split_f32);
+        enc.set_buffer(0, Some(buffer), 0);
+        enc.set_bytes(1, 8, &s_u as *const u64 as *const _);
+        enc.set_buffer(2, Some(scr), 0);
+        enc.set_bytes(3, 4, &axis_dim as *const u32 as *const _);
+        enc.set_bytes(4, 4, &k_splits as *const u32 as *const _);
+        enc.set_bytes(5, 4, &k_val as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize { width: k_splits as u64, height: outer as u64, depth: 1 },
+            crate::mtl::MTLSize { width: 256, height: 1, depth: 1 },
+        );
+        enc.memory_barrier_buffers();
+        enc.set_compute_pipeline_state(&k.topk_small_k_reduce_f32);
+        enc.set_buffer(0, Some(buffer), 0);
+        enc.set_buffer(1, Some(scr), 0);
+        enc.set_bytes(2, 8, &d_u as *const u64 as *const _);
+        enc.set_bytes(3, 4, &k_splits as *const u32 as *const _);
+        enc.set_bytes(4, 4, &k_val as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize { width: outer as u64, height: 1, depth: 1 },
+            crate::mtl::MTLSize { width: 256, height: 1, depth: 1 },
         );
         enc.memory_barrier_buffers();
         return;

@@ -3552,8 +3552,342 @@ fn wave12a_moe_iq4xs_gate_up_swiglu_and_down_route_reuse_parity() {
                     .fold(0.0f32, f32::max);
                 assert_eq!(d_abs, 0.0, "out[{idx}] icb vs direct d_abs={d_abs}");
             }
-        } else {
+            } else {
             direct_out = Some(met);
         }
     }
 }
+
+#[test]
+fn wave12b_gqa_block_attn_drafter_and_verify_bias_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    // Case 1: Drafter MaskKind::Custom with split_k > 1 (past_sk=1016, blk_sk=8 -> total=1024, nh=16, nkv=2, hd=128)
+    {
+        let (b, sq, nh, nkv, hd) = (1usize, 8usize, 16usize, 2usize, 128usize);
+        let (past_sk, blk_sk) = (1016usize, 8usize);
+        let total = past_sk + blk_sk;
+        let factor = nh / nkv;
+        let f = DType::F32;
+
+        let q: Vec<f32> = (0..b * sq * nh * hd).map(|i| ((i as f32) * 0.013).sin() * 0.4).collect();
+        let pk: Vec<f32> = (0..b * past_sk * nkv * hd).map(|i| ((i as f32) * 0.019).cos() * 0.35).collect();
+        let bk: Vec<f32> = (0..b * blk_sk * nkv * hd).map(|i| ((i as f32) * 0.029).sin() * 0.35).collect();
+        let pv: Vec<f32> = (0..b * past_sk * nkv * hd).map(|i| ((i as f32) * 0.017).sin() * 0.45).collect();
+        let bv: Vec<f32> = (0..b * blk_sk * nkv * hd).map(|i| ((i as f32) * 0.031).cos() * 0.45).collect();
+        let mask: Vec<f32> = (0..total).map(|i| if i < 900 || i >= 1016 { 1.0 } else { 0.0 }).collect();
+
+        let mut g = Graph::new("wave12b_drafter_gqa_block_custom");
+        let qn = g.input("q", Shape::new(&[b, sq, nh * hd], f));
+        let pkn = g.input("pk", Shape::new(&[b, past_sk, nkv * hd], f));
+        let bkn = g.input("bk", Shape::new(&[b, blk_sk, nkv * hd], f));
+        let pvn = g.input("pv", Shape::new(&[b, past_sk, nkv * hd], f));
+        let bvn = g.input("bv", Shape::new(&[b, blk_sk, nkv * hd], f));
+        let mn = g.input("m", Shape::new(&[b, total], f));
+
+        let k_all = g.add_node(Op::Concat { axis: 1 }, vec![pkn, bkn], Shape::new(&[b, total, nkv * hd], f));
+        let v_all = g.add_node(Op::Concat { axis: 1 }, vec![pvn, bvn], Shape::new(&[b, total, nkv * hd], f));
+        let rep = |gr: &mut Graph, src: NodeId| {
+            let r1 = gr.add_node(
+                Op::Reshape { new_shape: vec![b as i64, total as i64, nkv as i64, 1, hd as i64] },
+                vec![src],
+                Shape::new(&[b, total, nkv, 1, hd], f),
+            );
+            let ex = gr.add_node(
+                Op::Expand { target_shape: vec![b as i64, total as i64, nkv as i64, factor as i64, hd as i64] },
+                vec![r1],
+                Shape::new(&[b, total, nkv, factor, hd], f),
+            );
+            gr.add_node(
+                Op::Reshape { new_shape: vec![b as i64, total as i64, (nh * hd) as i64] },
+                vec![ex],
+                Shape::new(&[b, total, nh * hd], f),
+            )
+        };
+        let k_rep = rep(&mut g, k_all);
+        let v_rep = rep(&mut g, v_all);
+        let out = g.add_node(
+            Op::Attention {
+                num_heads: nh,
+                head_dim: hd,
+                v_head_dim: None,
+                mask_kind: MaskKind::Custom,
+                score_scale: None,
+                attn_logit_softcap: None,
+            },
+            vec![qn, k_rep, v_rep, mn],
+            Shape::new(&[b, sq, nh * hd], f),
+        );
+        g.set_outputs(vec![out]);
+
+        let _no_mps = rlx_ir::env::scoped("RLX_DISABLE_MPSGRAPH", "1");
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        let cpu = c_cpu.run(&[("q", &q), ("pk", &pk), ("bk", &bk), ("pv", &pv), ("bv", &bv), ("m", &mask)]).remove(0);
+
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let mut c_met = Session::new(Device::Metal).compile(g.clone());
+            let met = c_met.run(&[("q", &q), ("pk", &pk), ("bk", &bk), ("pv", &pv), ("bv", &bv), ("m", &mask)]).remove(0);
+            let max_abs = cpu.iter().zip(&met).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_abs < 1e-4, "drafter gqa_block_attn icb={icb_flag}: max_abs={max_abs}");
+        }
+    }
+
+    // Case 2: Verify MaskKind::Bias + Expand + Concat(axis=2) repeat_kv with split_k > 1
+    {
+        let (b, sq, nh, nkv, hd) = (1usize, 8usize, 16usize, 2usize, 256usize);
+        let (past_sk, blk_sk) = (1016usize, 8usize);
+        let total = past_sk + blk_sk;
+        let factor = nh / nkv;
+        let f = DType::F32;
+
+        let q: Vec<f32> = (0..b * sq * nh * hd).map(|i| ((i as f32) * 0.011).cos() * 0.35).collect();
+        let pk: Vec<f32> = (0..b * past_sk * nkv * hd).map(|i| ((i as f32) * 0.021).sin() * 0.35).collect();
+        let bk: Vec<f32> = (0..b * blk_sk * nkv * hd).map(|i| ((i as f32) * 0.027).cos() * 0.35).collect();
+        let pv: Vec<f32> = (0..b * past_sk * nkv * hd).map(|i| ((i as f32) * 0.015).cos() * 0.45).collect();
+        let bv: Vec<f32> = (0..b * blk_sk * nkv * hd).map(|i| ((i as f32) * 0.033).sin() * 0.45).collect();
+        let mut mask = vec![-1e9f32; sq * total];
+        for qi in 0..sq {
+            for ki in 0..=(past_sk + qi) {
+                if ki < 600 || ki >= 900 {
+                    mask[qi * total + ki] = 0.0;
+                }
+            }
+        }
+
+        let mut g = Graph::new("wave12b_verify_gqa_block_bias");
+        let qn = g.input("q", Shape::new(&[b, sq, nh * hd], f));
+        let pkn = g.input("pk", Shape::new(&[b, past_sk, nkv * hd], f));
+        let bkn = g.input("bk", Shape::new(&[b, blk_sk, nkv * hd], f));
+        let pvn = g.input("pv", Shape::new(&[b, past_sk, nkv * hd], f));
+        let bvn = g.input("bv", Shape::new(&[b, blk_sk, nkv * hd], f));
+        let mn = g.input("m", Shape::new(&[b, 1, sq, total], f));
+
+        let k_all = g.add_node(Op::Concat { axis: 1 }, vec![pkn, bkn], Shape::new(&[b, total, nkv * hd], f));
+        let v_all = g.add_node(Op::Concat { axis: 1 }, vec![pvn, bvn], Shape::new(&[b, total, nkv * hd], f));
+        let rep_concat = |gr: &mut Graph, src: NodeId| {
+            let mut parts = Vec::with_capacity(nh);
+            for h in 0..nkv {
+                let slice = gr.add_node(
+                    Op::Narrow { axis: 2, start: h * hd, len: hd },
+                    vec![src],
+                    Shape::new(&[b, total, hd], f),
+                );
+                for _ in 0..factor {
+                    parts.push(slice);
+                }
+            }
+            gr.add_node(Op::Concat { axis: 2 }, parts, Shape::new(&[b, total, nh * hd], f))
+        };
+        let k_rep = rep_concat(&mut g, k_all);
+        let v_rep = rep_concat(&mut g, v_all);
+        let m_exp = g.add_node(
+            Op::Expand { target_shape: vec![b as i64, nh as i64, sq as i64, total as i64] },
+            vec![mn],
+            Shape::new(&[b, nh, sq, total], f),
+        );
+        let out = g.add_node(
+            Op::Attention {
+                num_heads: nh,
+                head_dim: hd,
+                v_head_dim: None,
+                mask_kind: MaskKind::Bias,
+                score_scale: None,
+                attn_logit_softcap: None,
+            },
+            vec![qn, k_rep, v_rep, m_exp],
+            Shape::new(&[b, sq, nh * hd], f),
+        );
+        g.set_outputs(vec![out]);
+
+        let _no_mps = rlx_ir::env::scoped("RLX_DISABLE_MPSGRAPH", "1");
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        let cpu = c_cpu.run(&[("q", &q), ("pk", &pk), ("bk", &bk), ("pv", &pv), ("bv", &bv), ("m", &mask)]).remove(0);
+
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let mut c_met = Session::new(Device::Metal).compile(g.clone());
+            let met = c_met.run(&[("q", &q), ("pk", &pk), ("bk", &bk), ("pv", &pv), ("bv", &bv), ("m", &mask)]).remove(0);
+            let max_abs = cpu.iter().zip(&met).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_abs < 1e-4, "verify gqa_block_attn Bias icb={icb_flag}: max_abs={max_abs}");
+        }
+    }
+}
+
+#[test]
+fn wave12b_bf16_shadow_f32w_matmul_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let (m, k, n) = (4usize, 512usize, 512usize);
+    let x: Vec<f32> = (0..m * k).map(|i| (((i * 19) % 101) as f32 - 50.0) * 0.01).collect();
+    // Exact BF16-rounded F32 weights (low 16 mantissa bits all zero).
+    let w_bf16_exact: Vec<f32> = (0..k * n)
+        .map(|i| {
+            let raw = (((i * 29) % 131) as f32 - 65.0) * 0.02;
+            f32::from_bits(raw.to_bits() & 0xFFFF_0000)
+        })
+        .collect();
+    // Non-BF16 F32 weights (low 16 bits non-zero): must stay F32 after re-bind.
+    let w_full_f32: Vec<f32> = (0..k * n)
+        .map(|i| (((i * 23) % 131) as f32 - 65.0) * 0.02 + 1.234567e-4)
+        .collect();
+
+    let mut g = Graph::new("wave12b_bf16_shadow_sgemm");
+    let xin = g.input("x", Shape::new(&[m, k], DType::F32));
+    let wp = g.param("w", Shape::new(&[k, n], DType::F32));
+    // Chain two matmuls so ICB MIN_ICB_RUN=2 compiles a segment.
+    let y1 = g.add_node(Op::MatMul, vec![xin, wp], Shape::new(&[m, n], DType::F32));
+    let y2 = g.add_node(Op::MatMul, vec![y1, wp], Shape::new(&[m, n], DType::F32));
+    g.set_outputs(vec![y2]);
+
+    for icb_flag in ["0", "1"] {
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param("w", &w_bf16_exact);
+        let cpu_bf16 = c_cpu.run(&[("x", &x)]).remove(0);
+
+        let mut c_met = Session::new(Device::Metal).compile(g.clone());
+        c_met.set_param("w", &w_bf16_exact);
+        let met_bf16 = c_met.run(&[("x", &x)]).remove(0);
+        let peak_bf16 = cpu_bf16.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let tol_bf16 = 1e-4 * (1.0 + peak_bf16);
+        let max_abs_bf16 = cpu_bf16
+            .iter()
+            .zip(&met_bf16)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs_bf16 <= tol_bf16,
+            "bf16_shadow exact bf16w icb={icb_flag}: max_abs={max_abs_bf16} > tol={tol_bf16} (peak={peak_bf16})"
+        );
+
+        // Re-bind with non-BF16 F32 weights -> invalidates shadow and falls back cleanly.
+        c_cpu.set_param("w", &w_full_f32);
+        let cpu_f32 = c_cpu.run(&[("x", &x)]).remove(0);
+        c_met.set_param("w", &w_full_f32);
+        let met_f32 = c_met.run(&[("x", &x)]).remove(0);
+        let peak_f32 = cpu_f32.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let tol_f32 = 1e-4 * (1.0 + peak_f32);
+        let max_abs_f32 = cpu_f32
+            .iter()
+            .zip(&met_f32)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs_f32 <= tol_f32,
+            "bf16_shadow fallback f32w icb={icb_flag}: max_abs={max_abs_f32} > tol={tol_f32} (peak={peak_f32})"
+        );
+    }
+}
+
+#[test]
+fn wave12b_topk_small_k_split_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _split = rlx_ir::env::scoped("RLX_METAL_TOPK_SPLIT", "1");
+    for &(rows, dim, top_k) in &[(8usize, 151_936usize, 8usize), (4usize, 4099usize, 5usize)] {
+        let mut x: Vec<f32> = (0..rows * dim)
+            .map(|i| (((i * 41) % 1009) as f32) * 0.001 - 0.5)
+            .collect();
+        // Inject exact ties across splits on rows 0 and 1: lower index must win.
+        x[77] = 19.25;
+        x[dim / 2 + 13] = 19.25;
+        x[dim - 9] = 19.25;
+        x[dim + 5000] = 22.5;
+        x[dim + 31] = 22.5;
+
+        let mut g = Graph::new(&format!("wave12b_topk_split_{rows}_{dim}_{top_k}"));
+        let xin = g.input("x", Shape::new(&[1, rows, dim], DType::F32));
+        let y = g.add_node(Op::TopK { k: top_k }, vec![xin], Shape::new(&[1, rows, top_k], DType::F32));
+        g.set_outputs(vec![y]);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        let cpu = c_cpu.run(&[("x", &x)]).remove(0);
+
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let mut c_met = Session::new(Device::Metal).compile(g.clone());
+            let met = c_met.run(&[("x", &x)]).remove(0);
+            assert_eq!(cpu, met, "topk_small_k_split rows={rows} dim={dim} k={top_k} icb={icb_flag}");
+        }
+    }
+}
+
+#[test]
+fn wave12b_llada2_gate_fused_softmax_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    register_gate_for_test();
+    let _fuse = rlx_ir::env::scoped("RLX_METAL_FUSE_GATE_SOFTMAX", "1");
+
+    let (rows, num_experts, top_k) = (8usize, 256usize, 8usize);
+    let logits: Vec<f32> = (0..rows * num_experts)
+        .map(|i| (((i * 37) % 197) as f32 - 98.0) * 0.05)
+        .collect();
+
+    let mut g = Graph::new("wave12b_llada2_fused_softmax");
+    let lin = g.input("logits", Shape::new(&[rows, num_experts], DType::F32));
+    let soft = g.add_node(Op::Softmax { axis: -1 }, vec![lin], Shape::new(&[rows, num_experts], DType::F32));
+    let attrs = gate_attrs(1, 1, top_k as u32, 1.0, num_experts as u32);
+    let gate = g.add_node(
+        Op::Custom {
+            name: GATE_OP_NAME.to_string(),
+            num_inputs: 2,
+            attrs,
+        },
+        vec![soft, soft],
+        Shape::new(&[rows, top_k * 2], DType::F32),
+    );
+    g.set_outputs(vec![gate]);
+
+    let lowered = rlx_metal::qwen4_prep::lower_qwen4_pure_ir(g.clone());
+    assert!(
+        !lowered.nodes().iter().any(|n| matches!(n.op, Op::Softmax { .. })),
+        "expected Softmax to be eliminated into llada2.group_limited_gate"
+    );
+
+    let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+    let cpu = c_cpu.run(&[("logits", &logits)]).remove(0);
+
+    for icb_flag in ["0", "1"] {
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+        let mut c_met = Session::new(Device::Metal).compile(g.clone());
+        let met = c_met.run(&[("logits", &logits)]).remove(0);
+        let max_abs = cpu.iter().zip(&met).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_abs < 1e-5, "llada2_gate fused softmax icb={icb_flag}: max_abs={max_abs}");
+    }
+}
+

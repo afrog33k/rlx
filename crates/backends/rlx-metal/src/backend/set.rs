@@ -32,6 +32,14 @@ impl MetalExecutable {
     /// the safe direction.
     fn invalidate_baked_weight_packs(&mut self) {
         self.baked_weight_concats.borrow_mut().clear();
+        for (ti, orig_b) in self.bf16_shadow_originals.drain(..) {
+            if let Thunk::Sgemm { b, b_bf16, .. } = &mut self.schedule.thunks[ti] {
+                *b = orig_b;
+                *b_bf16 = false;
+            }
+        }
+        self.bf16_shadow_buffer = None;
+        self.bf16_shadow_dirty = true;
         // A bind or a re-bind rewrites the arena a segment's transposed gate
         // weights were built from: rebuild them on the segment's next execution
         // (`IcbSegment::flush_down_transposes`). Free when ICB is off.

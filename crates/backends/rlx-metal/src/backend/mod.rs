@@ -47,6 +47,13 @@ pub struct MetalExecutable {
     param_ids: HashMap<String, NodeId>,
     /// Large params kept out of the activation arena (under the 4 GiB MPS cliff).
     weight_buffer: Option<crate::mtl::Buffer>,
+    /// Bit-exact BF16 shadow weights packed from static F32 `Op::Param`s whose
+    /// low 16 mantissa bits are all zero (e.g. Drafter BF16 weights widened to F32).
+    bf16_shadow_buffer: Option<crate::mtl::Buffer>,
+    /// True until `ensure_bf16_shadow_weights()` runs for the current param contents.
+    bf16_shadow_dirty: bool,
+    /// `(thunk_idx, original_b)` for `Thunk::Sgemm` entries rewritten to `BF16_SHADOW_TAG`.
+    bf16_shadow_originals: Vec<(usize, usize)>,
     /// Optional external GPU input buffer shared from another executable
     /// (`SHARED_INPUT_TAG`: e.g. `vg`'s K/V cache handles shared into `pg`).
     shared_input_buffer: Option<crate::mtl::Buffer>,
@@ -447,15 +454,22 @@ impl MetalExecutable {
         let _ = persist_sdpa_tune_table_file(&path, &table, &last_used);
     }
 
-    /// Resolve a thunk offset that may be tagged for the weight MTLBuffer.
+    /// Resolve a thunk offset that may be tagged for the weight, shared-input, or BF16 shadow MTLBuffer.
     #[inline]
     pub(crate) fn resolve_off(&self, tagged: usize) -> (&crate::mtl::Buffer, usize) {
-        use crate::thunk::{is_shared_input_off, is_weight_off, raw_off};
+        use crate::thunk::{is_bf16_shadow_off, is_shared_input_off, is_weight_off, raw_off};
         if is_weight_off(tagged) {
             (
                 self.weight_buffer
                     .as_ref()
                     .expect("weight-tagged offset without weight_buffer"),
+                raw_off(tagged),
+            )
+        } else if is_bf16_shadow_off(tagged) {
+            (
+                self.bf16_shadow_buffer
+                    .as_ref()
+                    .expect("bf16-shadow-tagged offset without bf16_shadow_buffer"),
                 raw_off(tagged),
             )
         } else if is_shared_input_off(tagged) {
@@ -467,6 +481,191 @@ impl MetalExecutable {
             )
         } else {
             (&self.arena.buffer, tagged)
+        }
+    }
+
+    /// Scan static F32 `Thunk::Sgemm` weights (`1 <= m <= 8, k >= 512, n >= 512, n % 16 == 0`);
+    /// when every element's low 16 mantissa bits are zero (e.g. BF16 weights stored in F32),
+    /// pack bit-exact BF16 copies into `bf16_shadow_buffer` and rewrite those thunks to
+    /// `b_bf16 = true` + `BF16_SHADOW_TAG`, rebuilding ICB segments once per param bind.
+    pub(crate) fn ensure_bf16_shadow_weights(&mut self) {
+        if !self.bf16_shadow_dirty || rlx_ir::env::flag("RLX_DISABLE_BF16_SHADOW") {
+            return;
+        }
+        self.bf16_shadow_dirty = false;
+
+        let mut arena_f32_params: Vec<(usize, usize)> = Vec::new();
+        for &id in self.param_ids.values() {
+            if !self.weight_slots.contains_key(&id)
+                && self.arena.has_buffer(id)
+                && self.arena.dtype(id) == rlx_ir::DType::F32
+                && let Some(&len_bytes) = self.arena.slot_bytes.get(&id)
+                && len_bytes > 0
+            {
+                let base = self.arena.byte_offset(id);
+                arena_f32_params.push((base, base + len_bytes));
+            }
+        }
+        let mut weight_f32_ranges: Vec<(usize, usize)> = Vec::new();
+        for slot in self.weight_slots.values() {
+            if slot.dtype == rlx_ir::DType::F32 && slot.nbytes > 0 {
+                weight_f32_ranges.push((slot.offset, slot.offset + slot.nbytes));
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum SrcKind {
+            Weight,
+            Arena,
+        }
+
+        let mut unique: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut packs: Vec<(SrcKind, usize, usize, usize)> = Vec::new();
+        let mut matches: Vec<(usize, usize, usize)> = Vec::new();
+        let mut shadow_cursor = 0usize;
+
+        for (ti, t) in self.schedule.thunks.iter().enumerate() {
+            let crate::thunk::Thunk::Sgemm {
+                b,
+                m,
+                k,
+                n,
+                dt: crate::thunk::HalfFlag::F32,
+                b_f16: false,
+                b_bf16: false,
+                a_f16: false,
+                ta: false,
+                tb: false,
+                ..
+            } = t
+            else {
+                continue;
+            };
+            let mu = *m as usize;
+            let ku = *k as usize;
+            let nu = *n as usize;
+            if !(1..=8).contains(&mu) || ku < 512 || nu < 512 || !nu.is_multiple_of(16) {
+                continue;
+            }
+            let elems = ku.saturating_mul(nu);
+            let expected_bytes = elems.saturating_mul(4);
+            if expected_bytes == 0 {
+                continue;
+            }
+            let (src_kind, src_raw) = if crate::thunk::is_weight_off(*b) {
+                let Some(wb) = self.weight_buffer.as_ref() else {
+                    continue;
+                };
+                let raw = crate::thunk::raw_off(*b);
+                if raw + expected_bytes > wb.length() as usize {
+                    continue;
+                }
+                if !weight_f32_ranges
+                    .iter()
+                    .any(|&(lo, hi)| raw >= lo && raw + expected_bytes <= hi)
+                {
+                    continue;
+                }
+                (SrcKind::Weight, raw)
+            } else if !crate::thunk::is_shared_input_off(*b)
+                && !crate::thunk::is_bf16_shadow_off(*b)
+            {
+                let raw = *b;
+                if raw + expected_bytes > self.arena.buffer.length() as usize {
+                    continue;
+                }
+                if !arena_f32_params
+                    .iter()
+                    .any(|&(lo, hi)| raw >= lo && raw + expected_bytes <= hi)
+                {
+                    continue;
+                }
+                (SrcKind::Arena, raw)
+            } else {
+                continue;
+            };
+
+            if let Some(&shadow_off) = unique.get(&(*b, elems)) {
+                matches.push((ti, *b, shadow_off));
+                continue;
+            }
+
+            let base_ptr = match src_kind {
+                SrcKind::Weight => self.weight_buffer.as_ref().expect("wb").contents() as *const u8,
+                SrcKind::Arena => self.arena.buffer.contents() as *const u8,
+            };
+            let src_slice = unsafe {
+                std::slice::from_raw_parts(base_ptr.add(src_raw) as *const u32, elems)
+            };
+            if !src_slice.iter().all(|&bits| (bits & 0xFFFF) == 0) {
+                continue;
+            }
+
+            let shadow_off = (shadow_cursor + 255) & !255;
+            shadow_cursor = shadow_off + elems * 2;
+            unique.insert((*b, elems), shadow_off);
+            packs.push((src_kind, src_raw, elems, shadow_off));
+            matches.push((ti, *b, shadow_off));
+        }
+
+        let had_icb_shadow = self
+            .icb_segments
+            .iter()
+            .any(|r| r.segment.bf16_shadow_buffer.is_some());
+        if matches.is_empty() {
+            self.bf16_shadow_buffer = None;
+            if had_icb_shadow && crate::icb::should_compile_icb(&self.schedule.thunks) {
+                let dev_ref = metal_device().expect("Metal device required");
+                self.icb_segments = crate::icb::compile_segments_with_shared_and_shadow(
+                    &self.schedule.thunks,
+                    &self.arena.buffer,
+                    self.weight_buffer.as_ref(),
+                    self.shared_input_buffer.as_ref(),
+                    None,
+                    &dev_ref.device,
+                );
+            }
+            return;
+        }
+
+        let dev = metal_device().expect("Metal device required");
+        let shadow_buf = dev.alloc_shared_no_zero(shadow_cursor.max(64));
+        let dst_base = shadow_buf.contents() as *mut u8;
+        for (src_kind, src_raw, elems, shadow_off) in packs {
+            let base_ptr = match src_kind {
+                SrcKind::Weight => self.weight_buffer.as_ref().expect("wb").contents() as *const u8,
+                SrcKind::Arena => self.arena.buffer.contents() as *const u8,
+            };
+            let src = unsafe {
+                std::slice::from_raw_parts(base_ptr.add(src_raw) as *const u32, elems)
+            };
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(dst_base.add(shadow_off) as *mut u16, elems)
+            };
+            for (d, &bits) in dst.iter_mut().zip(src.iter()) {
+                *d = (bits >> 16) as u16;
+            }
+        }
+
+        self.bf16_shadow_originals.clear();
+        for (ti, orig_b, shadow_off) in matches {
+            if let crate::thunk::Thunk::Sgemm { b, b_bf16, .. } = &mut self.schedule.thunks[ti] {
+                *b = crate::thunk::BF16_SHADOW_TAG | shadow_off;
+                *b_bf16 = true;
+                self.bf16_shadow_originals.push((ti, orig_b));
+            }
+        }
+        self.bf16_shadow_buffer = Some(shadow_buf);
+
+        if crate::icb::should_compile_icb(&self.schedule.thunks) {
+            self.icb_segments = crate::icb::compile_segments_with_shared_and_shadow(
+                &self.schedule.thunks,
+                &self.arena.buffer,
+                self.weight_buffer.as_ref(),
+                self.shared_input_buffer.as_ref(),
+                self.bf16_shadow_buffer.as_ref(),
+                &dev.device,
+            );
         }
     }
 
