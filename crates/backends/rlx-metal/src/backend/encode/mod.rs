@@ -8809,7 +8809,7 @@ impl MetalExecutable {
                         && !*x_f16
                         && !*dst_f16
                         && m_u >= 64
-                        && n_u >= 64
+                        && n_u >= crate::backend::encode::ops::prefill_mps_min_n()
                         && (m_u as u64) * (k_u as u64) * (n_u as u64)
                             >= crate::backend::encode::ops::prefill_mps_min_macs()
                         && m_u * k_u <= crate::kernels::Kernels::MPS_F16_X_BYTES / 2

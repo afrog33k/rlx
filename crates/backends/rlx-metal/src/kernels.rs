@@ -16999,8 +16999,8 @@ const SDPA_PREFILL_FA2_TMPL: &str = r####"kernel void __NAME__(
 }"####;
 
 /// FlashAttention-2 prefill for head_dim=256 using F16 tensor-core MMA
-/// (`BQ=16, BK=32, NT=128`: `wr` owns 8 Q rows, `wd` owns 128 D dims -> `of[16]`,
-/// padded SMEM `PAD_D=264, PAD_P=36` <= 30 KiB, register alpha rescale, early all-masked tile skip).
+/// (`BQ=16, BK=16, NT=128`: `wr` owns 8 Q rows, `wd` owns 128 D dims -> `of[16]`,
+/// 18.5 KiB SMEM, d-outer Q@K^T, hardware `exp2`, register alpha rescale, early all-masked tile skip).
 const SDPA_PREFILL_FA2_D256: &str = r####"kernel void sdpa_prefill_fa2_d256(
     device const float* arena_q   [[buffer(0)]],
     device const float* arena_k   [[buffer(1)]],
@@ -17028,15 +17028,16 @@ const SDPA_PREFILL_FA2_D256: &str = r####"kernel void sdpa_prefill_fa2_d256(
     constexpr uint D = 256u;
     constexpr uint ND_HALF = 16u;
     constexpr uint BQ = 16u;
-    constexpr uint BK = 32u;
+    constexpr uint BK = 16u;
     constexpr uint NT = 128u;
     constexpr uint D4 = D / 4u;
-    constexpr uint PAD_D = 264u;
-    constexpr uint PAD_P = 36u;
-    threadgroup half  Q_tg[BQ * PAD_D];         // 8,448 B
-    threadgroup half  KV_tg[BK * PAD_D];        // 16,896 B
-    threadgroup float S_tg[4u * 8u * BK];       // 4,096 B: [wr*2 + wd][r*BK + k]
-    threadgroup half  P_tg[BQ * PAD_P];         // 1,152 B
+    constexpr uint PAD_D = 256u;
+    constexpr uint PAD_P = 16u;
+    constexpr float LOG2E = 1.4426950408889634f;
+    threadgroup half  Q_tg[BQ * PAD_D];         // 8,192 B
+    threadgroup half  KV_tg[BK * PAD_D];        // 8,192 B
+    threadgroup float S_tg[4u * 8u * BK];       // 2,048 B: [wr*2 + wd][r*BK + k]
+    threadgroup half  P_tg[BQ * PAD_P];         // 512 B (18.5 KiB total -> 3 TGs/core)
     threadgroup uint  tile_live;
 
     uint tid = tid3.x;
@@ -17053,7 +17054,9 @@ const SDPA_PREFILL_FA2_D256: &str = r####"kernel void sdpa_prefill_fa2_d256(
     device float* OUT     = (device float*)((device char*)arena_o + byte_offs.o);
     uint nkv = byte_offs.kv_heads;
     float scale = (score_scale > 0.0f) ? score_scale : rsqrt(float(D));
+    float scale_log2 = scale * LOG2E;
     float softcap_inv = (attn_softcap > 0.0f) ? (1.0f / attn_softcap) : 0.0f;
+    float softcap_log2 = attn_softcap * LOG2E;
     uint q_off = seq_k - seq_q;
     uint q_base = qkv_q_offset(bi, hi, 0u, heads, seq_q, D, q_stride, bhsd);
     uint q_rs = qkv_q_offset(bi, hi, 1u, heads, seq_q, D, q_stride, bhsd) - q_base;
@@ -17082,6 +17085,7 @@ const SDPA_PREFILL_FA2_D256: &str = r####"kernel void sdpa_prefill_fa2_d256(
 
     const short qid = short(lane >> 2u);
     const short fm = (qid & 4) + ((short(lane) >> 1) & 3);
+    const bool active = (lane < BK);
 
     uint kt_end = seq_k;
     if (mask_kind == 1u || mask_kind == 4u) kt_end = min(seq_k, q_off + q_start + BQ);
@@ -17129,17 +17133,18 @@ const SDPA_PREFILL_FA2_D256: &str = r####"kernel void sdpa_prefill_fa2_d256(
             *(threadgroup half4*)(KV_tg + ki * PAD_D + d4 * 4u) = half4(kv);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint n = 0; n < BK / 8u; ++n) {
-            simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-            for (uint d = 0; d < ND_HALF; ++d) {
-                simdgroup_half8x8 qa;
-                simdgroup_load(qa, Q_tg + wr * 8u * PAD_D + d_off_half + d * 8u, PAD_D);
-                simdgroup_half8x8 kb;
-                simdgroup_load(kb, KV_tg + n * 8u * PAD_D + d_off_half + d * 8u, PAD_D, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(acc, qa, kb, acc);
-            }
-            simdgroup_store(acc, S_my + n * 8u, BK);
+        simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint d = 0; d < ND_HALF; ++d) {
+            simdgroup_half8x8 qa, kb0, kb1;
+            simdgroup_load(qa,  Q_tg  + wr * 8u * PAD_D + d_off_half + d * 8u, PAD_D);
+            simdgroup_load(kb0, KV_tg + 0u * 8u * PAD_D + d_off_half + d * 8u, PAD_D, ulong2(0, 0), true);
+            simdgroup_load(kb1, KV_tg + 1u * 8u * PAD_D + d_off_half + d * 8u, PAD_D, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc0, qa, kb0, acc0);
+            simdgroup_multiply_accumulate(acc1, qa, kb1, acc1);
         }
+        simdgroup_store(acc0, S_my + 0u, BK);
+        simdgroup_store(acc1, S_my + 8u, BK);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint i = tid; i < BK * D4; i += NT) {
@@ -17155,15 +17160,18 @@ const SDPA_PREFILL_FA2_D256: &str = r####"kernel void sdpa_prefill_fa2_d256(
         for (uint r = 0; r < 8u; ++r) {
             uint qpos = q_start + wr * 8u + r;
             float s = -INFINITY;
-            if (qpos < seq_q && kpos < seq_k) {
+            if (active && qpos < seq_q && kpos < seq_k) {
                 float raw_dot = S_w0[r * BK + lane] + S_w1[r * BK + lane];
-                s = raw_dot * scale;
-                if (softcap_inv > 0.0f) s = precise::tanh(s * softcap_inv) * attn_softcap;
+                if (softcap_inv > 0.0f) {
+                    s = precise::tanh(raw_dot * scale * softcap_inv) * softcap_log2;
+                } else {
+                    s = raw_dot * scale_log2;
+                }
                 if (mask_kind == 1u) { if (kpos > q_off + qpos) s = -INFINITY; }
                 else if (mask_kind == 2u) { if (M[bi * k_stride + kpos] < 0.5f) s = -INFINITY; }
                 else if (mask_kind == 3u) {
                     float mb = M[((bi * heads + hi) * seq_q + qpos) * seq_k + kpos];
-                    s = (mb <= -1e8f) ? -INFINITY : (s + mb);
+                    s = (mb <= -1e8f) ? -INFINITY : (s + mb * LOG2E);
                 }
                 else if (mask_kind == 4u) {
                     uint hp = q_off + qpos;
@@ -17172,12 +17180,12 @@ const SDPA_PREFILL_FA2_D256: &str = r####"kernel void sdpa_prefill_fa2_d256(
                 }
             }
             float m_new = max(m_r[r], simd_max(s));
-            float alpha = (m_new > -1e29f && m_r[r] > -1e29f) ? exp(m_r[r] - m_new) : 0.0f;
-            float p = (s > -1e29f) ? exp(s - m_new) : 0.0f;
+            float alpha = (m_new > -1e29f && m_r[r] > -1e29f) ? exp2(m_r[r] - m_new) : 0.0f;
+            float p = (active && s > -1e29f) ? exp2(s - m_new) : 0.0f;
             l_r[r] = l_r[r] * alpha + simd_sum(p);
             m_r[r] = m_new;
             if (r == uint(fm)) my_alpha = alpha;
-            if (wd == 0u) Psg[r * PAD_P + lane] = half(p);
+            if (wd == 0u && active) Psg[r * PAD_P + lane] = half(p);
         }
         for (uint d = 0; d < ND_HALF; ++d) {
             of[d].thread_elements()[0] *= my_alpha;
@@ -18375,6 +18383,8 @@ pub struct Kernels {
     pub qwen4_gdn_gated_rms_norm: LazyPipeline,
     pub qwen4_hc_collapse_q8_0: LazyPipeline,
     pub qwen4_hc_collapse_q6_k: LazyPipeline,
+    pub qwen4_hc_collapse_prefill_q8_0: LazyPipeline,
+    pub qwen4_hc_collapse_prefill_q6_k: LazyPipeline,
     pub qwen4_hc_combine_rms_norm_mix_q8_0: LazyPipeline,
     pub qwen4_hc_combine_rms_norm_m8: LazyPipeline,
     pub qwen4_hc_mix_q8_0_m8: LazyPipeline,
@@ -18637,6 +18647,10 @@ pub struct Kernels {
     pub iq4_xs_mm_grouped_steel_bm32_bk64_f16: LazyPipeline,
     pub q4k_mm_grouped_steel_bm32_bk64_f16: LazyPipeline,
     pub iq4_xs_gate_up_swiglu_grouped_steel_bm32_f16: LazyPipeline,
+    /// Wave 13C Pillar 1: BM=16, BN=32, BK=32, WN=4 coalesced 4-thread/col grouped MoE Steel.
+    pub iq4_xs_mm_grouped_steel_bm16_bk32_f16: LazyPipeline,
+    pub q4k_mm_grouped_steel_bm16_bk32_f16: LazyPipeline,
+    pub iq4_xs_gate_up_swiglu_grouped_steel_bm16_bk32_f16: LazyPipeline,
     pub q6k_mm_f32: LazyPipeline,
     /// Fused decode-layer MLP GEMVs (m == 1). Q4_K / Q5_0 gate+up + silu/gelu;
     /// Q4_K / Q5_0 / Q6_K down + residual. Produced by `fuse_decode_mlp*`
@@ -19522,6 +19536,8 @@ impl Kernels {
             qwen4_gdn_gated_rms_norm: pipeline("qwen4_gdn_gated_rms_norm"),
             qwen4_hc_collapse_q8_0: pipeline("qwen4_hc_collapse_q8_0"),
             qwen4_hc_collapse_q6_k: pipeline("qwen4_hc_collapse_q6_k"),
+            qwen4_hc_collapse_prefill_q8_0: pipeline("qwen4_hc_collapse_prefill_q8_0"),
+            qwen4_hc_collapse_prefill_q6_k: pipeline("qwen4_hc_collapse_prefill_q6_k"),
             qwen4_hc_combine_rms_norm_mix_q8_0: pipeline("qwen4_hc_combine_rms_norm_mix_q8_0"),
             qwen4_hc_combine_rms_norm_m8: pipeline("qwen4_hc_combine_rms_norm_m8"),
             qwen4_hc_mix_q8_0_m8: pipeline("qwen4_hc_mix_q8_0_m8"),
@@ -19707,6 +19723,9 @@ impl Kernels {
             iq4_xs_mm_grouped_steel_bm32_bk64_f16: pipeline("iq4_xs_mm_grouped_steel_bm32_bk64_f16"),
             q4k_mm_grouped_steel_bm32_bk64_f16: pipeline("q4k_mm_grouped_steel_bm32_bk64_f16"),
             iq4_xs_gate_up_swiglu_grouped_steel_bm32_f16: pipeline("iq4_xs_gate_up_swiglu_grouped_steel_bm32_f16"),
+            iq4_xs_mm_grouped_steel_bm16_bk32_f16: pipeline("iq4_xs_mm_grouped_steel_bm16_bk32_f16"),
+            q4k_mm_grouped_steel_bm16_bk32_f16: pipeline("q4k_mm_grouped_steel_bm16_bk32_f16"),
+            iq4_xs_gate_up_swiglu_grouped_steel_bm16_bk32_f16: pipeline("iq4_xs_gate_up_swiglu_grouped_steel_bm16_bk32_f16"),
             q6k_mm_f32: pipeline("q6k_mm_f32"),
             q4k_swiglu_mv_f32: pipeline("q4k_swiglu_mv_f32"),
             q4k_swiglu_mv_f32_sg: pipeline("q4k_swiglu_mv_f32_sg"),

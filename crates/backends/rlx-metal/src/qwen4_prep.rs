@@ -26,6 +26,8 @@ pub const QWEN4_GDN_FUSED3_MAX_SEQ: usize = 16;
 pub const QWEN4_GDN_STATE_SIZE: usize = 128;
 /// Maximum `m` rows supported by `qwen4_hc_collapse_*`.
 pub const QWEN4_HC_COLLAPSE_MAX_M: usize = 8;
+/// Maximum `m` rows supported by tiled prefill `qwen4_hc_collapse_prefill_*`.
+pub const QWEN4_HC_COLLAPSE_PREFILL_MAX_M: usize = 4096;
 /// Maximum `m` rows supported by `qwen4_hc_combine_rms_norm_mix`.
 pub const QWEN4_HC_COMBINE_MAX_M: usize = 8;
 /// Fixed inner width `hc * lowrank` supported by `qwen4_hc_collapse_*`.
@@ -1139,7 +1141,12 @@ pub fn pure_ir_match_hc_collapse(graph: &Graph) -> Vec<HcCollapseMatch> {
             continue;
         }
         let (m, hc, d) = (g4_dims[1], g4_dims[2], g4_dims[3]);
-        if !(1..=QWEN4_HC_COLLAPSE_MAX_M).contains(&m) || hc == 0 || d == 0 {
+        let max_m = if rlx_ir::env::flag("RLX_METAL_HC_COLLAPSE_PREFILL_DISABLE") {
+            QWEN4_HC_COLLAPSE_MAX_M
+        } else {
+            QWEN4_HC_COLLAPSE_PREFILL_MAX_M
+        };
+        if !(1..=max_m).contains(&m) || hc == 0 || d == 0 {
             continue;
         }
 
@@ -1185,7 +1192,9 @@ pub fn pure_ir_match_hc_collapse(graph: &Graph) -> Vec<HcCollapseMatch> {
             continue;
         };
         let k = x_elems / m;
-        if k != QWEN4_HC_COLLAPSE_K || m * k * 4 > APPLE8_MAX_TG_SMEM_BYTES {
+        if k != QWEN4_HC_COLLAPSE_K
+            || (m <= QWEN4_HC_COLLAPSE_MAX_M && m * k * 4 > APPLE8_MAX_TG_SMEM_BYTES)
+        {
             continue;
         }
 
@@ -2362,6 +2371,7 @@ mod tests {
         for (scheme, m_rows) in [
             (QuantScheme::GgufQ8_0, 1usize),
             (QuantScheme::GgufQ6K, 8usize),
+            (QuantScheme::GgufQ6K, 512usize),
         ] {
             let mut g = Graph::new("hc_collapse");
             let x = g.input("lo", Shape::new(&[m_rows, 256], f));
@@ -2422,41 +2432,41 @@ mod tests {
             );
         }
 
-        // m = 9 exceeds Apple8 8-row collapse bound -> rejected.
+        // m = 4097 exceeds prefill collapse bound -> rejected.
         let mut g_big = Graph::new("hc_collapse_too_big");
-        let x = g_big.input("lo", Shape::new(&[9, 256], f));
+        let x = g_big.input("lo", Shape::new(&[4097, 256], f));
         let w_q = g_big.param("w_up", Shape::new(&[1024], DType::U8));
-        let xn = g_big.input("xn", Shape::new(&[1, 9, 4, 2048], f));
+        let xn = g_big.input("xn", Shape::new(&[1, 4097, 4, 2048], f));
         let gate = g_big.add_node(
             Op::DequantMatMul {
                 scheme: QuantScheme::GgufQ8_0,
             },
             vec![x, w_q],
-            Shape::new(&[9, 8192], f),
+            Shape::new(&[4097, 8192], f),
         );
         let sig = g_big.add_node(
             Op::Activation(Activation::Sigmoid),
             vec![gate],
-            Shape::new(&[9, 8192], f),
+            Shape::new(&[4097, 8192], f),
         );
         let xn_flat = g_big.add_node(
             Op::Reshape {
-                new_shape: vec![9, 8192],
+                new_shape: vec![4097, 8192],
             },
             vec![xn],
-            Shape::new(&[9, 8192], f),
+            Shape::new(&[4097, 8192], f),
         );
         let gated = g_big.add_node(
             Op::Binary(BinaryOp::Mul),
             vec![xn_flat, sig],
-            Shape::new(&[9, 8192], f),
+            Shape::new(&[4097, 8192], f),
         );
         let gated4 = g_big.add_node(
             Op::Reshape {
-                new_shape: vec![1, 9, 4, 2048],
+                new_shape: vec![1, 4097, 4, 2048],
             },
             vec![gated],
-            Shape::new(&[1, 9, 4, 2048], f),
+            Shape::new(&[1, 4097, 4, 2048], f),
         );
         let mean = g_big.add_node(
             Op::Reduce {
@@ -2465,7 +2475,7 @@ mod tests {
                 keep_dim: false,
             },
             vec![gated4],
-            Shape::new(&[1, 9, 2048], f),
+            Shape::new(&[1, 4097, 2048], f),
         );
         g_big.set_outputs(vec![mean]);
         assert!(pure_ir_match_hc_collapse(&g_big).is_empty());

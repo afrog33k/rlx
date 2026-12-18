@@ -93,6 +93,8 @@ pub struct IcbKernels {
     pub qwen4_gdn_gated_rms_norm: ComputePipelineState,
     pub qwen4_hc_collapse_q8_0: ComputePipelineState,
     pub qwen4_hc_collapse_q6_k: ComputePipelineState,
+    pub qwen4_hc_collapse_prefill_q8_0: ComputePipelineState,
+    pub qwen4_hc_collapse_prefill_q6_k: ComputePipelineState,
     pub qwen4_hc_combine_rms_norm_mix_q8_0: ComputePipelineState,
     pub qwen4_hc_combine_rms_norm_m8: ComputePipelineState,
     pub qwen4_hc_mix_q8_0_m8: ComputePipelineState,
@@ -139,6 +141,8 @@ impl IcbKernels {
             qwen4_gdn_gated_rms_norm: make("qwen4_gdn_gated_rms_norm"),
             qwen4_hc_collapse_q8_0: make("qwen4_hc_collapse_q8_0"),
             qwen4_hc_collapse_q6_k: make("qwen4_hc_collapse_q6_k"),
+            qwen4_hc_collapse_prefill_q8_0: make("qwen4_hc_collapse_prefill_q8_0"),
+            qwen4_hc_collapse_prefill_q6_k: make("qwen4_hc_collapse_prefill_q6_k"),
             qwen4_hc_combine_rms_norm_mix_q8_0: make("qwen4_hc_combine_rms_norm_mix_q8_0"),
             qwen4_hc_combine_rms_norm_m8: make("qwen4_hc_combine_rms_norm_m8"),
             qwen4_hc_mix_q8_0_m8: make("qwen4_hc_mix_q8_0_m8"),
@@ -3421,27 +3425,37 @@ fn encode_thunk_into_icb(
                     args,
                 );
             }
-            let pipe = if *scheme_id == 2 {
-                &k.qwen4_hc_collapse_q6_k
-            } else {
-                &k.qwen4_hc_collapse_q8_0
+            let prefill = *m > crate::qwen4_prep::QWEN4_HC_COLLAPSE_MAX_M as u32;
+            let pipe = match (*scheme_id == 2, prefill) {
+                (true, true) => &k.qwen4_hc_collapse_prefill_q6_k,
+                (false, true) => &k.qwen4_hc_collapse_prefill_q8_0,
+                (true, false) => &k.qwen4_hc_collapse_q6_k,
+                (false, false) => &k.qwen4_hc_collapse_q8_0,
             };
             cmd.set_compute_pipeline_state(pipe);
             cmd.set_kernel_buffer(0, Some(&**arena), 0);
             cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
             cmd.set_kernel_buffer(2, Some(&**w_buf), 0);
-            cmd.concurrent_dispatch_threadgroups(
-                MTLSize {
-                    width: (*d as u64).div_ceil(8),
-                    height: 1,
-                    depth: 1,
-                },
-                MTLSize {
-                    width: 256,
-                    height: 1,
-                    depth: 1,
-                },
-            );
+            let (grid, tg) = if prefill {
+                (
+                    MTLSize {
+                        width: (*d as u64).div_ceil(32),
+                        height: (*m as u64).div_ceil(32),
+                        depth: 1,
+                    },
+                    MTLSize { width: 128, height: 1, depth: 1 },
+                )
+            } else {
+                (
+                    MTLSize {
+                        width: (*d as u64).div_ceil(8),
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize { width: 256, height: 1, depth: 1 },
+                )
+            };
+            cmd.concurrent_dispatch_threadgroups(grid, tg);
         }
         Thunk::Qwen4HcCombineRmsNormMix { args, w0_q, w1_q } => {
             let (w0_buf, _) = icb_resolve_off(*w0_q, arena, weight_buffer);

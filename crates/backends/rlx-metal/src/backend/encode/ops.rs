@@ -6527,6 +6527,12 @@ pub fn prefill_mps_min_macs() -> u64 {
         .unwrap_or(64 * 1024 * 1024)
 }
 
+pub fn prefill_mps_min_n() -> usize {
+    rlx_ir::env::var("RLX_METAL_PREFILL_MPS_MIN_N")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(512)
+}
+
 /// [`encode_q8_0_mm_steel_f16_wb`] for an NVFP4 weight.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_nvfp4_mm_steel_f16_wb(
@@ -9290,6 +9296,10 @@ pub fn moe_coalesced_bk64() -> bool {
     rlx_ir::env::var("RLX_METAL_MOE_COALESCED_BK64").as_deref() != Some("0")
 }
 
+pub fn moe_grouped_bk32() -> bool {
+    rlx_ir::env::var("RLX_METAL_MOE_GROUPED_BK32").as_deref() != Some("0")
+}
+
 /// Word offsets into the persistent route buffer, and its total length:
 /// `counts[E+1] ‖ offsets[E+2] ‖ cursors[E+1] ‖ sorted_rows[ROWS] ‖ tile32_map`.
 pub(crate) fn moe_route_layout() -> ([u32; 4], usize) {
@@ -10015,7 +10025,9 @@ pub(crate) fn encode_moe_gate_up_swiglu_steel(
     let block_elems = scheme.gguf_block_size() as usize;
     let block_bytes = scheme.gguf_block_bytes() as usize;
     let slab = ((k_dim * n) / block_elems * block_bytes) as u64;
-    let pipe = if use_bm16 {
+    let pipe = if use_bm16 && moe_grouped_bk32() {
+        &k.iq4_xs_gate_up_swiglu_grouped_steel_bm16_bk32_f16
+    } else if use_bm16 {
         &k.iq4_xs_gate_up_swiglu_grouped_steel_bm16_f16
     } else {
         &k.iq4_xs_gate_up_swiglu_grouped_steel_bm32_f16
@@ -10079,6 +10091,7 @@ pub(crate) fn encode_moe_grouped_steel(
 ) {
     use rlx_ir::quant::QuantScheme as Q;
     let use_bm16 = bm16 && matches!(scheme, Q::GgufIQ4XS | Q::GgufQ4K) && moe_prefill_bm16();
+    let use_bm16_bk32 = use_bm16 && moe_grouped_bk32();
     let use_bm32_bk64 = !use_bm16 && matches!(scheme, Q::GgufIQ4XS | Q::GgufQ4K) && moe_coalesced_bk64();
     let route = moe_route_buffer().expect("grouped MoE steel: route buffer");
     let ([_, offsets_at, cursors_at, sorted_at], _) = moe_route_layout();
@@ -10090,15 +10103,17 @@ pub(crate) fn encode_moe_grouped_steel(
     let block_bytes = scheme.gguf_block_bytes() as usize;
     let slab = ((k_dim * n) / block_elems * block_bytes) as u64;
     let (s_buf, s_off) = scale.unwrap_or((buffer, 0));
-    let pipe = match (scheme, use_bm16, use_bm32_bk64) {
-        (Q::GgufQ8_0, _, _) => &k.q8_0_mm_grouped_steel_f16,
-        (Q::GgufNVFP4, _, _) => &k.nvfp4_mm_grouped_steel_f16,
-        (Q::GgufIQ4XS, true, _) => &k.iq4_xs_mm_grouped_steel_bm16_f16,
-        (Q::GgufIQ4XS, false, true) => &k.iq4_xs_mm_grouped_steel_bm32_bk64_f16,
-        (Q::GgufIQ4XS, false, false) => &k.iq4_xs_mm_grouped_steel_f16,
-        (Q::GgufQ4K, true, _) => &k.q4k_mm_grouped_steel_bm16_f16,
-        (Q::GgufQ4K, false, true) => &k.q4k_mm_grouped_steel_bm32_bk64_f16,
-        (Q::GgufQ4K, false, false) => &k.q4k_mm_grouped_steel_f16,
+    let pipe = match (scheme, use_bm16, use_bm16_bk32, use_bm32_bk64) {
+        (Q::GgufQ8_0, _, _, _) => &k.q8_0_mm_grouped_steel_f16,
+        (Q::GgufNVFP4, _, _, _) => &k.nvfp4_mm_grouped_steel_f16,
+        (Q::GgufIQ4XS, true, true, _) => &k.iq4_xs_mm_grouped_steel_bm16_bk32_f16,
+        (Q::GgufIQ4XS, true, false, _) => &k.iq4_xs_mm_grouped_steel_bm16_f16,
+        (Q::GgufIQ4XS, false, _, true) => &k.iq4_xs_mm_grouped_steel_bm32_bk64_f16,
+        (Q::GgufIQ4XS, false, _, false) => &k.iq4_xs_mm_grouped_steel_f16,
+        (Q::GgufQ4K, true, true, _) => &k.q4k_mm_grouped_steel_bm16_bk32_f16,
+        (Q::GgufQ4K, true, false, _) => &k.q4k_mm_grouped_steel_bm16_f16,
+        (Q::GgufQ4K, false, _, true) => &k.q4k_mm_grouped_steel_bm32_bk64_f16,
+        (Q::GgufQ4K, false, _, false) => &k.q4k_mm_grouped_steel_f16,
         _ => unreachable!("grouped MoE steel scheme guard"),
     };
     let set32 = |i: u64, v: usize| {
@@ -10129,10 +10144,11 @@ pub(crate) fn encode_moe_grouped_steel(
     set32(18, direct_topk);
     set32(19, usize::from(x_is_f16));
     let tile_m = if use_bm16 { 16u64 } else { 32u64 };
+    let tile_n = if use_bm16_bk32 { 32u64 } else { 64u64 };
     let max_tiles = (m as u64).div_ceil(tile_m) + num_experts as u64 + 1;
     enc.dispatch_thread_groups(
         crate::mtl::MTLSize {
-            width: (n as u64).div_ceil(64),
+            width: (n as u64).div_ceil(tile_n),
             height: max_tiles,
             depth: 1,
         },
@@ -10613,10 +10629,12 @@ pub(crate) fn encode_qwen4_hc_collapse(
     args: &crate::qwen4_prep::Qwen4HcCollapseArgs,
     scheme_id: u32,
 ) {
-    let pipe = if scheme_id == 2 {
-        &k.qwen4_hc_collapse_q6_k
-    } else {
-        &k.qwen4_hc_collapse_q8_0
+    let prefill = (args.m as usize) > crate::qwen4_prep::QWEN4_HC_COLLAPSE_MAX_M;
+    let pipe = match (scheme_id == 2, prefill) {
+        (true, true) => &k.qwen4_hc_collapse_prefill_q6_k,
+        (false, true) => &k.qwen4_hc_collapse_prefill_q8_0,
+        (true, false) => &k.qwen4_hc_collapse_q6_k,
+        (false, false) => &k.qwen4_hc_collapse_q8_0,
     };
     enc.set_compute_pipeline_state(pipe);
     enc.set_buffer(0, Some(arena), 0);
@@ -10626,18 +10644,34 @@ pub(crate) fn encode_qwen4_hc_collapse(
         args as *const _ as *const _,
     );
     enc.set_buffer(2, Some(wbuf), 0);
-    enc.dispatch_thread_groups(
-        crate::mtl::MTLSize {
-            width: (args.d as u64).div_ceil(8),
-            height: 1,
-            depth: 1,
-        },
-        crate::mtl::MTLSize {
-            width: 256,
-            height: 1,
-            depth: 1,
-        },
-    );
+    let (grid, tg) = if prefill {
+        (
+            crate::mtl::MTLSize {
+                width: (args.d as u64).div_ceil(32),
+                height: (args.m as u64).div_ceil(32),
+                depth: 1,
+            },
+            crate::mtl::MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        )
+    } else {
+        (
+            crate::mtl::MTLSize {
+                width: (args.d as u64).div_ceil(8),
+                height: 1,
+                depth: 1,
+            },
+            crate::mtl::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )
+    };
+    enc.dispatch_thread_groups(grid, tg);
 }
 
 pub(crate) fn encode_qwen4_hc_combine_rms_norm_mix(
@@ -16361,6 +16395,215 @@ mod moe_route_tests {
     }
 
     #[test]
+    fn wave13c_pillar1_bm16_bk32_parity_and_bench() {
+        let Some(dev) = crate::device::metal_device() else {
+            return;
+        };
+        let kk = crate::kernels::kernels();
+        let _g_bm16 = rlx_ir::env::scoped("RLX_METAL_MOE_PREFILL_BM16", "1");
+        let _g_bk32 = rlx_ir::env::scoped("RLX_METAL_MOE_GROUPED_BK32", "1");
+        let _g_steel = rlx_ir::env::scoped("RLX_METAL_MOE_STEEL", "1");
+        let align256 = |v: usize| (v + 255) & !255;
+
+        // Edge-case expert counts 0..49 across IQ4_XS and Q4_K (topk=4, non-aligned n)
+        let num_experts = 11usize;
+        let k_dim = 256usize;
+        let inter = 256usize;
+        let n_w2 = 131usize;
+        let topk = 4usize;
+        let counts = [0usize, 1, 7, 8, 9, 15, 16, 17, 32, 49, 2];
+        let total_rows: usize = counts.iter().sum();
+        assert!(total_rows.is_multiple_of(topk));
+        let seq = total_rows / topk;
+
+        let mut eidx_u32 = Vec::with_capacity(total_rows);
+        for (e, &cnt) in counts.iter().enumerate() {
+            for _ in 0..cnt {
+                eidx_u32.push(e as u32);
+            }
+        }
+        // Interleave deterministically so sorted routing exercises scatter + gather
+        for i in 0..total_rows {
+            let j = (i * 7 + 3) % total_rows;
+            eidx_u32.swap(i, j);
+        }
+        let eidx_f32: Vec<f32> = eidx_u32.iter().map(|&e| e as f32).collect();
+
+        let x_in: Vec<f32> = (0..seq * k_dim)
+            .map(|i| (((i * 19 + 5) % 97) as f32 - 48.0) * 0.025)
+            .collect();
+        let w_iq_elems = num_experts * inter * k_dim;
+        let wg_raw_src: Vec<f32> = (0..w_iq_elems)
+            .map(|i| (((i * 13 + 7) % 83) as f32 - 41.0) * 0.02)
+            .collect();
+        let wu_raw_src: Vec<f32> = (0..w_iq_elems)
+            .map(|i| (((i * 17 + 11) % 89) as f32 - 44.0) * 0.02)
+            .collect();
+        let w2_elems = num_experts * n_w2 * inter;
+        let w2_raw_src: Vec<f32> = (0..w2_elems)
+            .map(|i| (((i * 23 + 3) % 79) as f32 - 39.0) * 0.02)
+            .collect();
+        let scales: Vec<f32> = (0..num_experts).map(|e| 0.5 + 0.07 * e as f32).collect();
+
+        let wg_q = rlx_gguf::quantize(&wg_raw_src, rlx_gguf::GgmlType::IQ4XS).unwrap();
+        let wu_q = rlx_gguf::quantize(&wu_raw_src, rlx_gguf::GgmlType::IQ4XS).unwrap();
+        let w2_q = rlx_gguf::quantize(&w2_raw_src, rlx_gguf::GgmlType::Q4K).unwrap();
+        let wg_d = rlx_gguf::iq_dequant::dequant_iq4_xs(&wg_q, w_iq_elems).unwrap();
+        let wu_d = rlx_gguf::iq_dequant::dequant_iq4_xs(&wu_q, w_iq_elems).unwrap();
+        let w2_d = rlx_gguf::dequant_q4_k(&w2_q, w2_elems).unwrap();
+
+        let mut off = 0usize;
+        let mut alloc = |bytes: usize| {
+            let at = off;
+            off = align256(off + bytes);
+            at
+        };
+        let x_off = alloc(x_in.len() * 4);
+        let idx_off = alloc(eidx_f32.len() * 4);
+        let wg_off = alloc(wg_q.len());
+        let wu_off = alloc(wu_q.len());
+        let w2_off = alloc(w2_q.len());
+        let sc_off = alloc(scales.len() * 4);
+        let standalone_off = alloc(total_rows * inter * 4);
+        let act_f16_off = alloc(total_rows * inter * 2);
+        let dst_off = alloc(total_rows * n_w2 * 4);
+        let buf = dev.device.new_buffer(off as u64, MTLResourceOptions::StorageModeShared);
+        unsafe {
+            let p = buf.contents() as *mut u8;
+            std::ptr::copy_nonoverlapping(x_in.as_ptr(), p.add(x_off) as *mut f32, x_in.len());
+            std::ptr::copy_nonoverlapping(eidx_f32.as_ptr(), p.add(idx_off) as *mut f32, eidx_f32.len());
+            std::ptr::copy_nonoverlapping(wg_q.as_ptr(), p.add(wg_off), wg_q.len());
+            std::ptr::copy_nonoverlapping(wu_q.as_ptr(), p.add(wu_off), wu_q.len());
+            std::ptr::copy_nonoverlapping(w2_q.as_ptr(), p.add(w2_off), w2_q.len());
+            std::ptr::copy_nonoverlapping(scales.as_ptr(), p.add(sc_off) as *mut f32, scales.len());
+        }
+
+        let cb = dev.queue.new_command_buffer();
+        let enc = cb.compute_command_encoder_with_dispatch_type(crate::mtl::MTLDispatchType::Serial);
+        encode_moe_grouped_steel(enc, kk, &buf, &buf, x_off, wg_off, idx_off, standalone_off, total_rows, k_dim, inter, num_experts, topk, false, false, true, QuantScheme::GgufIQ4XS, None);
+        enc.memory_barrier_buffers();
+        encode_moe_gate_up_swiglu_steel(enc, kk, &buf, &buf, x_off, wg_off, wu_off, idx_off, act_f16_off, total_rows, k_dim, inter, num_experts, topk, true, QuantScheme::GgufIQ4XS);
+        enc.memory_barrier_buffers();
+        encode_moe_grouped_steel(enc, kk, &buf, &buf, act_f16_off, w2_off, idx_off, dst_off, total_rows, inter, n_w2, num_experts, 1, true, true, true, QuantScheme::GgufQ4K, Some((&buf, sc_off)));
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+
+        let got_standalone = unsafe { std::slice::from_raw_parts((buf.contents() as *const u8).add(standalone_off) as *const f32, total_rows * inter) };
+        let got_act_h = unsafe { std::slice::from_raw_parts((buf.contents() as *const u8).add(act_f16_off) as *const half::f16, total_rows * inter) };
+        let got_dst = unsafe { std::slice::from_raw_parts((buf.contents() as *const u8).add(dst_off) as *const f32, total_rows * n_w2) };
+
+        let mut max_iq_err = 0.0f32;
+        let mut peak_iq = 0.0f32;
+        let mut max_act_err = 0.0f32;
+        let mut peak_act = 0.0f32;
+        let mut max_dst_err = 0.0f32;
+        let mut peak_dst = 0.0f32;
+        for r in 0..total_rows {
+            let e = eidx_u32[r] as usize;
+            let xr = &x_in[(r / topk) * k_dim..(r / topk + 1) * k_dim];
+            let mut act_ref = vec![0.0f32; inter];
+            for c in 0..inter {
+                let mut g = 0.0f32;
+                let mut u = 0.0f32;
+                for j in 0..k_dim {
+                    g += xr[j] * wg_d[(e * inter + c) * k_dim + j];
+                    u += xr[j] * wu_d[(e * inter + c) * k_dim + j];
+                }
+                let idx = r * inter + c;
+                max_iq_err = max_iq_err.max((got_standalone[idx] - g).abs());
+                peak_iq = peak_iq.max(g.abs());
+                let sw = (g / (1.0f32 + (-g).exp())) * u;
+                act_ref[c] = half::f16::from_f32(sw).to_f32();
+                max_act_err = max_act_err.max((got_act_h[idx].to_f32() - sw).abs());
+                peak_act = peak_act.max(sw.abs());
+            }
+            for c in 0..n_w2 {
+                let mut acc = 0.0f32;
+                for j in 0..inter {
+                    acc += act_ref[j] * w2_d[(e * n_w2 + c) * inter + j];
+                }
+                acc *= scales[e];
+                let idx = r * n_w2 + c;
+                max_dst_err = max_dst_err.max((got_dst[idx] - acc).abs());
+                peak_dst = peak_dst.max(acc.abs());
+            }
+        }
+        assert!(max_iq_err <= 1e-2 * (1.0 + peak_iq), "iq4xs bm16 bk32 max_err={max_iq_err} peak={peak_iq}");
+        assert!(max_act_err <= 1e-2 * (1.0 + peak_act), "gate+up+swiglu bm16 bk32 max_err={max_act_err} peak={peak_act}");
+        assert!(max_dst_err <= 1e-2 * (1.0 + peak_dst), "chained q4k bm16 bk32 max_err={max_dst_err} peak={peak_dst}");
+
+        // Microbench: non-uniform m=4096 e=256 (gate+up+down): 13a (bm16_bk64) vs 13b (bm32_bk64) vs 13c (bm16_bk32)
+        let bm = 4096usize;
+        let bne = 256usize;
+        let b_seq = 512usize;
+        let b_topk = 8usize;
+        let bk = 2048usize;
+        let bi = 512usize;
+        let bx = vec![0.1f32; b_seq * bk];
+        let mut bidx = Vec::with_capacity(bm);
+        for e in 0..bne {
+            let cnt = 6 + ((e * 20) / 255);
+            for _ in 0..cnt {
+                if bidx.len() < bm { bidx.push(e as f32); }
+            }
+        }
+        while bidx.len() < bm { bidx.push((bidx.len() % bne) as f32); }
+        let raw_iq_blk = rlx_gguf::quantize(&vec![0.05f32; 256], rlx_gguf::GgmlType::IQ4XS).unwrap();
+        let raw_q4_blk = rlx_gguf::quantize(&vec![0.05f32; 256], rlx_gguf::GgmlType::Q4K).unwrap();
+        let wg_slab = (bk * bi) / 256 * raw_iq_blk.len();
+        let w2_slab = (bi * bk) / 256 * raw_q4_blk.len();
+        let mut boff = 0usize;
+        let mut balloc = |bytes: usize| { let at = boff; boff = align256(boff + bytes); at };
+        let bx_off = balloc(bx.len() * 4);
+        let bidx_off = balloc(bidx.len() * 4);
+        let bwg_off = balloc(bne * wg_slab);
+        let bwu_off = balloc(bne * wg_slab);
+        let bw2_off = balloc(bne * w2_slab);
+        let ba3_off = balloc(bm * bi * 2);
+        let bdst_off = balloc(bm * bk * 4);
+        let bbuf = dev.device.new_buffer(boff as u64, MTLResourceOptions::StorageModeShared);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bx.as_ptr(), (bbuf.contents() as *mut u8).add(bx_off) as *mut f32, bx.len());
+            std::ptr::copy_nonoverlapping(bidx.as_ptr(), (bbuf.contents() as *mut u8).add(bidx_off) as *mut f32, bidx.len());
+            let base_p = bbuf.contents() as *mut u8;
+            for b in 0..(bne * wg_slab / raw_iq_blk.len()) {
+                std::ptr::copy_nonoverlapping(raw_iq_blk.as_ptr(), base_p.add(bwg_off + b * raw_iq_blk.len()), raw_iq_blk.len());
+                std::ptr::copy_nonoverlapping(raw_iq_blk.as_ptr(), base_p.add(bwu_off + b * raw_iq_blk.len()), raw_iq_blk.len());
+            }
+            for b in 0..(bne * w2_slab / raw_q4_blk.len()) {
+                std::ptr::copy_nonoverlapping(raw_q4_blk.as_ptr(), base_p.add(bw2_off + b * raw_q4_blk.len()), raw_q4_blk.len());
+            }
+        }
+        let run_cfg = |bm16_v: &str, bk32_v: &str, bm16_arg: bool| {
+            let _g1 = rlx_ir::env::scoped("RLX_METAL_MOE_PREFILL_BM16", bm16_v);
+            let _g2 = rlx_ir::env::scoped("RLX_METAL_MOE_GROUPED_BK32", bk32_v);
+            let _g3 = rlx_ir::env::scoped("RLX_METAL_MOE_COALESCED_BK64", "1");
+            let cb = dev.queue.new_command_buffer();
+            let enc = cb.compute_command_encoder_with_dispatch_type(crate::mtl::MTLDispatchType::Serial);
+            encode_moe_gate_up_swiglu_steel(enc, kk, &bbuf, &bbuf, bx_off, bwg_off, bwu_off, bidx_off, ba3_off, bm, bk, bi, bne, b_topk, true, QuantScheme::GgufIQ4XS);
+            enc.memory_barrier_buffers();
+            encode_moe_grouped_steel(enc, kk, &bbuf, &bbuf, ba3_off, bw2_off, bidx_off, bdst_off, bm, bi, bk, bne, 1, true, true, bm16_arg, QuantScheme::GgufQ4K, None);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+        };
+        run_cfg("1", "0", true);
+        run_cfg("0", "0", false);
+        run_cfg("1", "1", true);
+        let t0 = std::time::Instant::now();
+        for _ in 0..3 { run_cfg("1", "0", true); }
+        let ms_13a = t0.elapsed().as_secs_f64() * 1000.0 / 3.0;
+        let t1 = std::time::Instant::now();
+        for _ in 0..3 { run_cfg("0", "0", false); }
+        let ms_13b = t1.elapsed().as_secs_f64() * 1000.0 / 3.0;
+        let t2 = std::time::Instant::now();
+        for _ in 0..3 { run_cfg("1", "1", true); }
+        let ms_13c = t2.elapsed().as_secs_f64() * 1000.0 / 3.0;
+        eprintln!("[wave13c-pillar1] non-uniform MoE m=4096 e=256 (gate+up+down): 13a(bm16_bk64)={ms_13a:.3} ms vs 13b(bm32_bk64)={ms_13b:.3} ms vs 13c(bm16_bk32)={ms_13c:.3} ms ({:.2}x vs 13a, {:.2}x vs 13b)", ms_13a / ms_13c, ms_13b / ms_13c);
+    }
+
+    #[test]
     fn wave13b_pillar2_dense_parity_and_bench() {
         let Some(dev) = crate::device::metal_device() else {
             eprintln!("no Metal device; skipping");
@@ -16748,5 +16991,89 @@ mod moe_route_tests {
         }
         assert!(max_comb_err <= 1e-5, "hc prefill m=512 comb err={max_comb_err}");
         assert!(max_norm_err <= 1e-4, "hc prefill m=512 norm err={max_norm_err}");
+    }
+
+    #[test]
+    fn wave13c_pillar4_hc_collapse_prefill_parity() {
+        let Some(dev) = crate::device::metal_device() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let kk = crate::kernels::kernels();
+        for &(m, d, hc) in &[(512usize, 2048usize, 4usize), (37, 66, 4)] {
+            let k_dim = 256usize;
+            let x: Vec<f32> = (0..m * k_dim)
+                .map(|i| (((i * 19 + 5) % 41) as f32 - 20.0) * 0.03)
+                .collect();
+            let xn: Vec<f32> = (0..m * hc * d)
+                .map(|i| (((i * 13 + 7) % 37) as f32 - 18.0) * 0.04)
+                .collect();
+            let w_src: Vec<f32> = (0..hc * d * k_dim)
+                .map(|i| (((i * 17 + 3) % 31) as f32 - 15.0) * 0.025)
+                .collect();
+            for &(scheme_id, ggml_ty, label) in &[
+                (2u32, rlx_gguf::GgmlType::Q6K, "q6_k"),
+                (0u32, rlx_gguf::GgmlType::Q8_0, "q8_0"),
+            ] {
+                let w_q = rlx_gguf::quantize(&w_src, ggml_ty).unwrap();
+                let w_d = if scheme_id == 2 {
+                    rlx_gguf::dequant_q6_k(&w_q, w_src.len()).unwrap()
+                } else {
+                    rlx_gguf::dequant_q8_0(&w_q, w_src.len()).unwrap()
+                };
+                let mut off = 0usize;
+                let mut alloc = |bytes: usize| { let at = off; off = align256(off + bytes); at };
+                let x_off = alloc(x.len() * 4);
+                let xn_off = alloc(xn.len() * 4);
+                let out_off = alloc(m * d * 4);
+                let w_off = alloc(w_q.len());
+                let buf = dev.device.new_buffer(off as u64, MTLResourceOptions::StorageModeShared);
+                unsafe {
+                    let p = buf.contents() as *mut u8;
+                    std::ptr::copy_nonoverlapping(x.as_ptr(), p.add(x_off) as *mut f32, x.len());
+                    std::ptr::copy_nonoverlapping(xn.as_ptr(), p.add(xn_off) as *mut f32, xn.len());
+                    std::ptr::copy_nonoverlapping(w_q.as_ptr(), p.add(w_off), w_q.len());
+                }
+                let args = crate::qwen4_prep::Qwen4HcCollapseArgs {
+                    x_off: (x_off / 4) as u64,
+                    w_byte_off: w_off as u64,
+                    xn_off: (xn_off / 4) as u64,
+                    out_off: (out_off / 4) as u64,
+                    m: m as u32,
+                    k: k_dim as u32,
+                    d: d as u32,
+                    hc: hc as u32,
+                };
+                let cb = dev.queue.new_command_buffer();
+                let enc = cb.compute_command_encoder_with_dispatch_type(crate::mtl::MTLDispatchType::Serial);
+                encode_qwen4_hc_collapse(enc, kk, &buf, &buf, &args, scheme_id);
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+                assert!(cb.error_string().is_none(), "hc_collapse_prefill {label} m={m} d={d} cb: {:?}", cb.error_string());
+
+                let got = unsafe { std::slice::from_raw_parts((buf.contents() as *const u8).add(out_off) as *const f32, m * d) };
+                let mut max_err = 0.0f32;
+                let mut peak = 0.0f32;
+                let inv_hc = 1.0f32 / hc as f32;
+                for r in 0..m {
+                    for c in 0..d {
+                        let mut acc = 0.0f32;
+                        for h in 0..hc {
+                            let mut dot = 0.0f32;
+                            let xr = &x[r * k_dim..(r + 1) * k_dim];
+                            let wr = &w_d[(h * d + c) * k_dim..(h * d + c + 1) * k_dim];
+                            for j in 0..k_dim { dot += xr[j] * wr[j]; }
+                            let sig = 1.0f32 / (1.0f32 + (-dot).exp());
+                            acc += xn[(r * hc + h) * d + c] * sig;
+                        }
+                        let want = acc * inv_hc;
+                        max_err = max_err.max((got[r * d + c] - want).abs());
+                        peak = peak.max(want.abs());
+                    }
+                }
+                assert!(max_err <= 2e-3 * (1.0 + peak), "hc_collapse_prefill {label} m={m} d={d}: max_err={max_err} peak={peak}");
+            }
+        }
     }
 }

@@ -5282,7 +5282,6 @@ pub(crate) fn fuse_moe_steel(thunks: &mut [Thunk], values: &SlotValues) {
         let mut fused_pair = false;
         if w13_scale.is_none()
             && matches!(w13_scheme, rlx_ir::quant::QuantScheme::GgufIQ4XS)
-            && crate::backend::encode::ops::moe_prefill_bm16()
         {
             if let Some(j) = (i + 1..len).find(|&idx| !matches!(thunks[idx], Thunk::Nop))
                 && let Thunk::DequantGroupedMatMulGguf {
