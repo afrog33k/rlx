@@ -391,6 +391,31 @@ fn scalar_f32_constant(graph: &Graph, id: NodeId) -> Option<f32> {
     None
 }
 
+fn scalar_two_f32(graph: &Graph, id: NodeId) -> bool {
+    if let Some(v) = scalar_f32_constant(graph, id) {
+        return (v - 2.0).abs() <= 1e-5;
+    }
+    let n = graph.node(id);
+    matches!(&n.op, Op::Param { name } if name.ends_with(".two"))
+        && n.shape.dtype() == DType::F32
+        && n.shape.num_elements() == Some(1)
+}
+
+fn scalar_inv_hc_f32(graph: &Graph, id: NodeId, hc: usize) -> Option<f32> {
+    if let Some(v) = scalar_f32_constant(graph, id) {
+        return Some(v);
+    }
+    let n = graph.node(id);
+    if let Op::Param { name } = &n.op
+        && name.ends_with(".inv_hc")
+        && n.shape.dtype() == DType::F32
+        && n.shape.num_elements() == Some(1)
+    {
+        return Some(1.0 / hc as f32);
+    }
+    None
+}
+
 fn strip_reshapes(graph: &Graph, mut id: NodeId, visited: &mut Vec<NodeId>) -> NodeId {
     while let Op::Reshape { .. } = &graph.node(id).op {
         visited.push(id);
@@ -978,6 +1003,7 @@ fn match_silu_epilogue(
     graph: &Graph,
     outputs_set: &HashSet<NodeId>,
     raw: NodeId,
+    hc: usize,
 ) -> Option<(NodeId, f32, NodeId)> {
     let users = graph.users(raw);
     if users.len() != 1 || outputs_set.contains(&raw) {
@@ -989,9 +1015,9 @@ fn match_silu_epilogue(
     };
     let (ma, mb) = (graph.node(mul_s).inputs[0], graph.node(mul_s).inputs[1]);
     let sv = if ma == raw {
-        scalar_f32_constant(graph, mb)?
+        scalar_inv_hc_f32(graph, mb, hc)?
     } else {
-        scalar_f32_constant(graph, ma)?
+        scalar_inv_hc_f32(graph, ma, hc)?
     };
     if sv == 0.0 || graph.users(mul_s).len() != 1 || outputs_set.contains(&mul_s) {
         return None;
@@ -1117,7 +1143,7 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
         } else {
             continue;
         };
-        if scalar_f32_constant(graph, two_id).is_none_or(|v| (v - 2.0).abs() > 1e-5) {
+        if !scalar_two_f32(graph, two_id) {
             continue;
         }
         internal.push(inject_2sig);
@@ -1131,9 +1157,9 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
             graph.node(scaled_inj).inputs[0],
             graph.node(scaled_inj).inputs[1],
         );
-        let (inject_raw, inv_hc) = if let Some(v) = scalar_f32_constant(graph, sb) {
+        let (inject_raw, inv_hc) = if let Some(v) = scalar_inv_hc_f32(graph, sb, 4) {
             (sa, v)
-        } else if let Some(v) = scalar_f32_constant(graph, sa) {
+        } else if let Some(v) = scalar_inv_hc_f32(graph, sa, 4) {
             (sb, v)
         } else {
             continue;
@@ -1199,10 +1225,10 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
         if q8_projs.is_empty() || q8_projs.len() > 2 {
             continue;
         }
-        let silu0 = match_silu_epilogue(graph, &outputs_set, q8_projs[0].0);
+        let silu0 = match_silu_epilogue(graph, &outputs_set, q8_projs[0].0, 4);
         let silu1 = q8_projs
             .get(1)
-            .and_then(|p| match_silu_epilogue(graph, &outputs_set, p.0));
+            .and_then(|p| match_silu_epilogue(graph, &outputs_set, p.0, 4));
         if silu0.is_none() && silu1.is_some() {
             q8_projs.swap(0, 1);
         }
@@ -1219,7 +1245,7 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
         // Check optional `silu(out0 * silu_scale0)` epilogue (`emit_hc_mix_with`).
         let mut out0 = out0_raw;
         let mut silu_scale0 = 0.0f32;
-        if let Some((silu_n, sv, mul_s)) = match_silu_epilogue(graph, &outputs_set, out0_raw) {
+        if let Some((silu_n, sv, mul_s)) = match_silu_epilogue(graph, &outputs_set, out0_raw, 4) {
             internal.push(out0_raw);
             internal.push(mul_s);
             out0 = silu_n;
@@ -2353,5 +2379,139 @@ mod tests {
                 matches!(&n.op, Op::Custom { name, .. } if name == OP_METAL_HC_COMBINE_RMS_NORM_MIX)
             }));
         }
+    }
+
+    #[test]
+    fn hc_combine_rms_norm_mix_pure_ir_match_m8_param_scalars() {
+        let f = DType::F32;
+        let m = 8usize;
+        let mut g = Graph::new("hc_combine_mix_m8_param_scalars");
+        let res = g.input("res", Shape::new(&[1, m, 4, 2048], f));
+        let y = g.input("y", Shape::new(&[1, m, 2048], f));
+        let inj_raw = g.input("inj_raw", Shape::new(&[m, 4], f));
+        let gamma = g.param("gamma", Shape::new(&[8192], f));
+        let ones = g.param("ones", Shape::new(&[2048], f));
+        let zeros = g.param("zeros", Shape::new(&[2048], f));
+        let w0 = g.param("w0", Shape::new(&[1024], DType::U8));
+        let w1 = g.param("w1", Shape::new(&[512], DType::U8));
+        let attn_inv_hc = g.param("blk.0.hc_attn.inv_hc", Shape::new(&[1], f));
+        let attn_two = g.param("blk.0.hc_attn.two", Shape::new(&[1], f));
+        let ffn_inv_hc = g.param("blk.0.hc_ffn.inv_hc", Shape::new(&[1], f));
+
+        let inj_s = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![inj_raw, attn_inv_hc],
+            Shape::new(&[m, 4], f),
+        );
+        let inj_sig = g.add_node(
+            Op::Activation(Activation::Sigmoid),
+            vec![inj_s],
+            Shape::new(&[m, 4], f),
+        );
+        let inj = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![inj_sig, attn_two],
+            Shape::new(&[m, 4], f),
+        );
+        let w4 = g.add_node(
+            Op::Reshape {
+                new_shape: vec![1, m as i64, 4, 1],
+            },
+            vec![inj],
+            Shape::new(&[1, m, 4, 1], f),
+        );
+        let y4 = g.add_node(
+            Op::Reshape {
+                new_shape: vec![1, m as i64, 1, 2048],
+            },
+            vec![y],
+            Shape::new(&[1, m, 1, 2048], f),
+        );
+        let placed = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![y4, w4],
+            Shape::new(&[1, m, 4, 2048], f),
+        );
+        let comb = g.add_node(
+            Op::Binary(BinaryOp::Add),
+            vec![res, placed],
+            Shape::new(&[1, m, 4, 2048], f),
+        );
+        let flat = g.add_node(
+            Op::Reshape {
+                new_shape: vec![m as i64, 4, 2048],
+            },
+            vec![comb],
+            Shape::new(&[m, 4, 2048], f),
+        );
+        let normed = g.add_node(
+            Op::RmsNorm {
+                axis: -1,
+                eps: 1e-6,
+            },
+            vec![flat, ones, zeros],
+            Shape::new(&[m, 4, 2048], f),
+        );
+        let g2 = g.add_node(
+            Op::Reshape {
+                new_shape: vec![4, 2048],
+            },
+            vec![gamma],
+            Shape::new(&[4, 2048], f),
+        );
+        let scaled = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![normed, g2],
+            Shape::new(&[m, 4, 2048], f),
+        );
+        let norm_out = g.add_node(
+            Op::Reshape {
+                new_shape: vec![m as i64, 8192],
+            },
+            vec![scaled],
+            Shape::new(&[m, 8192], f),
+        );
+        let out0_raw = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ8_0,
+            },
+            vec![norm_out, w0],
+            Shape::new(&[m, 256], f),
+        );
+        let out0_s = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![out0_raw, ffn_inv_hc],
+            Shape::new(&[m, 256], f),
+        );
+        let out0 = g.add_node(
+            Op::Activation(Activation::Silu),
+            vec![out0_s],
+            Shape::new(&[m, 256], f),
+        );
+        let out1 = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ8_0,
+            },
+            vec![norm_out, w1],
+            Shape::new(&[m, 4], f),
+        );
+        g.set_outputs(vec![comb, norm_out, out0, out1]);
+
+        let matched = pure_ir_match_hc_combine_rms_norm_mix(&g);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].spec.m, 8);
+        assert_eq!(matched[0].spec.n0, 256);
+        assert_eq!(matched[0].spec.n1, 4);
+        assert!((matched[0].spec.inv_hc - 0.25).abs() < 1e-6);
+        assert!((matched[0].spec.silu_scale0 - 0.25).abs() < 1e-6);
+
+        let lowered = lower_qwen4_pure_ir(g);
+        assert!(lowered.nodes().iter().any(|n| {
+            matches!(&n.op, Op::Custom { name, .. } if name == OP_METAL_HC_COMBINE_RMS_NORM_MIX)
+        }));
+        assert!(!lowered
+            .nodes()
+            .iter()
+            .any(|n| matches!(&n.op, Op::RmsNorm { .. } | Op::DequantMatMul { .. })));
     }
 }

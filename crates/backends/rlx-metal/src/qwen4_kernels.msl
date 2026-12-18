@@ -794,19 +794,25 @@ kernel void qwen4_hc_mix_q8_0_m8(
         const float4 w1 = float4(float(q1.x), float(q1.y), float(q1.z), float(q1.w));
 
         const ulong e_off = ulong(blk) * 32ul + ulong(grp) * 8ul;
-        for (uint r = 0u; r < args.m; ++r) {
-            device const float* xp = arena + args.norm_out_off + ulong(r) * 8192ul + e_off;
-            const float4 x0 = *(device const float4*)(xp);
-            const float4 x1 = *(device const float4*)(xp + 4u);
-            acc[r] = fma(d_scale, dot(x0, w0) + dot(x1, w1), acc[r]);
+        #pragma unroll
+        for (uint r = 0u; r < 8u; ++r) {
+            if (r < args.m) {
+                device const float* xp = arena + args.norm_out_off + ulong(r) * 8192ul + e_off;
+                const float4 x0 = *(device const float4*)(xp);
+                const float4 x1 = *(device const float4*)(xp + 4u);
+                acc[r] = fma(d_scale, dot(x0, w0) + dot(x1, w1), acc[r]);
+            }
         }
     }
 
     threadgroup float red[4][8];
-    for (uint r = 0u; r < args.m; ++r) {
-        const float s = simd_sum(acc[r]);
-        if (ln == 0u) {
-            red[sg][r] = s;
+    #pragma unroll
+    for (uint r = 0u; r < 8u; ++r) {
+        if (r < args.m) {
+            const float s = simd_sum(acc[r]);
+            if (ln == 0u) {
+                red[sg][r] = s;
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

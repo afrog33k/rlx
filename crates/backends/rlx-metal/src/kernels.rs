@@ -12141,30 +12141,19 @@ kernel void gated_delta_net_sg(
 
     threadgroup float tg_sk[GDN_SG_NSG][32];
     threadgroup float tg_y[GDN_SG_NSG][32];
-    threadgroup float tg_k[2][128];
-    threadgroup float tg_q[2][128];
-    const uint tid = ty * 32u + tx;
-    const uint hs_n = h * n;
-    if (s > 0u) {
-        const uint qkv_step0 = bi * s * hs_n + hi * n;
-        tg_k[0][tid] = arena[k_off + qkv_step0 + tid];
-        tg_q[0][tid] = arena[q_off + qkv_step0 + tid];
-    }
     float ls[32];
     #pragma unroll
     for (uint j = 0u; j < 32u; ++j) {
         const uint is = is_base + j;
         ls[j] = (use_carry != 0u) ? s_mat[(ulong)is * n + col] : 0.0f;
     }
-    if (s > 0u) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
 
+    const uint hs_n = h * n;
     for (uint ti = 0u; ti < s; ++ti) {
-        const uint cur = ti & 1u;
-        const uint nxt = cur ^ 1u;
         const uint qkv_step = bi * s * hs_n + ti * hs_n + hi * n;
         const uint gb_step  = bi * s * h + ti * h + hi;
+        device const float* q_ptr = arena + q_off + qkv_step;
+        device const float* k_ptr = arena + k_off + qkv_step;
         device const float* v_ptr = arena + v_off + qkv_step;
         const float g_exp = (gate_per_channel == 0u) ? exp(arena[g_off + gb_step]) : 0.0f;
         const float beta_t = arena[beta_off + gb_step];
@@ -12175,7 +12164,7 @@ kernel void gated_delta_net_sg(
             const uint is = is_base + j;
             const float a = (gate_per_channel != 0u) ? exp(arena[g_off + qkv_step + is]) : g_exp;
             ls[j] *= a;
-            s_k += ls[j] * tg_k[cur][is];
+            s_k += ls[j] * k_ptr[is];
         }
         tg_sk[ty][tx] = s_k;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -12187,13 +12176,8 @@ kernel void gated_delta_net_sg(
         #pragma unroll
         for (uint j = 0u; j < 32u; ++j) {
             const uint is = is_base + j;
-            ls[j] += tg_k[cur][is] * d;
-            y += ls[j] * tg_q[cur][is];
-        }
-        if (ti + 1u < s) {
-            const uint next_qkv_step = qkv_step + hs_n;
-            tg_k[nxt][tid] = arena[k_off + next_qkv_step + tid];
-            tg_q[nxt][tid] = arena[q_off + next_qkv_step + tid];
+            ls[j] += k_ptr[is] * d;
+            y += ls[j] * q_ptr[is];
         }
         tg_y[ty][tx] = y;
         threadgroup_barrier(mem_flags::mem_threadgroup);
