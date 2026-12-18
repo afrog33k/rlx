@@ -1953,6 +1953,9 @@ struct Q8MultiSkItem {
     _pad: u32,
 }
 
+const _: () = assert!(16 + 4 * std::mem::size_of::<Q8MultiSkItem>() <= 216);
+const _: () = assert!(216 + std::mem::size_of::<u32>() <= CONSTANTS_BYTES_PER_CMD);
+
 pub(crate) fn q8_col_enabled() -> bool {
     !crate::runtime_config().dequant_gpu_disable
         && !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_DISABLE")
@@ -2155,7 +2158,7 @@ fn encode_q8_multi_into_icb(
         let sk = q8_col_sk(run.k_dim, total_n);
         let intra = q8_col_intra();
         let fp16_bt = q8_col_fp16();
-        if sk > 1 && (total_n as u64 * sk as u64) <= 524_288
+        if sk > 1 && run.items.len() <= 4 && (total_n as u64 * sk as u64) <= 524_288
             && let Ok(scr) = kk.q8_split_scratch()
         {
             let mut sk_items: Vec<Q8MultiSkItem> = Vec::with_capacity(run.items.len());
@@ -2302,8 +2305,8 @@ fn encode_q8_multi_into_icb(
             scr_acc += (sk as u64) * (run.m as u64) * (n_dim as u64);
             total_n += n_dim;
         }
-        // Scratch is 2 MiB = 524,288 floats.
-        if tg_acc > 0 && scr_acc <= 524_288 && sk_items.len() <= 5 {
+        // Scratch is 2 MiB = 524,288 floats; constants slice holds `x_off`(8)+`k`(4)+`count`(4)+`items` before `m_dim` at +216 (`<= 4` items = 208 B).
+        if tg_acc > 0 && scr_acc <= 524_288 && sk_items.len() <= 4 {
             if let Ok(scr) = kk.q8_split_scratch() {
                 let cb1 = cb_off + CONSTANTS_BYTES_PER_CMD;
                 unsafe {

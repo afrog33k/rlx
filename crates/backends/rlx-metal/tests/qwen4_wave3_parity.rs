@@ -1866,6 +1866,49 @@ fn q8_sk_concurrent_siblings_m8_icb_parity() {
             );
         }
     }
+
+    // Regression: 4-sibling (split-K multi) and 5-sibling (overflows cb_off+216 -> falls back cleanly)
+    // Q8_0 multi runs under RLX_Q8_MULTI=1 + RLX_Q8_SK=1 + RLX_USE_ICB=1.
+    let _multi = rlx_ir::env::scoped("RLX_Q8_MULTI", "1");
+    let _icb1 = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+    for n_sibs in [4usize, 5usize] {
+        let n_s = 256usize;
+        let mut params: Vec<Vec<u8>> = Vec::with_capacity(n_sibs);
+        let mut g5 = Graph::new(&format!("q8_multi_sk_m8_x{n_sibs}"));
+        let xn5 = g5.input("x", Shape::new(&[m, k], DType::F32));
+        let x_act5 = g5.add_node(Op::Activation(Activation::Silu), vec![xn5], Shape::new(&[m, k], DType::F32));
+        let mut outs5 = Vec::with_capacity(n_sibs);
+        for si in 0..n_sibs {
+            let w_row: Vec<f32> = (0..n_s * k)
+                .map(|i| ((i as f32 + si as f32 * 13.0) * 0.011).sin() * 0.35)
+                .collect();
+            let p = rlx_gguf::quantize(&w_row, rlx_gguf::GgmlType::Q8_0).expect("quantize multi");
+            let wn = g5.param(&format!("w{si}"), Shape::new(&[p.len()], DType::U8));
+            params.push(p);
+            outs5.push(g5.add_node(
+                Op::DequantMatMul { scheme: QuantScheme::GgufQ8_0 },
+                vec![x_act5, wn],
+                Shape::new(&[m, n_s], DType::F32),
+            ));
+        }
+        g5.set_outputs(outs5);
+
+        let mut c_cpu5 = Session::new(Device::Cpu).compile(g5.clone());
+        let mut c_met5 = Session::new(Device::Metal).compile(g5);
+        for (si, p) in params.iter().enumerate() {
+            let name = format!("w{si}");
+            c_cpu5.set_param_typed(&name, p, DType::U8);
+            c_met5.set_param_typed(&name, p, DType::U8);
+        }
+        let cpu5 = c_cpu5.run(&[("x", x.as_slice())]);
+        let met5 = c_met5.run(&[("x", x.as_slice())]);
+        for si in 0..n_sibs {
+            let peak = cpu5[si].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let tol = 5e-3 * (1.0 + peak);
+            let diff = cpu5[si].iter().zip(&met5[si]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(diff <= tol, "q8_multi_sk n_sibs={n_sibs} sibling={si}: diff={diff} > tol={tol}");
+        }
+    }
 }
 
 #[test]
