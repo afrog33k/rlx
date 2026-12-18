@@ -3466,10 +3466,10 @@ pub(crate) fn encode_sdpa(
             enc.dispatch_thread_groups(grid, tg);
         } else if use_prefill_fa2 {
             // 32 query rows (4 simdgroups x 8) per threadgroup; FA3 at 64
-            // rows uses 8 simdgroups; head_dim=256 uses 16 query rows (2x2 warp split, 128 threads).
+            // rows uses 8 simdgroups; head_dim=256 uses 8 query rows (4-way d split, 128 threads).
             if head_dim == 256 {
                 let grid = crate::mtl::MTLSize {
-                    width: seq.div_ceil(16) as u64,
+                    width: seq.div_ceil(8) as u64,
                     height: heads as u64,
                     depth: batch as u64,
                 };
@@ -4286,22 +4286,30 @@ pub(crate) fn encode_gated_residual(
     dt: crate::thunk::HalfFlag,
 ) {
     use crate::thunk::HalfFlag;
-    let pipeline = match dt {
-        HalfFlag::F16 => &k.gated_residual_h,
-        HalfFlag::F32 => &k.gated_residual,
+    let use_vec4 = matches!(dt, HalfFlag::F32)
+        && h % 4 == 0
+        && ((x | y | gate | out) & 15) == 0;
+    let pipeline = if use_vec4 {
+        &k.gated_residual_vec4
+    } else {
+        match dt {
+            HalfFlag::F16 => &k.gated_residual_h,
+            HalfFlag::F32 => &k.gated_residual,
+        }
     };
+    let h_arg = if use_vec4 { h / 4 } else { h };
     enc.set_compute_pipeline_state(pipeline);
     enc.set_buffer(0, Some(buffer), x as u64);
     enc.set_buffer(1, Some(buffer), y as u64);
     enc.set_buffer(2, Some(buffer), gate as u64);
     enc.set_buffer(3, Some(buffer), out as u64);
-    enc.set_bytes(4, 4, &h as *const u32 as *const _);
+    enc.set_bytes(4, 4, &h_arg as *const u32 as *const _);
     enc.set_bytes(
         5,
         (lead_pack.len() * std::mem::size_of::<u32>()) as u64,
         lead_pack.as_ptr() as *const _,
     );
-    let n = rows.saturating_mul(h);
+    let n = rows.saturating_mul(h_arg);
     let tg_w = pipeline.thread_execution_width().min(n as u64).max(1);
     enc.dispatch_threads(
         crate::mtl::MTLSize {
@@ -6414,6 +6422,48 @@ pub(crate) fn encode_steel_mm_wb(
     );
 }
 
+pub fn dense_swz64x32() -> bool {
+    rlx_ir::env::var("RLX_METAL_DENSE_SWZ").as_deref() != Some("0")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_swz64x32_mm_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    pipeline: &crate::mtl::ComputePipelineState,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    enc.set_compute_pipeline_state(pipeline);
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_buffer(7, Some(w_buffer), 0);
+    let x_u = x as u64;
+    enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
+    let w_u = w_q as u64;
+    enc.set_bytes(2, 8, &w_u as *const u64 as *const _);
+    let d_u = dst as u64;
+    enc.set_bytes(3, 8, &d_u as *const u64 as *const _);
+    let m_u = m_dim as u32;
+    enc.set_bytes(4, 4, &m_u as *const u32 as *const _);
+    let k_u = k_dim as u32;
+    enc.set_bytes(5, 4, &k_u as *const u32 as *const _);
+    let n_u = n_dim as u32;
+    enc.set_bytes(6, 4, &n_u as *const u32 as *const _);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (m_dim as u64).div_ceil(32),
+            height: (n_dim as u64).div_ceil(64),
+            depth: 1,
+        },
+        crate::mtl::MTLSize { width: 128, height: 1, depth: 1 },
+    );
+}
+
 /// `q8_0_mm_steel_f16` / `nvfp4_mm_steel_f16` launchers.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_q8_0_mm_steel_f16_wb(
@@ -6476,6 +6526,21 @@ pub(crate) fn encode_q8_0_mm_steel_f16_wb(
             crate::mtl::MTLSize { width: 256u64.min(n_dim as u64).max(1), height: 1, depth: 1 },
         );
         enc.memory_barrier_buffers();
+        return;
+    }
+    if dense_swz64x32() && m_dim >= 32 && n_dim >= 64 {
+        encode_swz64x32_mm_wb(
+            enc,
+            &k.q8_0_mm_swz64x32_f16,
+            buffer,
+            w_buffer,
+            x,
+            w_q,
+            dst,
+            m_dim,
+            k_dim,
+            n_dim,
+        );
         return;
     }
     encode_steel_mm_wb(
@@ -9300,6 +9365,10 @@ pub fn moe_grouped_bk32() -> bool {
     rlx_ir::env::var("RLX_METAL_MOE_GROUPED_BK32").as_deref() != Some("0")
 }
 
+pub fn moe_swz64x32() -> bool {
+    rlx_ir::env::var("RLX_METAL_MOE_SWZ").as_deref() != Some("0")
+}
+
 /// Word offsets into the persistent route buffer, and its total length:
 /// `counts[E+1] ‖ offsets[E+2] ‖ cursors[E+1] ‖ sorted_rows[ROWS] ‖ tile32_map`.
 pub(crate) fn moe_route_layout() -> ([u32; 4], usize) {
@@ -10018,6 +10087,7 @@ pub(crate) fn encode_moe_gate_up_swiglu_steel(
         "encode_moe_gate_up_swiglu_steel supports IQ4_XS only"
     );
     let use_bm16 = moe_prefill_bm16();
+    let use_swz = !use_bm16 && moe_swz64x32();
     let route = moe_route_buffer().expect("grouped MoE gate+up steel: route buffer");
     let ([_, offsets_at, _, sorted_at], _) = moe_route_layout();
     let tile_at = moe_route_tile32_at();
@@ -10029,6 +10099,8 @@ pub(crate) fn encode_moe_gate_up_swiglu_steel(
         &k.iq4_xs_gate_up_swiglu_grouped_steel_bm16_bk32_f16
     } else if use_bm16 {
         &k.iq4_xs_gate_up_swiglu_grouped_steel_bm16_f16
+    } else if use_swz {
+        &k.iq4_xs_gate_up_swiglu_grouped_swz64x32_f16
     } else {
         &k.iq4_xs_gate_up_swiglu_grouped_steel_bm32_f16
     };
@@ -10092,7 +10164,8 @@ pub(crate) fn encode_moe_grouped_steel(
     use rlx_ir::quant::QuantScheme as Q;
     let use_bm16 = bm16 && matches!(scheme, Q::GgufIQ4XS | Q::GgufQ4K) && moe_prefill_bm16();
     let use_bm16_bk32 = use_bm16 && moe_grouped_bk32();
-    let use_bm32_bk64 = !use_bm16 && matches!(scheme, Q::GgufIQ4XS | Q::GgufQ4K) && moe_coalesced_bk64();
+    let use_swz = !use_bm16 && matches!(scheme, Q::GgufIQ4XS | Q::GgufQ4K) && moe_swz64x32();
+    let use_bm32_bk64 = !use_bm16 && !use_swz && matches!(scheme, Q::GgufIQ4XS | Q::GgufQ4K) && moe_coalesced_bk64();
     let route = moe_route_buffer().expect("grouped MoE steel: route buffer");
     let ([_, offsets_at, cursors_at, sorted_at], _) = moe_route_layout();
     let tile32_at = moe_route_tile32_at();
@@ -10103,17 +10176,19 @@ pub(crate) fn encode_moe_grouped_steel(
     let block_bytes = scheme.gguf_block_bytes() as usize;
     let slab = ((k_dim * n) / block_elems * block_bytes) as u64;
     let (s_buf, s_off) = scale.unwrap_or((buffer, 0));
-    let pipe = match (scheme, use_bm16, use_bm16_bk32, use_bm32_bk64) {
-        (Q::GgufQ8_0, _, _, _) => &k.q8_0_mm_grouped_steel_f16,
-        (Q::GgufNVFP4, _, _, _) => &k.nvfp4_mm_grouped_steel_f16,
-        (Q::GgufIQ4XS, true, true, _) => &k.iq4_xs_mm_grouped_steel_bm16_bk32_f16,
-        (Q::GgufIQ4XS, true, false, _) => &k.iq4_xs_mm_grouped_steel_bm16_f16,
-        (Q::GgufIQ4XS, false, _, true) => &k.iq4_xs_mm_grouped_steel_bm32_bk64_f16,
-        (Q::GgufIQ4XS, false, _, false) => &k.iq4_xs_mm_grouped_steel_f16,
-        (Q::GgufQ4K, true, true, _) => &k.q4k_mm_grouped_steel_bm16_bk32_f16,
-        (Q::GgufQ4K, true, false, _) => &k.q4k_mm_grouped_steel_bm16_f16,
-        (Q::GgufQ4K, false, _, true) => &k.q4k_mm_grouped_steel_bm32_bk64_f16,
-        (Q::GgufQ4K, false, _, false) => &k.q4k_mm_grouped_steel_f16,
+    let pipe = match (scheme, use_bm16, use_bm16_bk32, use_swz, use_bm32_bk64) {
+        (Q::GgufQ8_0, _, _, _, _) => &k.q8_0_mm_grouped_steel_f16,
+        (Q::GgufNVFP4, _, _, _, _) => &k.nvfp4_mm_grouped_steel_f16,
+        (Q::GgufIQ4XS, true, true, _, _) => &k.iq4_xs_mm_grouped_steel_bm16_bk32_f16,
+        (Q::GgufIQ4XS, true, false, _, _) => &k.iq4_xs_mm_grouped_steel_bm16_f16,
+        (Q::GgufIQ4XS, false, _, true, _) => &k.iq4_xs_mm_grouped_swz64x32_f16,
+        (Q::GgufIQ4XS, false, _, false, true) => &k.iq4_xs_mm_grouped_steel_bm32_bk64_f16,
+        (Q::GgufIQ4XS, false, _, false, false) => &k.iq4_xs_mm_grouped_steel_f16,
+        (Q::GgufQ4K, true, true, _, _) => &k.q4k_mm_grouped_steel_bm16_bk32_f16,
+        (Q::GgufQ4K, true, false, _, _) => &k.q4k_mm_grouped_steel_bm16_f16,
+        (Q::GgufQ4K, false, _, true, _) => &k.q4k_mm_grouped_swz64x32_f16,
+        (Q::GgufQ4K, false, _, false, true) => &k.q4k_mm_grouped_steel_bm32_bk64_f16,
+        (Q::GgufQ4K, false, _, false, false) => &k.q4k_mm_grouped_steel_f16,
         _ => unreachable!("grouped MoE steel scheme guard"),
     };
     let set32 = |i: u64, v: usize| {
@@ -16898,6 +16973,146 @@ mod moe_route_tests {
         for _ in 0..3 { run_fa2(); }
         let fa2_ms = t1.elapsed().as_secs_f64() * 1000.0 / 3.0;
         eprintln!("[wave13b-pillar4] SDPA seq=512 kv=1536 h=16 kv_h=2 d=256: hd256={hd256_ms:.3} ms vs fa2_bk32={fa2_ms:.3} ms ({:.2}x)", hd256_ms / fa2_ms);
+
+        // Wave 13D Pillar 3: mask_kind == 3 (additive 4D mask with dead tiles & finite biases) parity + bench
+        {
+            let m_seq = 19usize;
+            let m_kv = 35usize;
+            let m_h = 4usize;
+            let m_kvh = 2usize;
+            let m_d = 256usize;
+            let qv: Vec<f32> = (0..m_seq * m_h * m_d).map(|i| (((i * 17 + 3) % 31) as f32 - 15.0) * 0.04).collect();
+            let kv: Vec<f32> = (0..m_kv * m_kvh * m_d).map(|i| (((i * 13 + 5) % 29) as f32 - 14.0) * 0.04).collect();
+            let vv: Vec<f32> = (0..m_kv * m_kvh * m_d).map(|i| (((i * 19 + 7) % 37) as f32 - 18.0) * 0.04).collect();
+            let mut mv = vec![-1e9f32; m_h * m_seq * m_kv];
+            for hi in 0..m_h {
+                for qi in 0..m_seq {
+                    // Keep sparse active windows so some BK=16 tiles are completely dead and others mixed.
+                    for ki in 0..m_kv {
+                        if ki <= (m_kv - m_seq + qi) && (ki >= 16 || qi >= 8) {
+                            mv[(hi * m_seq + qi) * m_kv + ki] = (((hi * 7 + qi * 3 + ki * 5) % 11) as f32 - 5.0) * 0.12;
+                        }
+                    }
+                    // Ensure at least the last key is live so softmax never divides by zero
+                    mv[(hi * m_seq + qi) * m_kv + (m_kv - m_seq + qi)] = -0.15;
+                }
+            }
+            let mut moff = 0usize;
+            let mut malloc = |bytes: usize| { let at = moff; moff = align256(moff + bytes); at };
+            let mq_off = malloc(qv.len() * 4);
+            let mk_off = malloc(kv.len() * 4);
+            let mv_off = malloc(vv.len() * 4);
+            let mm_off = malloc(mv.len() * 4);
+            let mo_off = malloc(qv.len() * 4);
+            let mbuf = dev.device.new_buffer(moff as u64, MTLResourceOptions::StorageModeShared);
+            unsafe {
+                let p = mbuf.contents() as *mut u8;
+                std::ptr::copy_nonoverlapping(qv.as_ptr(), p.add(mq_off) as *mut f32, qv.len());
+                std::ptr::copy_nonoverlapping(kv.as_ptr(), p.add(mk_off) as *mut f32, kv.len());
+                std::ptr::copy_nonoverlapping(vv.as_ptr(), p.add(mv_off) as *mut f32, vv.len());
+                std::ptr::copy_nonoverlapping(mv.as_ptr(), p.add(mm_off) as *mut f32, mv.len());
+            }
+            let _g_fa2 = rlx_ir::env::scoped("RLX_METAL_SDPA_PREFILL_FA2", "1");
+            let cb = dev.queue.new_command_buffer();
+            let enc = cb.compute_command_encoder_with_dispatch_type(crate::mtl::MTLDispatchType::Serial);
+            encode_sdpa(
+                enc, kk, &mbuf, mq_off, mk_off, mv_off, mm_off, mo_off,
+                1, m_seq as u32, m_h as u32, m_kvh as u32, m_d as u32, m_d as u32,
+                crate::thunk::HalfFlag::F32, m_seq as u32, 3, 0, m_kv as u32, m_kv as u32, 0, 0.0, 0.0, false,
+            );
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            assert!(cb.error_string().is_none(), "fa2 mask3 cb: {:?}", cb.error_string());
+            let got = unsafe { std::slice::from_raw_parts((mbuf.contents() as *const u8).add(mo_off) as *const f32, qv.len()) };
+            let scale = 1.0f32 / (m_d as f32).sqrt();
+            let mut max_err = 0.0f32;
+            let mut peak = 0.0f32;
+            let gqa = m_h / m_kvh;
+            for qi in 0..m_seq {
+                for hi in 0..m_h {
+                    let kvh = hi / gqa;
+                    let mut scores = vec![0.0f32; m_kv];
+                    let mut mx = f32::NEG_INFINITY;
+                    for ki in 0..m_kv {
+                        let mb = mv[(hi * m_seq + qi) * m_kv + ki];
+                        if mb <= -1e8f32 {
+                            scores[ki] = f32::NEG_INFINITY;
+                        } else {
+                            let mut dot = 0.0f32;
+                            for j in 0..m_d {
+                                dot += qv[(qi * m_h + hi) * m_d + j] * kv[(ki * m_kvh + kvh) * m_d + j];
+                            }
+                            let s = dot * scale + mb;
+                            scores[ki] = s;
+                            mx = mx.max(s);
+                        }
+                    }
+                    let mut sum = 0.0f32;
+                    for ki in 0..m_kv {
+                        if scores[ki].is_finite() {
+                            scores[ki] = (scores[ki] - mx).exp();
+                            sum += scores[ki];
+                        } else {
+                            scores[ki] = 0.0;
+                        }
+                    }
+                    for j in 0..m_d {
+                        let mut acc = 0.0f32;
+                        for ki in 0..m_kv {
+                            acc += (scores[ki] / sum) * vv[(ki * m_kvh + kvh) * m_d + j];
+                        }
+                        let g = got[(qi * m_h + hi) * m_d + j];
+                        max_err = max_err.max((g - acc).abs());
+                        peak = peak.max(acc.abs());
+                    }
+                }
+            }
+            assert!(max_err <= 5e-3 * (1.0 + peak), "fa2 d256 mask3 max_err={max_err} peak={peak}");
+
+            // mask_kind == 3 causal-block bench at seq=512, kv=1536, h=16, kv_h=2, d=256
+            let mut m_big = vec![-1e9f32; heads * seq * kv_seq];
+            for hi in 0..heads {
+                for qi in 0..seq {
+                    let lim = kv_seq - seq + qi;
+                    for ki in 0..=lim {
+                        m_big[(hi * seq + qi) * kv_seq + ki] = 0.0f32;
+                    }
+                }
+            }
+            let mut boff = 0usize;
+            let mut balloc = |bytes: usize| { let at = boff; boff = align256(boff + bytes); at };
+            let bq_off = balloc(seq * heads * d * 4);
+            let bk_off = balloc(kv_seq * kv_heads * d * 4);
+            let bv_off = balloc(kv_seq * kv_heads * d * 4);
+            let bm_off = balloc(m_big.len() * 4);
+            let bo_off = balloc(seq * heads * d * 4);
+            let bbuf = dev.device.new_buffer(boff as u64, MTLResourceOptions::StorageModeShared);
+            unsafe {
+                std::ptr::copy_nonoverlapping(m_big.as_ptr(), (bbuf.contents() as *mut u8).add(bm_off) as *mut f32, m_big.len());
+            }
+            let run_m3 = |fa2_v: &str| {
+                let _g = rlx_ir::env::scoped("RLX_METAL_SDPA_PREFILL_FA2", fa2_v);
+                let cb = dev.queue.new_command_buffer();
+                let enc = cb.compute_command_encoder_with_dispatch_type(crate::mtl::MTLDispatchType::Serial);
+                encode_sdpa(
+                    enc, kk, &bbuf, bq_off, bk_off, bv_off, bm_off, bo_off,
+                    1, seq as u32, heads as u32, kv_heads as u32, d as u32, d as u32,
+                    crate::thunk::HalfFlag::F32, seq as u32, 3, 0, kv_seq as u32, kv_seq as u32, 0, 0.0, 0.0, false,
+                );
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+            };
+            run_m3("0"); run_m3("1");
+            let t0 = std::time::Instant::now();
+            for _ in 0..3 { run_m3("0"); }
+            let m3_hd256_ms = t0.elapsed().as_secs_f64() * 1000.0 / 3.0;
+            let t1 = std::time::Instant::now();
+            for _ in 0..3 { run_m3("1"); }
+            let m3_fa2_ms = t1.elapsed().as_secs_f64() * 1000.0 / 3.0;
+            eprintln!("[wave13d-pillar3] SDPA mask3 seq=512 kv=1536 h=16 kv_h=2 d=256: hd256={m3_hd256_ms:.3} ms vs fa2_bq8={m3_fa2_ms:.3} ms ({:.2}x)", m3_hd256_ms / m3_fa2_ms);
+        }
     }
 
     #[test]
@@ -17074,6 +17289,358 @@ mod moe_route_tests {
                 }
                 assert!(max_err <= 2e-3 * (1.0 + peak), "hc_collapse_prefill {label} m={m} d={d}: max_err={max_err} peak={peak}");
             }
+        }
+    }
+
+    #[test]
+    fn wave13d_pillar1_swz64x32_parity_and_bench() {
+        let Some(dev) = crate::device::metal_device() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let kk = crate::kernels::kernels();
+        let _g_bm16 = rlx_ir::env::scoped("RLX_METAL_MOE_PREFILL_BM16", "0");
+        let _g_swz = rlx_ir::env::scoped("RLX_METAL_MOE_SWZ", "1");
+
+        // 1. Exact parity on standalone IQ4_XS + fused gate_up_swiglu + chained Q4_K down
+        let num_experts = 6usize;
+        let seq = 17usize;
+        let topk = 4usize;
+        let total_rows = seq * topk;
+        let k_dim = 256usize;
+        let inter = 256usize;
+        let n_w2 = 130usize;
+        let x_in: Vec<f32> = (0..seq * k_dim)
+            .map(|i| (((i * 19 + 5) % 41) as f32 - 20.0) * 0.03)
+            .collect();
+        let eidx_u32: Vec<u32> = (0..total_rows)
+            .map(|r| ((r * 7 + r / topk) % num_experts) as u32)
+            .collect();
+        let eidx_f32: Vec<f32> = eidx_u32.iter().map(|&e| e as f32).collect();
+        let scales: Vec<f32> = (0..num_experts).map(|e| 0.5 + 0.1 * e as f32).collect();
+        let wg_raw: Vec<f32> = (0..num_experts * inter * k_dim)
+            .map(|i| (((i * 17 + 3) % 31) as f32 - 15.0) * 0.025)
+            .collect();
+        let wu_raw: Vec<f32> = (0..num_experts * inter * k_dim)
+            .map(|i| (((i * 23 + 11) % 29) as f32 - 14.0) * 0.025)
+            .collect();
+        let w2_raw: Vec<f32> = (0..num_experts * n_w2 * inter)
+            .map(|i| (((i * 13 + 7) % 37) as f32 - 18.0) * 0.02)
+            .collect();
+        let wg_q = rlx_gguf::quantize(&wg_raw, rlx_gguf::GgmlType::IQ4XS).unwrap();
+        let wu_q = rlx_gguf::quantize(&wu_raw, rlx_gguf::GgmlType::IQ4XS).unwrap();
+        let w2_q = rlx_gguf::quantize(&w2_raw, rlx_gguf::GgmlType::Q4K).unwrap();
+        let wg_d = rlx_gguf::iq_dequant::dequant_iq4_xs(&wg_q, wg_raw.len()).unwrap();
+        let wu_d = rlx_gguf::iq_dequant::dequant_iq4_xs(&wu_q, wu_raw.len()).unwrap();
+        let w2_d = rlx_gguf::dequant_q4_k(&w2_q, w2_raw.len()).unwrap();
+
+        let mut off = 0usize;
+        let mut alloc = |bytes: usize| { let at = off; off = align256(off + bytes); at };
+        let x_off = alloc(x_in.len() * 4);
+        let idx_off = alloc(eidx_f32.len() * 4);
+        let sc_off = alloc(scales.len() * 4);
+        let wg_off = alloc(wg_q.len());
+        let wu_off = alloc(wu_q.len());
+        let w2_off = alloc(w2_q.len());
+        let standalone_off = alloc(total_rows * inter * 4);
+        let act_h_off = alloc(total_rows * inter * 2);
+        let dst_off = alloc(total_rows * n_w2 * 4);
+        let buf = dev.device.new_buffer(off as u64, MTLResourceOptions::StorageModeShared);
+        unsafe {
+            let p = buf.contents() as *mut u8;
+            std::ptr::copy_nonoverlapping(x_in.as_ptr(), p.add(x_off) as *mut f32, x_in.len());
+            std::ptr::copy_nonoverlapping(eidx_f32.as_ptr(), p.add(idx_off) as *mut f32, eidx_f32.len());
+            std::ptr::copy_nonoverlapping(scales.as_ptr(), p.add(sc_off) as *mut f32, scales.len());
+            std::ptr::copy_nonoverlapping(wg_q.as_ptr(), p.add(wg_off), wg_q.len());
+            std::ptr::copy_nonoverlapping(wu_q.as_ptr(), p.add(wu_off), wu_q.len());
+            std::ptr::copy_nonoverlapping(w2_q.as_ptr(), p.add(w2_off), w2_q.len());
+        }
+        let cb = dev.queue.new_command_buffer();
+        let enc = cb.compute_command_encoder_with_dispatch_type(crate::mtl::MTLDispatchType::Serial);
+        encode_moe_grouped_steel(enc, kk, &buf, &buf, x_off, wg_off, idx_off, standalone_off, total_rows, k_dim, inter, num_experts, topk, false, false, true, QuantScheme::GgufIQ4XS, None);
+        encode_moe_gate_up_swiglu_steel(enc, kk, &buf, &buf, x_off, wg_off, wu_off, idx_off, act_h_off, total_rows, k_dim, inter, num_experts, topk, true, QuantScheme::GgufIQ4XS);
+        enc.memory_barrier_buffers();
+        encode_moe_grouped_steel(enc, kk, &buf, &buf, act_h_off, w2_off, idx_off, dst_off, total_rows, inter, n_w2, num_experts, 1, true, true, true, QuantScheme::GgufQ4K, Some((&buf, sc_off)));
+        enc.end_encoding();
+        cb.commit();
+        cb.wait_until_completed();
+        assert!(cb.error_string().is_none(), "swz64x32 cb: {:?}", cb.error_string());
+
+        let got_standalone = unsafe { std::slice::from_raw_parts((buf.contents() as *const u8).add(standalone_off) as *const f32, total_rows * inter) };
+        let got_act_h = unsafe { std::slice::from_raw_parts((buf.contents() as *const u8).add(act_h_off) as *const half::f16, total_rows * inter) };
+        let got_dst = unsafe { std::slice::from_raw_parts((buf.contents() as *const u8).add(dst_off) as *const f32, total_rows * n_w2) };
+        let mut max_iq_err = 0.0f32;
+        let mut peak_iq = 0.0f32;
+        let mut max_act_err = 0.0f32;
+        let mut peak_act = 0.0f32;
+        let mut max_dst_err = 0.0f32;
+        let mut peak_dst = 0.0f32;
+        for r in 0..total_rows {
+            let e = eidx_u32[r] as usize;
+            let xr = &x_in[(r / topk) * k_dim..(r / topk + 1) * k_dim];
+            let mut act_ref = vec![0.0f32; inter];
+            for c in 0..inter {
+                let mut g = 0.0f32;
+                let mut u = 0.0f32;
+                for j in 0..k_dim {
+                    g += xr[j] * wg_d[(e * inter + c) * k_dim + j];
+                    u += xr[j] * wu_d[(e * inter + c) * k_dim + j];
+                }
+                let idx = r * inter + c;
+                max_iq_err = max_iq_err.max((got_standalone[idx] - g).abs());
+                peak_iq = peak_iq.max(g.abs());
+                let sw = (g / (1.0f32 + (-g).exp())) * u;
+                act_ref[c] = half::f16::from_f32(sw).to_f32();
+                max_act_err = max_act_err.max((got_act_h[idx].to_f32() - sw).abs());
+                peak_act = peak_act.max(sw.abs());
+            }
+            for c in 0..n_w2 {
+                let mut acc = 0.0f32;
+                for j in 0..inter { acc += act_ref[j] * w2_d[(e * n_w2 + c) * inter + j]; }
+                acc *= scales[e];
+                let idx = r * n_w2 + c;
+                max_dst_err = max_dst_err.max((got_dst[idx] - acc).abs());
+                peak_dst = peak_dst.max(acc.abs());
+            }
+        }
+        assert!(max_iq_err <= 1e-2 * (1.0 + peak_iq), "iq4xs swz64x32 max_err={max_iq_err} peak={peak_iq}");
+        assert!(max_act_err <= 1e-2 * (1.0 + peak_act), "gate+up+swiglu swz64x32 max_err={max_act_err} peak={peak_act}");
+        assert!(max_dst_err <= 1e-2 * (1.0 + peak_dst), "chained q4k swz64x32 max_err={max_dst_err} peak={peak_dst}");
+
+        // 2. Microbench: non-uniform m=4096 e=256 (gate+up+down): 13b(bm32_bk64) vs 13d(swz64x32)
+        let bm = 4096usize;
+        let bne = 256usize;
+        let b_seq = 512usize;
+        let b_topk = 8usize;
+        let bk = 2048usize;
+        let bi = 512usize;
+        let bx = vec![0.1f32; b_seq * bk];
+        let mut bidx = Vec::with_capacity(bm);
+        for e in 0..bne {
+            let cnt = 6 + ((e * 20) / 255);
+            for _ in 0..cnt { if bidx.len() < bm { bidx.push(e as f32); } }
+        }
+        while bidx.len() < bm { bidx.push((bidx.len() % bne) as f32); }
+        let raw_iq_blk = rlx_gguf::quantize(&vec![0.05f32; 256], rlx_gguf::GgmlType::IQ4XS).unwrap();
+        let raw_q4_blk = rlx_gguf::quantize(&vec![0.05f32; 256], rlx_gguf::GgmlType::Q4K).unwrap();
+        let wg_slab = (bk * bi) / 256 * raw_iq_blk.len();
+        let w2_slab = (bi * bk) / 256 * raw_q4_blk.len();
+        let mut boff = 0usize;
+        let mut balloc = |bytes: usize| { let at = boff; boff = align256(boff + bytes); at };
+        let bx_off = balloc(bx.len() * 4);
+        let bidx_off = balloc(bidx.len() * 4);
+        let bwg_off = balloc(bne * wg_slab);
+        let bwu_off = balloc(bne * wg_slab);
+        let bw2_off = balloc(bne * w2_slab);
+        let ba3_off = balloc(bm * bi * 2);
+        let bdst_off = balloc(bm * bk * 4);
+        let bbuf = dev.device.new_buffer(boff as u64, MTLResourceOptions::StorageModeShared);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bx.as_ptr(), (bbuf.contents() as *mut u8).add(bx_off) as *mut f32, bx.len());
+            std::ptr::copy_nonoverlapping(bidx.as_ptr(), (bbuf.contents() as *mut u8).add(bidx_off) as *mut f32, bidx.len());
+            let base_p = bbuf.contents() as *mut u8;
+            for b in 0..(bne * wg_slab / raw_iq_blk.len()) {
+                std::ptr::copy_nonoverlapping(raw_iq_blk.as_ptr(), base_p.add(bwg_off + b * raw_iq_blk.len()), raw_iq_blk.len());
+                std::ptr::copy_nonoverlapping(raw_iq_blk.as_ptr(), base_p.add(bwu_off + b * raw_iq_blk.len()), raw_iq_blk.len());
+            }
+            for b in 0..(bne * w2_slab / raw_q4_blk.len()) {
+                std::ptr::copy_nonoverlapping(raw_q4_blk.as_ptr(), base_p.add(bw2_off + b * raw_q4_blk.len()), raw_q4_blk.len());
+            }
+        }
+        let run_cfg = |swz_v: &str| {
+            let _gs = rlx_ir::env::scoped("RLX_METAL_MOE_SWZ", swz_v);
+            let _gc = rlx_ir::env::scoped("RLX_METAL_MOE_COALESCED_BK64", "1");
+            let cb = dev.queue.new_command_buffer();
+            let enc = cb.compute_command_encoder_with_dispatch_type(crate::mtl::MTLDispatchType::Serial);
+            encode_moe_gate_up_swiglu_steel(enc, kk, &bbuf, &bbuf, bx_off, bwg_off, bwu_off, bidx_off, ba3_off, bm, bk, bi, bne, b_topk, true, QuantScheme::GgufIQ4XS);
+            enc.memory_barrier_buffers();
+            encode_moe_grouped_steel(enc, kk, &bbuf, &bbuf, ba3_off, bw2_off, bidx_off, bdst_off, bm, bi, bk, bne, 1, true, true, false, QuantScheme::GgufQ4K, None);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+        };
+        run_cfg("0");
+        run_cfg("1");
+        let t0 = std::time::Instant::now();
+        for _ in 0..3 { run_cfg("0"); }
+        let ms_13b = t0.elapsed().as_secs_f64() * 1000.0 / 3.0;
+        let t1 = std::time::Instant::now();
+        for _ in 0..3 { run_cfg("1"); }
+        let ms_13d = t1.elapsed().as_secs_f64() * 1000.0 / 3.0;
+        eprintln!("[wave13d-pillar1] non-uniform MoE m=4096 e=256 (gate+up+down): 13b(bm32_bk64)={ms_13b:.3} ms vs 13d(swz64x32)={ms_13d:.3} ms ({:.2}x)", ms_13b / ms_13d);
+    }
+
+    #[test]
+    fn wave13d_pillar2_dense_swz64x32_parity_and_bench() {
+        let Some(dev) = crate::device::metal_device() else {
+            eprintln!("no Metal device; skipping");
+            return;
+        };
+        let kk = crate::kernels::kernels();
+        let Ok(scr) = kk.mps_f16_scratch() else {
+            eprintln!("no mps_f16_scratch; skipping");
+            return;
+        };
+
+        // 1. Exact parity on all 5 quants (aligned 64x512x128 + odd 37x256x70)
+        let quant_cases = [
+            ("q8_0",   rlx_gguf::GgmlType::Q8_0,  &kk.q8_0_mm_swz64x32_f16),
+            ("q4_k",   rlx_gguf::GgmlType::Q4K,   &kk.q4k_mm_swz64x32_f16),
+            ("q5_k",   rlx_gguf::GgmlType::Q5K,   &kk.q5k_mm_swz64x32_f16),
+            ("q6_k",   rlx_gguf::GgmlType::Q6K,   &kk.q6k_mm_swz64x32_f16),
+            ("iq4_xs", rlx_gguf::GgmlType::IQ4XS, &kk.iq4_xs_mm_swz64x32_f16),
+        ];
+        for &(m, k, n) in &[(64usize, 512usize, 128usize), (37, 256, 70)] {
+            let x: Vec<f32> = (0..m * k).map(|i| (((i * 19 + 5) % 41) as f32 - 20.0) * 0.025).collect();
+            let raw_w: Vec<f32> = (0..n * k).map(|i| (((i * 17 + 3) % 37) as f32 - 18.0) * 0.025).collect();
+            for &(qname, ggml_ty, pipe) in &quant_cases {
+                let packed = rlx_gguf::quantize(&raw_w, ggml_ty).unwrap();
+                let deq_w = match ggml_ty {
+                    rlx_gguf::GgmlType::Q8_0  => rlx_gguf::dequant_q8_0(&packed, n * k).unwrap(),
+                    rlx_gguf::GgmlType::Q4K   => rlx_gguf::dequant_q4_k(&packed, n * k).unwrap(),
+                    rlx_gguf::GgmlType::Q5K   => rlx_gguf::dequant_q5_k(&packed, n * k).unwrap(),
+                    rlx_gguf::GgmlType::Q6K   => rlx_gguf::dequant_q6_k(&packed, n * k).unwrap(),
+                    rlx_gguf::GgmlType::IQ4XS => rlx_gguf::iq_dequant::dequant_iq4_xs(&packed, n * k).unwrap(),
+                    _ => unreachable!(),
+                };
+                let mut off = 0usize;
+                let mut alloc = |bytes: usize| { let at = off; off = align256(off + bytes); at };
+                let x_off = alloc(x.len() * 4);
+                let w_off = alloc(packed.len());
+                let dst_off = alloc(m * n * 4);
+                let buf = dev.device.new_buffer(off as u64, MTLResourceOptions::StorageModeShared);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(x.as_ptr(), (buf.contents() as *mut u8).add(x_off) as *mut f32, x.len());
+                    std::ptr::copy_nonoverlapping(packed.as_ptr(), (buf.contents() as *mut u8).add(w_off), packed.len());
+                }
+                let cb = dev.queue.new_command_buffer();
+                let enc = cb.compute_command_encoder_with_dispatch_type(crate::mtl::MTLDispatchType::Serial);
+                encode_swz64x32_mm_wb(enc, pipe, &buf, &buf, x_off, w_off, dst_off, m, k, n);
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+                assert!(cb.error_string().is_none(), "dense swz64x32 {qname} m={m} k={k} n={n}: {:?}", cb.error_string());
+
+                let got = unsafe { std::slice::from_raw_parts((buf.contents() as *const u8).add(dst_off) as *const f32, m * n) };
+                let mut max_err = 0.0f32;
+                let mut peak = 0.0f32;
+                for r in 0..m {
+                    for c in 0..n {
+                        let mut acc = 0.0f32;
+                        for j in 0..k { acc += x[r * k + j] * deq_w[c * k + j]; }
+                        max_err = max_err.max((got[r * n + c] - acc).abs());
+                        peak = peak.max(acc.abs());
+                    }
+                }
+                assert!(max_err <= 1e-2 * (1.0 + peak), "dense swz64x32 {qname} m={m} k={k} n={n}: max_err={max_err} peak={peak}");
+            }
+        }
+
+        // 2. Microbench 6 Qwen4 dense shapes: steel vs swz64x32 vs MPS F16
+        let shapes = [
+            ("Q5K 512x2048x8192 (8.59G)", QuantScheme::GgufQ5K,  rlx_gguf::GgmlType::Q5K,  &kk.dequant_q5k_f16_fast,  8u64,  &kk.q5k_mm_steel_f16,  &kk.q5k_mm_swz64x32_f16,  512usize, 2048usize, 8192usize),
+            ("Q8  512x4096x2048 (4.29G)", QuantScheme::GgufQ8_0, rlx_gguf::GgmlType::Q8_0, &kk.dequant_q8_0_f16_fast, 64u64, &kk.q8_0_mm_steel_f16, &kk.q8_0_mm_swz64x32_f16, 512, 4096, 2048),
+            ("Q5K 512x2048x4096 (4.29G)", QuantScheme::GgufQ5K,  rlx_gguf::GgmlType::Q5K,  &kk.dequant_q5k_f16_fast,  8u64,  &kk.q5k_mm_steel_f16,  &kk.q5k_mm_swz64x32_f16,  512, 2048, 4096),
+            ("Q8  512x8192x256  (1.07G)", QuantScheme::GgufQ8_0, rlx_gguf::GgmlType::Q8_0, &kk.dequant_q8_0_f16_fast, 64u64, &kk.q8_0_mm_steel_f16, &kk.q8_0_mm_swz64x32_f16, 512, 8192, 256),
+            ("Q6K 512x256x8192  (1.07G)", QuantScheme::GgufQ6K,  rlx_gguf::GgmlType::Q6K,  &kk.dequant_q6k_f16_fast,  8u64,  &kk.q6k_mm_steel_f16,  &kk.q6k_mm_swz64x32_f16,  512, 256, 8192),
+            ("Q8  512x2048x512  (0.54G)", QuantScheme::GgufQ8_0, rlx_gguf::GgmlType::Q8_0, &kk.dequant_q8_0_f16_fast, 64u64, &kk.q8_0_mm_steel_f16, &kk.q8_0_mm_swz64x32_f16, 512, 2048, 512),
+        ];
+        for &(label, scheme, ggml_ty, deq_pipe, blks_per_tg, steel_pipe, swz_pipe, m, k, n) in &shapes {
+            let x = vec![0.1f32; m * k];
+            let raw_row = vec![0.05f32; k];
+            let packed_row = rlx_gguf::quantize(&raw_row, ggml_ty).unwrap();
+            let packed_len = packed_row.len() * n;
+            let mut off = 0usize;
+            let mut alloc = |bytes: usize| { let at = off; off = align256(off + bytes); at };
+            let x_off = alloc(x.len() * 4);
+            let w_off = alloc(packed_len);
+            let dst_off = alloc(m * n * 4);
+            let buf = dev.device.new_buffer(off as u64, MTLResourceOptions::StorageModeShared);
+            unsafe {
+                std::ptr::copy_nonoverlapping(x.as_ptr(), (buf.contents() as *mut u8).add(x_off) as *mut f32, x.len());
+                let wp = (buf.contents() as *mut u8).add(w_off);
+                for r in 0..n { std::ptr::copy_nonoverlapping(packed_row.as_ptr(), wp.add(r * packed_row.len()), packed_row.len()); }
+            }
+            let run_steel = || {
+                let cb = dev.queue.new_command_buffer();
+                let enc = cb.compute_command_encoder_with_dispatch_type(crate::mtl::MTLDispatchType::Serial);
+                encode_steel_mm_wb(enc, steel_pipe, &buf, &buf, x_off, w_off, dst_off, m, k, n);
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+            };
+            let run_swz = || {
+                let cb = dev.queue.new_command_buffer();
+                let enc = cb.compute_command_encoder_with_dispatch_type(crate::mtl::MTLDispatchType::Serial);
+                encode_swz64x32_mm_wb(enc, swz_pipe, &buf, &buf, x_off, w_off, dst_off, m, k, n);
+                enc.end_encoding();
+                cb.commit();
+                cb.wait_until_completed();
+            };
+            let blk_elems = scheme.gguf_block_size() as usize;
+            let blk_bytes = scheme.gguf_block_bytes() as usize;
+            let row_bytes = (k / blk_elems) * blk_bytes;
+            let tile_rows = (crate::kernels::Kernels::MPS_F16_W_BYTES / 2 / k).max(1);
+            let run_mps = || {
+                let cb = dev.queue.new_command_buffer();
+                let x_elems = (m * k) as u32;
+                {
+                    let enc = cb.compute_command_encoder_with_dispatch_type(crate::mtl::MTLDispatchType::Serial);
+                    enc.set_compute_pipeline_state(&kk.cast_f32_to_f16_vec4);
+                    enc.set_buffer(0, Some(&buf), 0);
+                    let xu = x_off as u64;
+                    let sx = 0u64;
+                    enc.set_bytes(1, 8, &xu as *const u64 as *const _);
+                    enc.set_buffer(2, Some(scr), 0);
+                    enc.set_bytes(3, 8, &sx as *const u64 as *const _);
+                    enc.set_bytes(4, 4, &x_elems as *const u32 as *const _);
+                    let th = x_elems.div_ceil(4) as u64;
+                    enc.dispatch_threads(
+                        crate::mtl::MTLSize { width: th, height: 1, depth: 1 },
+                        crate::mtl::MTLSize { width: 256u64.min(th).max(1), height: 1, depth: 1 },
+                    );
+                    enc.end_encoding();
+                }
+                let w_dst_off = crate::kernels::Kernels::MPS_F16_X_BYTES as u64;
+                let mut n0 = 0usize;
+                while n0 < n {
+                    let t = tile_rows.min(n - n0);
+                    let num_blocks = (t * (k / blk_elems)) as u32;
+                    {
+                        let enc = cb.compute_command_encoder_with_dispatch_type(crate::mtl::MTLDispatchType::Serial);
+                        enc.set_compute_pipeline_state(deq_pipe);
+                        enc.set_buffer(0, Some(&buf), 0);
+                        let wu = (w_off + n0 * row_bytes) as u64;
+                        enc.set_bytes(1, 8, &wu as *const u64 as *const _);
+                        enc.set_buffer(2, Some(scr), 0);
+                        enc.set_bytes(3, 8, &w_dst_off as *const u64 as *const _);
+                        enc.set_bytes(4, 4, &num_blocks as *const u32 as *const _);
+                        enc.dispatch_thread_groups(
+                            crate::mtl::MTLSize { width: (num_blocks as u64).div_ceil(blks_per_tg), height: 1, depth: 1 },
+                            crate::mtl::MTLSize { width: 256, height: 1, depth: 1 },
+                        );
+                        enc.end_encoding();
+                    }
+                    crate::mps_blas::encode_mps_hgemm_f32out_bt_cols(
+                        &cb, scr, 0, scr, crate::kernels::Kernels::MPS_F16_X_BYTES,
+                        &buf, dst_off, m, k, n, n0, t,
+                    );
+                    n0 += t;
+                }
+                cb.commit();
+                cb.wait_until_completed();
+            };
+            run_steel(); run_swz(); run_mps();
+            let t0 = std::time::Instant::now();
+            for _ in 0..3 { run_steel(); }
+            let steel_ms = t0.elapsed().as_secs_f64() * 1000.0 / 3.0;
+            let t1 = std::time::Instant::now();
+            for _ in 0..3 { run_swz(); }
+            let swz_ms = t1.elapsed().as_secs_f64() * 1000.0 / 3.0;
+            let t2 = std::time::Instant::now();
+            for _ in 0..3 { run_mps(); }
+            let mps_ms = t2.elapsed().as_secs_f64() * 1000.0 / 3.0;
+            eprintln!("[wave13d-pillar2] {label}: steel={steel_ms:.3} ms | swz64x32={swz_ms:.3} ms ({:.2}x vs steel) | mps_f16={mps_ms:.3} ms", steel_ms / swz_ms);
         }
     }
 }

@@ -9729,18 +9729,33 @@ impl MetalExecutable {
                         }
                     } else if use_iq4_xs_mm_sg && steel {
                         let enc = e!();
-                        encode_steel_mm_wb(
-                            enc,
-                            &k.iq4_xs_mm_steel_f16,
-                            &self.arena.buffer,
-                            w_chain_buf,
-                            *x,
-                            w_chain,
-                            *dst,
-                            m_u,
-                            k_u,
-                            n_u,
-                        );
+                        if dense_swz64x32() && m_u >= 32 && n_u >= 64 {
+                            encode_swz64x32_mm_wb(
+                                enc,
+                                &k.iq4_xs_mm_swz64x32_f16,
+                                &self.arena.buffer,
+                                w_chain_buf,
+                                *x,
+                                w_chain,
+                                *dst,
+                                m_u,
+                                k_u,
+                                n_u,
+                            );
+                        } else {
+                            encode_steel_mm_wb(
+                                enc,
+                                &k.iq4_xs_mm_steel_f16,
+                                &self.arena.buffer,
+                                w_chain_buf,
+                                *x,
+                                w_chain,
+                                *dst,
+                                m_u,
+                                k_u,
+                                n_u,
+                            );
+                        }
                     } else if use_iq4_xs_mm_sg {
                         let enc = e!();
                         encode_iq4_xs_mm_f32_sg_wb(
@@ -9757,25 +9772,47 @@ impl MetalExecutable {
                         );
                     } else if (use_q4k_mm_sg || use_q5k_mm_sg || use_q6k_mm_sg) && steel {
                         let enc = e!();
-                        let pipe = if use_q4k_mm_sg {
-                            &k.q4k_mm_steel_f16
-                        } else if use_q5k_mm_sg {
-                            &k.q5k_mm_steel_f16
+                        if dense_swz64x32() && m_u >= 32 && n_u >= 64 {
+                            let pipe = if use_q4k_mm_sg {
+                                &k.q4k_mm_swz64x32_f16
+                            } else if use_q5k_mm_sg {
+                                &k.q5k_mm_swz64x32_f16
+                            } else {
+                                &k.q6k_mm_swz64x32_f16
+                            };
+                            encode_swz64x32_mm_wb(
+                                enc,
+                                pipe,
+                                &self.arena.buffer,
+                                w_chain_buf,
+                                *x,
+                                w_chain,
+                                *dst,
+                                m_u,
+                                k_u,
+                                n_u,
+                            );
                         } else {
-                            &k.q6k_mm_steel_f16
-                        };
-                        encode_steel_mm_wb(
-                            enc,
-                            pipe,
-                            &self.arena.buffer,
-                            w_chain_buf,
-                            *x,
-                            w_chain,
-                            *dst,
-                            m_u,
-                            k_u,
-                            n_u,
-                        );
+                            let pipe = if use_q4k_mm_sg {
+                                &k.q4k_mm_steel_f16
+                            } else if use_q5k_mm_sg {
+                                &k.q5k_mm_steel_f16
+                            } else {
+                                &k.q6k_mm_steel_f16
+                            };
+                            encode_steel_mm_wb(
+                                enc,
+                                pipe,
+                                &self.arena.buffer,
+                                w_chain_buf,
+                                *x,
+                                w_chain,
+                                *dst,
+                                m_u,
+                                k_u,
+                                n_u,
+                            );
+                        }
                     } else if use_q4k_mm_sg || use_q5k_mm_sg || use_q6k_mm_sg {
                         let enc = e!();
                         let pipe = if use_q4k_mm_sg {

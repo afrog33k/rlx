@@ -71,6 +71,11 @@ constant int kvalues_iq4nl_lut[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 
+constant float kvalues_iq4nl_f[16] = {
+    -127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
+    1.0f, 13.0f, 25.0f, 38.0f, 53.0f, 69.0f, 89.0f, 113.0f
+};
+
 inline float dq_read_f16(device const uchar* b, uint off) {
     // Hardware half decode: reinterpret the two raw bytes as `half` (a native
     // Apple-GPU type) instead of reconstructing sign/exp/mantissa in software.
@@ -14025,3 +14030,575 @@ kernel void iq4_xs_gate_up_swiglu_grouped_steel_bm32_f16(
         }
     }
 }
+
+// ── Wave 13D Pillar 1: 6 KiB ggml-exact 8x8-Swizzled Grouped MoE ────────
+
+inline void dq_iq4xs_sb32_half4x4(
+    device const uchar* blk, uint il, thread half4x4& reg
+) {
+    const uint ib32 = il >> 1u;
+    const uint sub_half = il & 1u;
+    const uint g = ib32 >> 1u;
+    const uint sb_half = ib32 & 1u;
+    const float d = dq_read_f16(blk, 0u);
+    const uint scales_h = uint(*(device const ushort*)(blk + 2u));
+    const uint ls_lo = (uint(blk[4u + g]) >> (4u * sb_half)) & 0xFu;
+    const uint ls_hi = (scales_h >> (2u * ib32)) & 0x3u;
+    const float dl = d * float(int(ls_lo | (ls_hi << 4u)) - 32);
+    const uint sh = sub_half * 4u;
+    device const uint* q4 = (device const uint*)(blk + 8u + ib32 * 16u);
+    uint aux32;
+    thread const uchar* q8 = (thread const uchar*)&aux32;
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        aux32 = (q4[i] >> sh) & 0x0f0f0f0fu;
+        reg[i][0] = half(dl * kvalues_iq4nl_f[q8[0]]);
+        reg[i][1] = half(dl * kvalues_iq4nl_f[q8[1]]);
+        reg[i][2] = half(dl * kvalues_iq4nl_f[q8[2]]);
+        reg[i][3] = half(dl * kvalues_iq4nl_f[q8[3]]);
+    }
+}
+
+inline void dq_q4k_sb32_half4x4(
+    device const uchar* blk, uint il, thread half4x4& reg
+) {
+    const uint g = il >> 2u;
+    const uint sb = il >> 1u;
+    const uint sb_half = sb & 1u;
+    const uint half_idx = il & 1u;
+    uint sc, mv;
+    dq_get_scale_min_k4(blk + 4u, sb, sc, mv);
+    const float d0 = dq_read_f16(blk, 0u);
+    const float d = (sb_half == 0u) ? d0 : (d0 * (1.0f / 16.0f));
+    const float dl = d * float(sc);
+    const float ml = dq_read_f16(blk, 2u) * float(mv);
+    const uchar mask = (sb_half == 0u) ? uchar(0x0Fu) : uchar(0xF0u);
+    device const uchar* q = blk + 16u + g * 32u + half_idx * 16u;
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) {
+        reg[i >> 2u][i & 3u] = half(dl * float(q[i] & mask) - ml);
+    }
+}
+
+#define GGUF_KQUANT_GROUPED_SWZ64X32_KERNEL(KNAME, BLK_BYTES, DEQUANT_SB32) \
+kernel void KNAME( \
+    device float* arena             [[buffer(0)]], \
+    constant ulong& x_off           [[buffer(1)]], \
+    constant ulong& w_off           [[buffer(2)]], \
+    constant ulong& dst_off         [[buffer(3)]], \
+    constant uint& m_dim            [[buffer(4)]], \
+    constant uint& k_dim            [[buffer(5)]], \
+    constant uint& n_dim            [[buffer(6)]], \
+    constant ulong& slab            [[buffer(7)]], \
+    constant uint& has_scale        [[buffer(8)]], \
+    constant uint& num_experts      [[buffer(9)]], \
+    device const uchar* wbuf        [[buffer(10)]], \
+    device const uint* route        [[buffer(11)]], \
+    device const float* scale_buf   [[buffer(12)]], \
+    constant ulong& scale_off       [[buffer(13)]], \
+    constant uint& tile32_at        [[buffer(14)]], \
+    constant uint& offsets_at       [[buffer(15)]], \
+    constant uint& cursors_at       [[buffer(16)]], \
+    constant uint& sorted_at        [[buffer(17)]], \
+    constant uint& direct_topk      [[buffer(18)]], \
+    constant uint& x_is_f16         [[buffer(19)]], \
+    uint2 tgid  [[threadgroup_position_in_grid]], \
+    ushort sgid [[simdgroup_index_in_threadgroup]], \
+    ushort slid [[thread_index_in_simdgroup]] \
+) { \
+    (void)m_dim; \
+    (void)cursors_at; \
+    uint expert, start, len; \
+    if (!moe_route_tile_32(route, offsets_at, tile32_at, tgid.y, expert, start, len)) return; \
+    constexpr uint BM = 32u; \
+    constexpr uint BN = 64u; \
+    constexpr uint BK = 32u; \
+    threadgroup half Bs[BN * BK]; \
+    threadgroup half As[BM * BK]; \
+    const uint col0 = tgid.x * BN; \
+    const uint tix  = (uint)sgid * 32u + (uint)slid; \
+    const uint col_in = tix >> 1u; \
+    const uint il0    = tix & 1u; \
+    const uint sy_b   = col_in >> 3u; \
+    const uint lx_b   = col_in & 7u; \
+    const uint ar     = tix >> 2u; \
+    const uint ak_b   = tix & 3u; \
+    const uint ak     = ak_b * 8u; \
+    const uint sy_a   = ar >> 3u; \
+    const uint ly_a   = ar & 7u; \
+    const uint ib_a   = 4u * ak_b + sy_a; \
+    const bool row_ok = ar < len; \
+    const uint rr = row_ok ? route[sorted_at + start + ar] : 0u; \
+    const uint src_row = (direct_topk > 1u) ? (rr / direct_topk) : rr; \
+    device const float* xrow   = (device const float*)((device char*)arena + x_off) + (ulong)src_row * k_dim; \
+    device const half*  xrow_h = (device const half*) ((device char*)arena + x_off) + (ulong)src_row * k_dim; \
+    device float*       dst    = (device float*)      ((device char*)arena + dst_off); \
+    const uint wr = (uint)sgid >> 1u; \
+    const uint wc = (uint)sgid & 1u; \
+    simdgroup_float8x8 acc[8]; \
+    for (uint i = 0u; i < 8u; ++i) \
+        acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    if (expert < num_experts) { \
+        const uint nblocks = k_dim / DQ_QK_K; \
+        const uint n32 = nblocks * 8u; \
+        const uint c = col0 + col_in; \
+        const bool col_ok = c < n_dim; \
+        device const uchar* w_col = wbuf + w_off + (ulong)expert * slab \
+                                  + (ulong)min(c, n_dim - 1u) * nblocks * (BLK_BYTES); \
+        threadgroup half* as_dst = As + 64u * ib_a + 8u * ly_a; \
+        for (uint hh = 0u; hh < n32; ++hh) { \
+            const uint k0 = hh * BK; \
+            half4x4 temp_a; \
+            if (col_ok) { \
+                DEQUANT_SB32(w_col + (ulong)(hh >> 3u) * (BLK_BYTES), ((hh & 7u) << 1u) | il0, temp_a); \
+            } else { \
+                temp_a = half4x4(0.0h); \
+            } \
+            if (hh > 0u) threadgroup_barrier(mem_flags::mem_threadgroup); \
+            _Pragma("unroll") \
+            for (uint i = 0u; i < 16u; ++i) { \
+                const uint sx = 2u * il0 + (i >> 3u); \
+                const uint ly = i & 7u; \
+                const uint ib = 8u * sx + sy_b; \
+                *(Bs + 64u * ib + 8u * ly + lx_b) = temp_a[i >> 2u][i & 3u]; \
+            } \
+            if (row_ok) { \
+                if (x_is_f16 != 0u) { \
+                    *(threadgroup half4*)(as_dst)      = *(device const half4*)(xrow_h + k0 + ak); \
+                    *(threadgroup half4*)(as_dst + 4u) = *(device const half4*)(xrow_h + k0 + ak + 4u); \
+                } else { \
+                    *(threadgroup half4*)(as_dst)      = half4(*(device const float4*)(xrow + k0 + ak)); \
+                    *(threadgroup half4*)(as_dst + 4u) = half4(*(device const float4*)(xrow + k0 + ak + 4u)); \
+                } \
+            } else { \
+                *(threadgroup half4*)(as_dst)      = half4(0.0h); \
+                *(threadgroup half4*)(as_dst + 4u) = half4(0.0h); \
+            } \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            threadgroup const half* lsma = Bs + 4u * 64u * wc; \
+            threadgroup const half* lsmb = As + 2u * 64u * wr; \
+            _Pragma("unroll") \
+            for (uint ik = 0u; ik < 4u; ++ik) { \
+                simdgroup_half8x8 ma[4]; \
+                simdgroup_half8x8 mb[2]; \
+                simdgroup_barrier(mem_flags::mem_none); \
+                _Pragma("unroll") \
+                for (uint i = 0u; i < 4u; ++i) \
+                    simdgroup_load(ma[i], lsma + 64u * i, 8u, ulong2(0, 0), false); \
+                simdgroup_barrier(mem_flags::mem_none); \
+                _Pragma("unroll") \
+                for (uint i = 0u; i < 2u; ++i) \
+                    simdgroup_load(mb[i], lsmb + 64u * i, 8u, ulong2(0, 0), false); \
+                simdgroup_barrier(mem_flags::mem_none); \
+                _Pragma("unroll") \
+                for (uint i = 0u; i < 8u; ++i) \
+                    simdgroup_multiply_accumulate(acc[i], mb[i >> 2u], ma[i & 3u], acc[i]); \
+                lsma += 8u * 64u; \
+                lsmb += 4u * 64u; \
+            } \
+        } \
+    } \
+    const short qid = short(slid >> 2u); \
+    const short fm = (qid & 4) + ((short(slid) >> 1) & 3); \
+    const short fn = ((qid & 2) << 1) + ((short(slid) & 1) << 1); \
+    const float s = (has_scale != 0u && expert < num_experts) \
+                      ? scale_buf[(scale_off / 4u) + expert] : 1.0f; \
+    const uint col0_w = col0 + wc * 32u; \
+    for (uint mi = 0u; mi < 2u; ++mi) { \
+        const uint rt = wr * 16u + mi * 8u + uint(fm); \
+        if (rt < len) { \
+            const uint out_r = route[sorted_at + start + rt]; \
+            device float* drow = dst + (ulong)out_r * n_dim; \
+            for (uint ni = 0u; ni < 4u; ++ni) { \
+                const uint c = col0_w + ni * 8u + uint(fn); \
+                const uint idx = mi * 4u + ni; \
+                const float2 v = float2(acc[idx].thread_elements()[0], \
+                                        acc[idx].thread_elements()[1]) * s; \
+                if ((n_dim & 1u) == 0u && c + 1u < n_dim) { \
+                    *(device float2*)(drow + c) = v; \
+                } else { \
+                    if (c < n_dim) drow[c] = v.x; \
+                    if (c + 1u < n_dim) drow[c + 1u] = v.y; \
+                } \
+            } \
+        } \
+    } \
+}
+
+GGUF_KQUANT_GROUPED_SWZ64X32_KERNEL(iq4_xs_mm_grouped_swz64x32_f16, 136u, dq_iq4xs_sb32_half4x4)
+GGUF_KQUANT_GROUPED_SWZ64X32_KERNEL(q4k_mm_grouped_swz64x32_f16,    144u, dq_q4k_sb32_half4x4)
+#undef GGUF_KQUANT_GROUPED_SWZ64X32_KERNEL
+
+kernel void iq4_xs_gate_up_swiglu_grouped_swz64x32_f16(
+    device float* arena             [[buffer(0)]],
+    constant ulong& x_off           [[buffer(1)]],
+    constant ulong& w_gate_off      [[buffer(2)]],
+    constant ulong& w_up_off        [[buffer(3)]],
+    constant ulong& dst_off         [[buffer(4)]],
+    constant uint& m_dim            [[buffer(5)]],
+    constant uint& k_dim            [[buffer(6)]],
+    constant uint& n_dim            [[buffer(7)]],
+    constant ulong& slab            [[buffer(8)]],
+    constant uint& num_experts      [[buffer(9)]],
+    device const uchar* wbuf        [[buffer(10)]],
+    device const uint* route        [[buffer(11)]],
+    constant uint& tile32_at        [[buffer(12)]],
+    constant uint& offsets_at       [[buffer(13)]],
+    constant uint& sorted_at        [[buffer(14)]],
+    constant uint& direct_topk      [[buffer(15)]],
+    constant uint& dst_is_f16       [[buffer(16)]],
+    uint2 tgid  [[threadgroup_position_in_grid]],
+    ushort sgid [[simdgroup_index_in_threadgroup]],
+    ushort slid [[thread_index_in_simdgroup]]
+) {
+    (void)m_dim;
+    uint expert, start, len;
+    if (!moe_route_tile_32(route, offsets_at, tile32_at, tgid.y, expert, start, len)) return;
+
+    constexpr uint BM = 32u;
+    constexpr uint BN = 64u;
+    constexpr uint BK = 32u;
+    threadgroup half Bs[BN * BK];
+    threadgroup half As[BM * BK];
+
+    const uint col0 = tgid.x * 32u;
+    const uint tix  = (uint)sgid * 32u + (uint)slid;
+    const uint col_in = tix >> 1u;
+    const uint il0    = tix & 1u;
+    const uint sy_b   = col_in >> 3u;
+    const uint lx_b   = col_in & 7u;
+    const uint ar     = tix >> 2u;
+    const uint ak_b   = tix & 3u;
+    const uint ak     = ak_b * 8u;
+    const uint sy_a   = ar >> 3u;
+    const uint ly_a   = ar & 7u;
+    const uint ib_a   = 4u * ak_b + sy_a;
+    const bool row_ok = ar < len;
+    const uint rr = row_ok ? route[sorted_at + start + ar] : 0u;
+    const uint src_row = (direct_topk > 1u) ? (rr / direct_topk) : rr;
+    device const float* xrow = (device const float*)((device char*)arena + x_off) + (ulong)src_row * k_dim;
+
+    const uint wr = (uint)sgid >> 1u;
+    const uint wc = (uint)sgid & 1u;
+    simdgroup_float8x8 acc_g[4], acc_u[4];
+    for (uint i = 0u; i < 4u; ++i) {
+        acc_g[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc_u[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    if (expert < num_experts) {
+        const uint nblocks = k_dim / DQ_QK_K;
+        const uint n32 = nblocks * 8u;
+        const bool is_up = col_in >= 32u;
+        const uint c = col0 + (col_in & 31u);
+        const bool col_ok = c < n_dim;
+        device const uchar* w_base = wbuf + (is_up ? w_up_off : w_gate_off);
+        device const uchar* w_col = w_base + (ulong)expert * slab
+                                  + (ulong)min(c, n_dim - 1u) * nblocks * 136ul;
+        threadgroup half* as_dst = As + 64u * ib_a + 8u * ly_a;
+        for (uint hh = 0u; hh < n32; ++hh) {
+            const uint k0 = hh * BK;
+            half4x4 temp_a;
+            if (col_ok) {
+                dq_iq4xs_sb32_half4x4(w_col + (ulong)(hh >> 3u) * 136ul, ((hh & 7u) << 1u) | il0, temp_a);
+            } else {
+                temp_a = half4x4(0.0h);
+            }
+            if (hh > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint i = 0u; i < 16u; ++i) {
+                const uint sx = 2u * il0 + (i >> 3u);
+                const uint ly = i & 7u;
+                const uint ib = 8u * sx + sy_b;
+                *(Bs + 64u * ib + 8u * ly + lx_b) = temp_a[i >> 2u][i & 3u];
+            }
+            if (row_ok) {
+                *(threadgroup half4*)(as_dst)      = half4(*(device const float4*)(xrow + k0 + ak));
+                *(threadgroup half4*)(as_dst + 4u) = half4(*(device const float4*)(xrow + k0 + ak + 4u));
+            } else {
+                *(threadgroup half4*)(as_dst)      = half4(0.0h);
+                *(threadgroup half4*)(as_dst + 4u) = half4(0.0h);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup const half* lsma_g = Bs + 2u * 64u * wc;
+            threadgroup const half* lsma_u = Bs + (4u + 2u * wc) * 64u;
+            threadgroup const half* lsmb   = As + 2u * 64u * wr;
+            #pragma unroll
+            for (uint ik = 0u; ik < 4u; ++ik) {
+                simdgroup_half8x8 mg[2], mu[2], mb[2];
+                simdgroup_barrier(mem_flags::mem_none);
+                #pragma unroll
+                for (uint i = 0u; i < 2u; ++i) {
+                    simdgroup_load(mg[i], lsma_g + 64u * i, 8u, ulong2(0, 0), false);
+                    simdgroup_load(mu[i], lsma_u + 64u * i, 8u, ulong2(0, 0), false);
+                }
+                simdgroup_barrier(mem_flags::mem_none);
+                #pragma unroll
+                for (uint i = 0u; i < 2u; ++i)
+                    simdgroup_load(mb[i], lsmb + 64u * i, 8u, ulong2(0, 0), false);
+                simdgroup_barrier(mem_flags::mem_none);
+                #pragma unroll
+                for (uint i = 0u; i < 4u; ++i) {
+                    simdgroup_multiply_accumulate(acc_g[i], mb[i >> 1u], mg[i & 1u], acc_g[i]);
+                    simdgroup_multiply_accumulate(acc_u[i], mb[i >> 1u], mu[i & 1u], acc_u[i]);
+                }
+                lsma_g += 8u * 64u;
+                lsma_u += 8u * 64u;
+                lsmb   += 4u * 64u;
+            }
+        }
+    }
+
+    const short qid = short(slid >> 2u);
+    const short fm = (qid & 4) + ((short(slid) >> 1) & 3);
+    const short fn = ((qid & 2) << 1) + ((short(slid) & 1) << 1);
+    const uint col0_w = col0 + wc * 16u;
+    device half*  dst_h = (device half*) ((device char*)arena + dst_off);
+    device float* dst_f = (device float*)((device char*)arena + dst_off);
+    for (uint mi = 0u; mi < 2u; ++mi) {
+        const uint rt = wr * 16u + mi * 8u + uint(fm);
+        if (rt < len) {
+            const uint out_r = route[sorted_at + start + rt];
+            for (uint ni = 0u; ni < 2u; ++ni) {
+                const uint c = col0_w + ni * 8u + uint(fn);
+                const uint idx = mi * 2u + ni;
+                const float g0 = acc_g[idx].thread_elements()[0];
+                const float u0 = acc_u[idx].thread_elements()[0];
+                const float g1 = acc_g[idx].thread_elements()[1];
+                const float u1 = acc_u[idx].thread_elements()[1];
+                const float y0 = (g0 / (1.0f + exp(clamp(-g0, -88.0f, 88.0f)))) * u0;
+                const float y1 = (g1 / (1.0f + exp(clamp(-g1, -88.0f, 88.0f)))) * u1;
+                if (dst_is_f16 != 0u) {
+                    device half* drow = dst_h + (ulong)out_r * n_dim;
+                    if ((n_dim & 1u) == 0u && c + 1u < n_dim) {
+                        *(device half2*)(drow + c) = half2(half(y0), half(y1));
+                    } else {
+                        if (c < n_dim) drow[c] = half(y0);
+                        if (c + 1u < n_dim) drow[c + 1u] = half(y1);
+                    }
+                } else {
+                    device float* drow = dst_f + (ulong)out_r * n_dim;
+                    if ((n_dim & 1u) == 0u && c + 1u < n_dim) {
+                        *(device float2*)(drow + c) = float2(y0, y1);
+                    } else {
+                        if (c < n_dim) drow[c] = y0;
+                        if (c + 1u < n_dim) drow[c + 1u] = y1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Wave 13D Pillar 2: 6 KiB ggml-exact 8x8-Swizzled Dense GEMMs ─────────
+
+inline void dq_q8_0_sb32_half4x4(
+    device const uchar* blk, uint il, thread half4x4& reg
+) {
+    device const packed_char4* qs = (device const packed_char4*)(blk + 2u);
+    const float d = dq_read_f16(blk, 0u);
+    _Pragma("unroll")
+    for (uint i = 0u; i < 4u; ++i) {
+        reg[i] = half4(float4(qs[4u * il + i]) * d);
+    }
+}
+
+inline void dq_q5k_sb32_half4x4(
+    device const uchar* blk, uint il, thread half4x4& reg
+) {
+    const uint g = il >> 2u;
+    const uint sb = il >> 1u;
+    const uint sb_half = sb & 1u;
+    const uint half_idx = il & 1u;
+    uint sc, mv;
+    dq_get_scale_min_k4(blk + 4u, sb, sc, mv);
+    const float d0 = dq_read_f16(blk, 0u);
+    const float d = (sb_half == 0u) ? d0 : (d0 * (1.0f / 16.0f));
+    const float dl = d * float(sc);
+    const float ml = dq_read_f16(blk, 2u) * float(mv);
+    const uchar mask = (sb_half == 0u) ? uchar(0x0Fu) : uchar(0xF0u);
+    const float qh_val = (sb_half == 0u) ? 16.0f : 256.0f;
+    const uchar ul = uchar(1u << sb);
+    device const uchar* q  = blk + 48u + g * 32u + half_idx * 16u;
+    device const uchar* qh = blk + 16u + half_idx * 16u;
+    #pragma unroll
+    for (uint i = 0u; i < 16u; ++i) {
+        reg[i >> 2u][i & 3u] = half(dl * (float(q[i] & mask) + ((qh[i] & ul) ? qh_val : 0.0f)) - ml);
+    }
+}
+
+inline void dq_q6k_sb32_half4x4(
+    device const uchar* blk, uint il, thread half4x4& reg
+) {
+    const float d_all = dq_read_f16(blk, 208u);
+    device const ushort* ql = (device const ushort*)(blk)
+                            + 32u * (il >> 3u) + 16u * ((il >> 1u) & 1u) + 8u * (il & 1u);
+    device const ushort* qh = (device const ushort*)(blk + 128u)
+                            + 16u * (il >> 3u) + 8u * (il & 1u);
+    const float sc = float(((device const char*)(blk + 192u))[il]);
+    const uint il_s = (il >> 1u) & 3u;
+    const uint kmask1 = il_s > 1u ? (il_s > 2u ? 0xC0C0C0C0u : 0x30303030u)
+                                  : (il_s > 0u ? 0x0C0C0C0Cu : 0x03030303u);
+    const uint kmask2 = il_s > 1u ? 0xF0F0F0F0u : 0x0F0F0F0Fu;
+    const float ml = d_all * sc * 32.0f;
+    const float dl0 = d_all * sc;
+    const float dl1 = dl0 * (1.0f / 256.0f);
+    const float dl2 = dl0 * (1.0f / (256.0f * 256.0f));
+    const float dl3 = dl0 * (1.0f / (256.0f * 256.0f * 256.0f));
+    const uint shr_h = il_s > 2u ? 2u : 0u;
+    const uint shl_h = il_s > 1u ? 0u : (il_s > 0u ? 2u : 4u);
+    const uint shr_l = il_s > 1u ? 4u : 0u;
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint low  = (uint(ql[2u * i]) | (uint(ql[2u * i + 1u]) << 16u)) & kmask2;
+        const uint high = (uint(qh[2u * i]) | (uint(qh[2u * i + 1u]) << 16u)) & kmask1;
+        const uint q = ((high << shl_h) >> shr_h) | (low >> shr_l);
+        reg[i][0] = half(dl0 * float(q & 0xFFu)       - ml);
+        reg[i][1] = half(dl1 * float(q & 0xFF00u)     - ml);
+        reg[i][2] = half(dl2 * float(q & 0xFF0000u)   - ml);
+        reg[i][3] = half(dl3 * float(q & 0xFF000000u) - ml);
+    }
+}
+
+#define GGUF_DENSE_SWZ64X32_KERNEL(KNAME, BLK_ELEMS, BLK_BYTES, DEQUANT_SB32) \
+kernel void KNAME( \
+    device float* arena      [[buffer(0)]], \
+    constant ulong& x_off    [[buffer(1)]], \
+    constant ulong& w_off    [[buffer(2)]], \
+    constant ulong& dst_off  [[buffer(3)]], \
+    constant uint& m_dim     [[buffer(4)]], \
+    constant uint& k_dim     [[buffer(5)]], \
+    constant uint& n_dim     [[buffer(6)]], \
+    device const uchar* wbuf [[buffer(7)]], \
+    uint2 tgid  [[threadgroup_position_in_grid]], \
+    ushort sgid [[simdgroup_index_in_threadgroup]], \
+    ushort slid [[thread_index_in_simdgroup]] \
+) { \
+    constexpr uint BM = 32u; \
+    constexpr uint BN = 64u; \
+    constexpr uint BK = 32u; \
+    threadgroup half Bs[BN * BK]; \
+    threadgroup half As[BM * BK]; \
+    const uint row0 = tgid.x * BM; \
+    const uint col0 = tgid.y * BN; \
+    const uint tix  = (uint)sgid * 32u + (uint)slid; \
+    const uint col_in = tix >> 1u; \
+    const uint il0    = tix & 1u; \
+    const uint sy_b   = col_in >> 3u; \
+    const uint lx_b   = col_in & 7u; \
+    const uint ar     = tix >> 2u; \
+    const uint ak_b   = tix & 3u; \
+    const uint ak     = ak_b * 8u; \
+    const uint sy_a   = ar >> 3u; \
+    const uint ly_a   = ar & 7u; \
+    const uint ib_a   = 4u * ak_b + sy_a; \
+    const uint row    = row0 + ar; \
+    const bool row_ok = row < m_dim; \
+    const uint col    = col0 + col_in; \
+    const bool col_ok = col < n_dim; \
+    device const float* xrow = (device const float*)((device char*)arena + x_off) \
+                             + (ulong)min(row, m_dim - 1u) * k_dim; \
+    const uint nblocks = k_dim / (BLK_ELEMS); \
+    const uint n32     = k_dim / 32u; \
+    device const uchar* w_col = wbuf + w_off + (ulong)min(col, n_dim - 1u) * nblocks * (BLK_BYTES); \
+    threadgroup half* as_dst = As + 64u * ib_a + 8u * ly_a; \
+    const uint wr = (uint)sgid >> 1u; \
+    const uint wc = (uint)sgid & 1u; \
+    simdgroup_float8x8 acc[8]; \
+    for (uint i = 0u; i < 8u; ++i) \
+        acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    for (uint hh = 0u; hh < n32; ++hh) { \
+        const uint k0 = hh * BK; \
+        half4x4 temp_a; \
+        if (col_ok) { \
+            const uint blk_idx = ((BLK_ELEMS) == 32u) ? hh : (hh >> 3u); \
+            const uint il      = ((BLK_ELEMS) == 32u) ? il0 : (((hh & 7u) << 1u) | il0); \
+            DEQUANT_SB32(w_col + (ulong)blk_idx * (BLK_BYTES), il, temp_a); \
+        } else { \
+            temp_a = half4x4(0.0h); \
+        } \
+        if (hh > 0u) threadgroup_barrier(mem_flags::mem_threadgroup); \
+        _Pragma("unroll") \
+        for (uint i = 0u; i < 16u; ++i) { \
+            const uint sx = 2u * il0 + (i >> 3u); \
+            const uint ly = i & 7u; \
+            const uint ib = 8u * sx + sy_b; \
+            *(Bs + 64u * ib + 8u * ly + lx_b) = temp_a[i >> 2u][i & 3u]; \
+        } \
+        if (row_ok) { \
+            *(threadgroup half4*)(as_dst)      = half4(*(device const float4*)(xrow + k0 + ak)); \
+            *(threadgroup half4*)(as_dst + 4u) = half4(*(device const float4*)(xrow + k0 + ak + 4u)); \
+        } else { \
+            *(threadgroup half4*)(as_dst)      = half4(0.0h); \
+            *(threadgroup half4*)(as_dst + 4u) = half4(0.0h); \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        threadgroup const half* lsma = Bs + 4u * 64u * wc; \
+        threadgroup const half* lsmb = As + 2u * 64u * wr; \
+        _Pragma("unroll") \
+        for (uint ik = 0u; ik < 4u; ++ik) { \
+            simdgroup_half8x8 ma[4]; \
+            simdgroup_half8x8 mb[2]; \
+            simdgroup_barrier(mem_flags::mem_none); \
+            _Pragma("unroll") \
+            for (uint i = 0u; i < 4u; ++i) \
+                simdgroup_load(ma[i], lsma + 64u * i, 8u, ulong2(0, 0), false); \
+            simdgroup_barrier(mem_flags::mem_none); \
+            _Pragma("unroll") \
+            for (uint i = 0u; i < 2u; ++i) \
+                simdgroup_load(mb[i], lsmb + 64u * i, 8u, ulong2(0, 0), false); \
+            simdgroup_barrier(mem_flags::mem_none); \
+            _Pragma("unroll") \
+            for (uint i = 0u; i < 8u; ++i) \
+                simdgroup_multiply_accumulate(acc[i], mb[i >> 2u], ma[i & 3u], acc[i]); \
+            lsma += 8u * 64u; \
+            lsmb += 4u * 64u; \
+        } \
+    } \
+    device float* dst = (device float*)((device char*)arena + dst_off); \
+    const uint m_base = row0 + wr * 16u; \
+    const uint n_base = col0 + wc * 32u; \
+    if (row0 + 32u <= m_dim && col0 + 64u <= n_dim) { \
+        _Pragma("unroll") \
+        for (uint mi = 0u; mi < 2u; ++mi) { \
+            _Pragma("unroll") \
+            for (uint ni = 0u; ni < 4u; ++ni) { \
+                simdgroup_store( \
+                    acc[mi * 4u + ni], \
+                    dst + (ulong)(m_base + mi * 8u) * n_dim + (n_base + ni * 8u), \
+                    n_dim, \
+                    ulong2(0, 0), \
+                    false \
+                ); \
+            } \
+        } \
+    } else { \
+        const short qid = short(slid >> 2u); \
+        const short fm = (qid & 4) + ((short(slid) >> 1) & 3); \
+        const short fn = ((qid & 2) << 1) + ((short(slid) & 1) << 1); \
+        for (uint mi = 0u; mi < 2u; ++mi) { \
+            const uint r = m_base + mi * 8u + uint(fm); \
+            if (r < m_dim) { \
+                device float* drow = dst + (ulong)r * n_dim; \
+                for (uint ni = 0u; ni < 4u; ++ni) { \
+                    const uint c = n_base + ni * 8u + uint(fn); \
+                    const float2 v = float2(acc[mi * 4u + ni].thread_elements()[0], \
+                                            acc[mi * 4u + ni].thread_elements()[1]); \
+                    if ((n_dim & 1u) == 0u && c + 1u < n_dim) { \
+                        *(device float2*)(drow + c) = v; \
+                    } else { \
+                        if (c < n_dim) drow[c] = v.x; \
+                        if (c + 1u < n_dim) drow[c + 1u] = v.y; \
+                    } \
+                } \
+            } \
+        } \
+    } \
+}
+
+GGUF_DENSE_SWZ64X32_KERNEL(q8_0_mm_swz64x32_f16,   32u,  34u,  dq_q8_0_sb32_half4x4)
+GGUF_DENSE_SWZ64X32_KERNEL(q4k_mm_swz64x32_f16,    256u, 144u, dq_q4k_sb32_half4x4)
+GGUF_DENSE_SWZ64X32_KERNEL(q5k_mm_swz64x32_f16,    256u, 176u, dq_q5k_sb32_half4x4)
+GGUF_DENSE_SWZ64X32_KERNEL(q6k_mm_swz64x32_f16,    256u, 210u, dq_q6k_sb32_half4x4)
+GGUF_DENSE_SWZ64X32_KERNEL(iq4_xs_mm_swz64x32_f16, 256u, 136u, dq_iq4xs_sb32_half4x4)
+#undef GGUF_DENSE_SWZ64X32_KERNEL
