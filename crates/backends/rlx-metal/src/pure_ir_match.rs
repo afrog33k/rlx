@@ -168,6 +168,8 @@ struct Pipes {
     gqa_block_attn_icb: ComputePipelineState,
     gqa_block_attn_splitk: ComputePipelineState,
     gqa_block_attn_splitk_icb: ComputePipelineState,
+    gqa_block_attn_splitk_d128: ComputePipelineState,
+    gqa_block_attn_splitk_d128_icb: ComputePipelineState,
     gqa_block_attn_combine: ComputePipelineState,
     gqa_block_attn_combine_icb: ComputePipelineState,
     dyn_conv: ComputePipelineState,
@@ -308,6 +310,8 @@ fn build_pipes() -> Result<Pipes, String> {
         gqa_block_attn_icb: make("rlx_gqa_block_attn", true)?,
         gqa_block_attn_splitk: make("rlx_gqa_block_attn_splitk", false)?,
         gqa_block_attn_splitk_icb: make("rlx_gqa_block_attn_splitk", true)?,
+        gqa_block_attn_splitk_d128: make("rlx_gqa_block_attn_splitk_d128", false)?,
+        gqa_block_attn_splitk_d128_icb: make("rlx_gqa_block_attn_splitk_d128", true)?,
         gqa_block_attn_combine: make("rlx_gqa_block_attn_combine", false)?,
         gqa_block_attn_combine_icb: make("rlx_gqa_block_attn_combine", true)?,
         dyn_conv: make("rlx_dyn_conv", false)?,
@@ -6996,7 +7000,7 @@ impl GqaBlockAttnKernel {
             return None;
         }
         let group = nh / nkv;
-        let q_tile_sz = if hd <= 128 { 32 } else { 16 };
+        let q_tile_sz = if hd <= 128 { 8 } else { 16 };
         let n_q_tiles = (sq * group).div_ceil(q_tile_sz);
         let row_bytes = (batch as usize)
             .checked_mul(sq as usize)?
@@ -7093,7 +7097,12 @@ impl MetalGpuKernel for GqaBlockAttnKernel {
         let params = Self::pack(d.attrs, &offs);
         if params.split_k >= 2 {
             let scr = gqa_block_splitk_scratch()?;
-            d.encoder.set_compute_pipeline_state(&ps.gqa_block_attn_splitk);
+            let split_pipe = if params.hd == 128 {
+                &ps.gqa_block_attn_splitk_d128
+            } else {
+                &ps.gqa_block_attn_splitk
+            };
+            d.encoder.set_compute_pipeline_state(split_pipe);
             for (i, b) in bufs[..6].iter().enumerate() {
                 d.encoder.set_buffer(i as u64, Some(*b), 0);
             }
@@ -7155,7 +7164,12 @@ impl MetalGpuKernel for GqaBlockAttnKernel {
         if params.split_k >= 2 {
             let scr = gqa_block_splitk_scratch()?;
             write_constants(d, &params);
-            d.cmd.set_compute_pipeline_state(&ps.gqa_block_attn_splitk_icb);
+            let split_pipe = if params.hd == 128 {
+                &ps.gqa_block_attn_splitk_d128_icb
+            } else {
+                &ps.gqa_block_attn_splitk_icb
+            };
+            d.cmd.set_compute_pipeline_state(split_pipe);
             for (i, b) in bufs[..6].iter().enumerate() {
                 d.cmd.set_kernel_buffer(i as u64, Some(*b), 0);
             }
@@ -7470,6 +7484,68 @@ fn rewrite_gqa_block_attn(g: &mut Graph) -> usize {
             attrs: h.attrs,
         };
         nd.inputs = h.inputs;
+    }
+    count
+}
+
+fn rewrite_unwrap_attention_repeat_kv(g: &mut Graph) -> usize {
+    if rlx_ir::env::var("RLX_METAL_UNWRAP_ATTN_REPEAT_KV").as_deref() == Some("0") {
+        return 0;
+    }
+    let mut hits: Vec<(NodeId, NodeId, NodeId)> = Vec::new();
+    for node in g.nodes() {
+        let Op::Attention {
+            num_heads,
+            head_dim,
+            v_head_dim: None,
+            ..
+        } = node.op
+        else {
+            continue;
+        };
+        if !(node.inputs.len() == 3 || node.inputs.len() == 4) || num_heads == 0 || head_dim == 0 {
+            continue;
+        }
+        let (q_id, k_id, v_id) = (node.inputs[0], node.inputs[1], node.inputs[2]);
+        let Some(q_dims) = static_dims(&g.node(q_id).shape) else { continue };
+        let Some(k_dims) = static_dims(&g.node(k_id).shape) else { continue };
+        let Some(v_dims) = static_dims(&g.node(v_id).shape) else { continue };
+        if q_dims.len() != 3 || k_dims.len() != 3 || v_dims != k_dims {
+            continue;
+        }
+        let batch = q_dims[0];
+        let total = k_dims[1];
+        if batch == 0
+            || total == 0
+            || k_dims[0] != batch
+            || q_dims[2] != num_heads * head_dim
+            || k_dims[2] != num_heads * head_dim
+        {
+            continue;
+        }
+        let Some((k_all, nkv_k)) = unwrap_repeat_kv(g, k_id, batch, total, num_heads, head_dim) else {
+            continue;
+        };
+        let Some((v_all, nkv_v)) = unwrap_repeat_kv(g, v_id, batch, total, num_heads, head_dim) else {
+            continue;
+        };
+        if nkv_k == nkv_v
+            && nkv_k > 0
+            && nkv_k < num_heads
+            && num_heads.is_multiple_of(nkv_k)
+            && k_all != k_id
+            && v_all != v_id
+            && k_all.0 < node.id.0
+            && v_all.0 < node.id.0
+        {
+            hits.push((node.id, k_all, v_all));
+        }
+    }
+    let count = hits.len();
+    for (nid, k_all, v_all) in hits {
+        let nd = &mut g.nodes_mut()[nid.0 as usize];
+        nd.inputs[1] = k_all;
+        nd.inputs[2] = v_all;
     }
     count
 }
@@ -8083,6 +8159,7 @@ pub(crate) fn fuse(mut graph: Graph) -> Graph {
     let n_wn = rewrite_wnorm(&mut graph);
     let n_wn3 = fuse_wnorm_x3(&mut graph);
     let n_gqa_blk = rewrite_gqa_block_attn(&mut graph);
+    let n_unwrap_rk = rewrite_unwrap_attention_repeat_kv(&mut graph);
     let n_dconv = rewrite_dyn_conv(&mut graph);
     let n_bsa = rewrite_bf16_bias_softcap_argmax(&mut graph);
     let n_am = rewrite_argmax_rows(&mut graph);
@@ -8090,9 +8167,9 @@ pub(crate) fn fuse(mut graph: Graph) -> Graph {
     if verbose && (n_gqa == 0 || n_ar == 0 || n_conv == 0 || n_sram == 0 || n_kvn == 0 || n_clip2 == 0 || n_ga == 0 || n_wn3 < 20) {
         trace_misses(&graph, n_gqa, n_ar, n_conv, n_sram, n_kvn, n_clip2, n_ga, n_wn3);
     }
-    if verbose && (n_gqa + n_ar + n_conv + n_clip + n_sram + n_kvn + n_clip2 + n_route + n_sw + n_w2r + n_ga + n_gd + n_wn + n_wn3 + n_am + n_gqa_blk + n_dconv + n_bsa > 0) {
+    if verbose && (n_gqa + n_ar + n_conv + n_clip + n_sram + n_kvn + n_clip2 + n_route + n_sw + n_w2r + n_ga + n_gd + n_wn + n_wn3 + n_am + n_gqa_blk + n_unwrap_rk + n_dconv + n_bsa > 0) {
         eprintln!(
-            "[rlx-metal] pure_ir_match: gqa={n_gqa} ar_mix={n_ar} sconv={n_conv} l2_clip={n_clip} sram={n_sram} post_wn={n_post_wn} kvn={n_kvn} clip2={n_clip2} route={n_route} swiglu={n_sw} w2_red={n_w2r} gate_apply={n_ga} gate_down={n_gd} gate_x3={n_gx3} wnorm={n_wn} wnorm3={n_wn3} argmax={n_am} gqa_blk={n_gqa_blk} dyn_conv={n_dconv} bf16_bsa={n_bsa}"
+            "[rlx-metal] pure_ir_match: gqa={n_gqa} ar_mix={n_ar} sconv={n_conv} l2_clip={n_clip} sram={n_sram} post_wn={n_post_wn} kvn={n_kvn} clip2={n_clip2} route={n_route} swiglu={n_sw} w2_red={n_w2r} gate_apply={n_ga} gate_down={n_gd} gate_x3={n_gx3} wnorm={n_wn} wnorm3={n_wn3} argmax={n_am} gqa_blk={n_gqa_blk} unwrap_rk={n_unwrap_rk} dyn_conv={n_dconv} bf16_bsa={n_bsa}"
         );
     }
     graph
@@ -14048,6 +14125,144 @@ kernel void rlx_gqa_block_attn_splitk(
         for (uint j = 0u; j < n_elems; ++j) {
             dst[2u + lane + j * 32u] = acc[qi][j];
         }
+    }
+}
+
+// Zero-spill float4 GQA-tiled split-K Pass 1 for hd=128:
+// Grid = (split_k, nkv * n_q_tiles, batch), Threads = (256, 1, 1) -> 8 SGs (1 query per SG, q_tile_sz=8).
+// TG shared memory = 8 * 32 * 16 * 2 = 8,192 bytes; 8 float registers/thread (zero stack spill).
+kernel void rlx_gqa_block_attn_splitk_d128(
+    device const uchar* q_buf   [[buffer(0)]],
+    device const uchar* pk_buf  [[buffer(1)]],
+    device const uchar* bk_buf  [[buffer(2)]],
+    device const uchar* pv_buf  [[buffer(3)]],
+    device const uchar* bv_buf  [[buffer(4)]],
+    device const uchar* m_buf   [[buffer(5)]],
+    device float*       scr     [[buffer(6)]],
+    constant GqaBlockAttnParams& p [[buffer(7)]],
+    uint3 tgid  [[threadgroup_position_in_grid]],
+    uint3 tpitg [[thread_position_in_threadgroup]])
+{
+    threadgroup float4 k_sh[8u * 32u];
+    threadgroup float4 v_sh[8u * 32u];
+    threadgroup uint   tg_any;
+
+    const uint sp = tgid.x;
+    const uint kvh = tgid.y / p.n_q_tiles;
+    const uint qt = tgid.y - kvh * p.n_q_tiles;
+    const uint b = tgid.z;
+    if (sp >= p.split_k || kvh >= p.nkv || b >= p.batch) return;
+
+    const uint tid = tpitg.x;
+    const uint sgid = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint group = p.nh / p.nkv;
+    const uint lq = qt * p.q_tile_sz + sgid;
+    const bool active = (lq < p.sq * group);
+
+    device const float* q_b = (device const float*)(q_buf + p.q_off) + (ulong)b * p.sq * p.nh * 128ul;
+    device const float* pk_b = (device const float*)(pk_buf + p.pk_off) + (ulong)b * p.past_s * p.nkv * 128ul;
+    device const float* bk_b = (device const float*)(bk_buf + p.bk_off) + (ulong)b * p.blk_s * p.nkv * 128ul;
+    device const float* pv_b = (device const float*)(pv_buf + p.pv_off) + (ulong)b * p.past_s * p.nkv * 128ul;
+    device const float* bv_b = (device const float*)(bv_buf + p.bv_off) + (ulong)b * p.blk_s * p.nkv * 128ul;
+    device const float* m_b = (device const float*)(m_buf + p.m_off) + (ulong)b * p.mask_b_stride;
+
+    float4 q_reg = float4(0.0f);
+    float4 acc = float4(0.0f);
+    float m_s = -INFINITY;
+    float l_s = 0.0f;
+    uint qr_idx = 0u;
+    uint q_hi = 0u;
+    device const float* br = nullptr;
+
+    if (active) {
+        qr_idx = lq / group;
+        q_hi = kvh * group + (lq - qr_idx * group);
+        q_reg = *(device const float4*)(q_b + ((ulong)qr_idx * p.nh + q_hi) * 128ul + (ulong)lane * 4ul);
+        if (p.bias_mode != 0u) {
+            br = m_b + (ulong)q_hi * p.bias_h_stride + (ulong)qr_idx * p.bias_q_stride;
+        }
+    }
+
+    const uint chunk = (p.total + p.split_k - 1u) / p.split_k;
+    const uint k_start = sp * chunk;
+    const uint k_end = min(p.total, k_start + chunk);
+    const uint kv_stride = p.nkv * 128u;
+    const ulong kv_h_off = (ulong)kvh * 128ul;
+    const uint bk_load = tid >> 5u;
+    const uint vd4 = (tid & 31u) * 4u;
+
+    for (uint k_base = k_start; k_base < k_end; k_base += 8u) {
+        const uint tile_len = min(8u, k_end - k_base);
+        if (p.bias_mode == 0u) {
+            if (tid == 0u) {
+                uint any = 0u;
+                for (uint bk = 0u; bk < tile_len; ++bk) {
+                    if (m_b[k_base + bk] >= 0.5f) {
+                        any = 1u;
+                        break;
+                    }
+                }
+                tg_any = any;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tg_any == 0u) continue;
+        }
+
+        if (bk_load < tile_len) {
+            const uint k = k_base + bk_load;
+            device const float* kp;
+            device const float* vp;
+            if (k < p.past_s) {
+                const ulong off = (ulong)k * kv_stride + kv_h_off + vd4;
+                kp = pk_b + off;
+                vp = pv_b + off;
+            } else {
+                const ulong off = (ulong)(k - p.past_s) * kv_stride + kv_h_off + vd4;
+                kp = bk_b + off;
+                vp = bv_b + off;
+            }
+            k_sh[tid] = *(device const float4*)kp;
+            v_sh[tid] = *(device const float4*)vp;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (active) {
+            for (uint bk = 0u; bk < tile_len; ++bk) {
+                const uint k = k_base + bk;
+                float b_val = 0.0f;
+                if (p.bias_mode == 0u) {
+                    if (m_b[k] < 0.5f) continue;
+                } else {
+                    b_val = br[k];
+                    if (b_val <= -1.0e8f) continue;
+                }
+                const float4 kv = k_sh[bk * 32u + lane];
+                const float4 vv = v_sh[bk * 32u + lane];
+                const float score = simd_sum(dot(q_reg, kv)) * p.scale + b_val;
+                const float m_new = max(m_s, score);
+                const float alpha = (m_s == -INFINITY) ? 0.0f : exp(m_s - m_new);
+                const float beta = exp(score - m_new);
+                l_s = l_s * alpha + beta;
+                m_s = m_new;
+                acc = fma(beta, vv, acc * alpha);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (active) {
+        const ulong row_slot = ((ulong)sp * p.batch * p.sq + (ulong)b * p.sq + qr_idx) * p.nh + q_hi;
+        device float* dst = scr + row_slot * 130ul;
+        if (lane == 0u) {
+            dst[0] = m_s;
+            dst[1] = l_s;
+        }
+        const uint d0 = 2u + lane * 4u;
+        dst[d0] = acc.x;
+        dst[d0 + 1u] = acc.y;
+        dst[d0 + 2u] = acc.z;
+        dst[d0 + 3u] = acc.w;
     }
 }
 

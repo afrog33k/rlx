@@ -484,12 +484,18 @@ impl MetalExecutable {
         }
     }
 
-    /// Scan static F32 `Thunk::Sgemm` weights (`1 <= m <= 8, k >= 512, n >= 512, n % 16 == 0`);
-    /// when every element's low 16 mantissa bits are zero (e.g. BF16 weights stored in F32),
-    /// pack bit-exact BF16 copies into `bf16_shadow_buffer` and rewrite those thunks to
-    /// `b_bf16 = true` + `BF16_SHADOW_TAG`, rebuilding ICB segments once per param bind.
+    /// Scan static F32 `Thunk::Sgemm` weights and pack shadow copies into
+    /// `bf16_shadow_buffer` for hardware F16 MMA (`2 <= m <= 16, k >= 512 && k % 32 == 0,
+    /// n >= 256 && n % 32 == 0`, default ON) or opt-in BF16 GEMV (`RLX_ENABLE_BF16_SHADOW=1`).
     pub(crate) fn ensure_bf16_shadow_weights(&mut self) {
-        if !self.bf16_shadow_dirty || !rlx_ir::env::flag("RLX_ENABLE_BF16_SHADOW") {
+        if !self.bf16_shadow_dirty {
+            return;
+        }
+        let use_bf16 = rlx_ir::env::flag("RLX_ENABLE_BF16_SHADOW");
+        let use_f16_mma = !use_bf16
+            && !rlx_ir::env::flag("RLX_DISABLE_F16_SHADOW")
+            && rlx_ir::env::var("RLX_METAL_F16W_MMA").as_deref() != Some("0");
+        if !use_bf16 && !use_f16_mma {
             return;
         }
         self.bf16_shadow_dirty = false;
@@ -544,7 +550,16 @@ impl MetalExecutable {
             let mu = *m as usize;
             let ku = *k as usize;
             let nu = *n as usize;
-            if !(1..=8).contains(&mu) || ku < 512 || nu < 512 || !nu.is_multiple_of(16) {
+            let shape_ok = if use_f16_mma {
+                (2..=16).contains(&mu)
+                    && ku >= 512
+                    && ku.is_multiple_of(32)
+                    && nu >= 256
+                    && nu.is_multiple_of(32)
+            } else {
+                (1..=8).contains(&mu) && ku >= 512 && nu >= 512 && nu.is_multiple_of(16)
+            };
+            if !shape_ok {
                 continue;
             }
             let elems = ku.saturating_mul(nu);
@@ -597,7 +612,18 @@ impl MetalExecutable {
             let src_slice = unsafe {
                 std::slice::from_raw_parts(base_ptr.add(src_raw) as *const u32, elems)
             };
-            if !src_slice.iter().all(|&bits| (bits & 0xFFFF) == 0) {
+            let values_ok = if use_f16_mma {
+                src_slice.iter().all(|&bits| {
+                    if (bits & 0xFFFF) != 0 {
+                        return false;
+                    }
+                    let v = f32::from_bits(bits);
+                    v.is_finite() && v.abs() <= 65504.0
+                })
+            } else {
+                src_slice.iter().all(|&bits| (bits & 0xFFFF) == 0)
+            };
+            if !values_ok {
                 continue;
             }
 
@@ -642,16 +668,28 @@ impl MetalExecutable {
             let dst = unsafe {
                 std::slice::from_raw_parts_mut(dst_base.add(shadow_off) as *mut u16, elems)
             };
-            for (d, &bits) in dst.iter_mut().zip(src.iter()) {
-                *d = (bits >> 16) as u16;
+            if use_f16_mma {
+                for (d, &bits) in dst.iter_mut().zip(src.iter()) {
+                    *d = half::f16::from_f32(f32::from_bits(bits)).to_bits();
+                }
+            } else {
+                for (d, &bits) in dst.iter_mut().zip(src.iter()) {
+                    *d = (bits >> 16) as u16;
+                }
             }
         }
 
         self.bf16_shadow_originals.clear();
         for (ti, orig_b, shadow_off) in matches {
-            if let crate::thunk::Thunk::Sgemm { b, b_bf16, .. } = &mut self.schedule.thunks[ti] {
+            if let crate::thunk::Thunk::Sgemm { b, b_f16, b_bf16, .. } =
+                &mut self.schedule.thunks[ti]
+            {
                 *b = crate::thunk::BF16_SHADOW_TAG | shadow_off;
-                *b_bf16 = true;
+                if use_f16_mma {
+                    *b_f16 = true;
+                } else {
+                    *b_bf16 = true;
+                }
                 self.bf16_shadow_originals.push((ti, orig_b));
             }
         }
