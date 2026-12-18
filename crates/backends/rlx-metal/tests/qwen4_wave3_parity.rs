@@ -2586,3 +2586,351 @@ fn wave9_local_metal_shape_microbench() {
         }
     }
 }
+
+#[test]
+fn wave10_gdn_coalesced_direct_and_icb_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    for &(s, h, carry, gpc, with_ckpt) in &[
+        (1usize, 32usize, true, false, false),
+        (8usize, 32usize, true, true, false),
+        (8usize, 16usize, false, true, false),
+        (8usize, 32usize, true, false, true),
+    ] {
+        let (b, n) = (1usize, 128usize);
+        let out_elems = b * s * h * n;
+        let ckpt_elems = if with_ckpt && carry { out_elems * n } else { 0 };
+        let state_elems = b * h * n * n;
+        let g_elems = if gpc { out_elems } else { b * s * h };
+
+        let q: Vec<f32> = (0..out_elems).map(|i| ((i as f32) * 0.017).sin() * 0.25).collect();
+        let k: Vec<f32> = (0..out_elems).map(|i| ((i as f32) * 0.023).cos() * 0.25).collect();
+        let v: Vec<f32> = (0..out_elems).map(|i| ((i as f32) * 0.011).sin() * 0.5).collect();
+        let g: Vec<f32> = (0..g_elems)
+            .map(|i| -0.05 - ((i % 21) as f32) * 0.01)
+            .collect();
+        let beta: Vec<f32> = (0..b * s * h)
+            .map(|i| 0.1 + ((i % 9) as f32) * 0.05)
+            .collect();
+        let state: Vec<f32> = (0..state_elems)
+            .map(|i| ((i as f32) * 0.007).sin() * 0.15)
+            .collect();
+
+        let mut g_ir = Graph::new(&format!("wave10_gdn_{s}_{h}_{carry}_{gpc}_{with_ckpt}"));
+        let q_in = g_ir.input("q", Shape::new(&[b, s, h, n], DType::F32));
+        let k_in = g_ir.input("k", Shape::new(&[b, s, h, n], DType::F32));
+        let v_in = g_ir.input("v", Shape::new(&[b, s, h, n], DType::F32));
+        let g_in = g_ir.input(
+            "g",
+            if gpc {
+                Shape::new(&[b, s, h, n], DType::F32)
+            } else {
+                Shape::new(&[b, s, h], DType::F32)
+            },
+        );
+        let beta_in = g_ir.input("beta", Shape::new(&[b, s, h], DType::F32));
+        let mut inputs = vec![q_in, k_in, v_in, g_in, beta_in];
+        if carry {
+            inputs.push(g_ir.input("state", Shape::new(&[b, h, n, n], DType::F32)));
+        }
+        let y = g_ir.add_node(
+            Op::GatedDeltaNet {
+                state_size: n,
+                carry_state: carry,
+                gate_per_channel: gpc,
+            },
+            inputs,
+            if with_ckpt && carry {
+                Shape::new(&[out_elems + ckpt_elems], DType::F32)
+            } else {
+                Shape::new(&[b, s, h, n], DType::F32)
+            },
+        );
+        g_ir.set_outputs(vec![y]);
+
+        let mut feeds: Vec<(&str, &[f32])> = vec![
+            ("q", q.as_slice()),
+            ("k", k.as_slice()),
+            ("v", v.as_slice()),
+            ("g", g.as_slice()),
+            ("beta", beta.as_slice()),
+        ];
+        if carry {
+            feeds.push(("state", state.as_slice()));
+        }
+        let mut c_cpu = Session::new(Device::Cpu).compile(g_ir.clone());
+        let cpu = c_cpu.run(&feeds).remove(0);
+
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let mut c_metal = Session::new(Device::Metal).compile(g_ir.clone());
+            let metal = c_metal.run(&feeds).remove(0);
+            let max_abs = cpu
+                .iter()
+                .zip(&metal)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "wave10_gdn_coal s={s} h={h} carry={carry} gpc={gpc} ckpt={with_ckpt} icb={icb_flag}: max_abs={max_abs:.6e}"
+            );
+            assert!(max_abs <= 1e-4, "wave10_gdn_coal max_abs={max_abs}");
+        }
+    }
+}
+
+#[test]
+fn wave10_sgemm_f32_m16_coal_and_sk_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _coal = rlx_ir::env::scoped("RLX_METAL_SGEMM_M16_COAL", "1");
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+
+    for &(m, k, n) in &[
+        (8usize, 2048usize, 257usize),
+        (9usize, 2048usize, 256usize),
+        (9usize, 4096usize, 2048usize),
+        (8usize, 2048usize, 4096usize),
+    ] {
+        let a: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.011).sin() * 0.5).collect();
+        let b: Vec<f32> = (0..k * n).map(|i| ((i as f32) * 0.007).cos() * 0.3).collect();
+
+        let mut g = Graph::new(&format!("wave10_sgemm_m16_{m}_{k}_{n}"));
+        let a_in = g.input("a", Shape::new(&[m, k], DType::F32));
+        let a_act = g.add_node(Op::Activation(Activation::Silu), vec![a_in], Shape::new(&[m, k], DType::F32));
+        let b_p = g.param("b", Shape::new(&[k, n], DType::F32));
+        let y = g.add_node(Op::MatMul, vec![a_act, b_p], Shape::new(&[m, n], DType::F32));
+        g.set_outputs(vec![y]);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param("b", &b);
+        let cpu = c_cpu.run(&[("a", a.as_slice())]).remove(0);
+
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let mut c_metal = Session::new(Device::Metal).compile(g.clone());
+            c_metal.set_param("b", &b);
+            let metal = c_metal.run(&[("a", a.as_slice())]).remove(0);
+            let max_abs = cpu
+                .iter()
+                .zip(&metal)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!("wave10_sgemm_m16 m={m} k={k} n={n} icb={icb_flag}: max_abs={max_abs:.6e}");
+            assert!(max_abs <= 1e-3, "wave10_sgemm_m16 max_abs={max_abs}");
+        }
+    }
+
+    // Concurrent-sibling + downstream consumer chain in ICB for split-K scratch safety:
+    // [T0(m=9,k=2048,n=256), T1(m=9,k=2048,n=256), T2=Silu(T0)+Silu(T1)].
+    let (mc, kc, nc) = (9usize, 2048usize, 256usize);
+    let ac: Vec<f32> = (0..mc * kc).map(|i| ((i as f32) * 0.013).sin() * 0.5).collect();
+    let b0: Vec<f32> = (0..kc * nc).map(|i| ((i as f32) * 0.009).cos() * 0.3).collect();
+    let b1: Vec<f32> = (0..kc * nc).map(|i| ((i as f32) * 0.017).sin() * 0.3).collect();
+
+    let mut gc = Graph::new("wave10_sgemm_sk_siblings");
+    let ain = gc.input("a", Shape::new(&[mc, kc], DType::F32));
+    let aact = gc.add_node(Op::Activation(Activation::Silu), vec![ain], Shape::new(&[mc, kc], DType::F32));
+    let b0p = gc.param("b0", Shape::new(&[kc, nc], DType::F32));
+    let b1p = gc.param("b1", Shape::new(&[kc, nc], DType::F32));
+    let t0 = gc.add_node(Op::MatMul, vec![aact, b0p], Shape::new(&[mc, nc], DType::F32));
+    let t1 = gc.add_node(Op::MatMul, vec![aact, b1p], Shape::new(&[mc, nc], DType::F32));
+    let s0 = gc.add_node(Op::Activation(Activation::Silu), vec![t0], Shape::new(&[mc, nc], DType::F32));
+    let s1 = gc.add_node(Op::Activation(Activation::Silu), vec![t1], Shape::new(&[mc, nc], DType::F32));
+    let out = gc.add_node(Op::Binary(BinaryOp::Add), vec![s0, s1], Shape::new(&[mc, nc], DType::F32));
+    gc.set_outputs(vec![out, t1]);
+
+    let mut c_cpuc = Session::new(Device::Cpu).compile(gc.clone());
+    c_cpuc.set_param("b0", &b0);
+    c_cpuc.set_param("b1", &b1);
+    let cpu_c = c_cpuc.run(&[("a", ac.as_slice())]);
+
+    let _icb1 = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+    let mut c_metc = Session::new(Device::Metal).compile(gc);
+    c_metc.set_param("b0", &b0);
+    c_metc.set_param("b1", &b1);
+    for iter in 0..8 {
+        let met_c = c_metc.run(&[("a", ac.as_slice())]);
+        let d0 = cpu_c[0].iter().zip(&met_c[0]).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        let d1 = cpu_c[1].iter().zip(&met_c[1]).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(d0 <= 1e-3 && d1 <= 1e-3, "wave10_sgemm_sk_siblings iter={iter}: d0={d0}, d1={d1}");
+    }
+}
+
+#[test]
+fn wave10_topk_argmax_split_direct_and_icb_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _split = rlx_ir::env::scoped("RLX_METAL_ARGMAX_SPLIT", "1");
+    for &(rows, dim) in &[(8usize, 248_320usize), (8usize, 4099usize)] {
+        let mut x: Vec<f32> = (0..rows * dim)
+            .map(|i| (((i * 37) % 997) as f32) * 0.001 - 0.5)
+            .collect();
+        // Inject deliberate equal-max ties across splits on rows 0 and 1: lower index must win.
+        x[123] = 42.5;
+        x[dim - 17] = 42.5;
+        x[dim + 2500] = 42.5;
+        x[dim + 100] = 42.5;
+
+        let mut g = Graph::new(&format!("wave10_argmax_{rows}_{dim}"));
+        let x_in = g.input("x", Shape::new(&[1, rows, dim], DType::F32));
+        let y = g.add_node(Op::TopK { k: 1 }, vec![x_in], Shape::new(&[1, rows, 1], DType::F32));
+        g.set_outputs(vec![y]);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        let cpu = c_cpu.run(&[("x", x.as_slice())]).remove(0);
+
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let mut c_metal = Session::new(Device::Metal).compile(g.clone());
+            let metal = c_metal.run(&[("x", x.as_slice())]).remove(0);
+            assert_eq!(cpu, metal, "wave10_argmax rows={rows} dim={dim} icb={icb_flag}");
+        }
+    }
+}
+
+#[test]
+fn wave10_icb_moe_route_dedup_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _moe = rlx_ir::env::scoped("RLX_METAL_MOE_GEMM", "1");
+    let _moe_small = rlx_ir::env::scoped("RLX_METAL_MOE_SMALL_M8", "1");
+    let _coal = rlx_ir::env::scoped("RLX_METAL_MOE_SMALL_COALESCED", "1");
+    let _reuse = rlx_ir::env::scoped("RLX_METAL_MOE_ROUTE_REUSE", "1");
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+
+    let dev = metal_device().expect("Metal device");
+    let arena = dev
+        .device
+        .new_buffer(64 * 1024, rlx_metal::mtl::MTLResourceOptions::StorageModeShared);
+
+    let (m, k, inter, experts) = (64usize, 256usize, 256usize, 32usize);
+    let x: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.013).sin() * 0.7).collect();
+    let idx: Vec<f32> = (0..m).map(|r| ((r * 7 + (r / 4)) % experts) as f32).collect();
+
+    let pack_bank = |rows: usize, cols: usize, ggml: rlx_gguf::GgmlType, seed: f32| -> Vec<u8> {
+        let mut packed = Vec::new();
+        for e in 0..experts {
+            let e_seed = seed + (e as f32) * 0.37;
+            let w_e: Vec<f32> = (0..rows * cols)
+                .map(|i| ((((i % 787) as f32) + e_seed) * 0.013 + (e as f32) * 0.19).sin() * 0.15)
+                .collect();
+            packed.extend(rlx_gguf::quantize(&w_e, ggml).expect("q"));
+        }
+        packed
+    };
+    let wg = pack_bank(k, inter, rlx_gguf::GgmlType::IQ4XS, 1.0);
+    let wu = pack_bank(k, inter, rlx_gguf::GgmlType::IQ4XS, 5.0);
+    let wd = pack_bank(inter, k, rlx_gguf::GgmlType::Q4K, 9.0);
+
+    let mut g = Graph::new("wave10_moe_route_dedup");
+    let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+    let e_in = g.input("e", Shape::new(&[m], DType::F32));
+    let wg_p = g.param("wg", Shape::new(&[wg.len()], DType::U8));
+    let wu_p = g.param("wu", Shape::new(&[wu.len()], DType::U8));
+    let wd_p = g.param("wd", Shape::new(&[wd.len()], DType::U8));
+    let gate = g.add_node(Op::DequantGroupedMatMul { scheme: QuantScheme::GgufIQ4XS }, vec![x_in, wg_p, e_in], Shape::new(&[m, inter], DType::F32));
+    let up = g.add_node(Op::DequantGroupedMatMul { scheme: QuantScheme::GgufIQ4XS }, vec![x_in, wu_p, e_in], Shape::new(&[m, inter], DType::F32));
+    let gate_a = g.add_node(Op::Activation(Activation::Silu), vec![gate], Shape::new(&[m, inter], DType::F32));
+    let sw = g.add_node(Op::Binary(BinaryOp::Mul), vec![gate_a, up], Shape::new(&[m, inter], DType::F32));
+    let down = g.add_node(Op::DequantGroupedMatMul { scheme: QuantScheme::GgufQ4K }, vec![sw, wd_p, e_in], Shape::new(&[m, k], DType::F32));
+    // Mutate `e_in` offset destination by appending another MoE with different `expert_idx` slot written by Add.
+    let e2 = g.add_node(Op::Activation(Activation::Abs), vec![e_in], Shape::new(&[m], DType::F32));
+    let gate2 = g.add_node(Op::DequantGroupedMatMul { scheme: QuantScheme::GgufIQ4XS }, vec![down, wg_p, e2], Shape::new(&[m, inter], DType::F32));
+    g.set_outputs(vec![down, gate2]);
+
+    let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+    c_cpu.set_param_typed("wg", &wg, DType::U8);
+    c_cpu.set_param_typed("wu", &wu, DType::U8);
+    c_cpu.set_param_typed("wd", &wd, DType::U8);
+    let cpu = c_cpu.run(&[("x", x.as_slice()), ("e", idx.as_slice())]);
+
+    let mut met_direct: Option<Vec<Vec<f32>>> = None;
+    for &(icb_flag, reuse_flag) in &[("0", "0"), ("1", "0"), ("1", "1")] {
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+        let _reuse = rlx_ir::env::scoped("RLX_METAL_MOE_ROUTE_REUSE", reuse_flag);
+        let mut c_met = Session::new(Device::Metal).compile(g.clone());
+        c_met.set_param_typed("wg", &wg, DType::U8);
+        c_met.set_param_typed("wu", &wu, DType::U8);
+        c_met.set_param_typed("wd", &wd, DType::U8);
+        let met = c_met.run(&[("x", x.as_slice()), ("e", idx.as_slice())]);
+
+        for i in 0..2 {
+            let peak = cpu[i].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let max_abs = cpu[i].iter().zip(&met[i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            eprintln!("route_dedup icb={icb_flag} reuse={reuse_flag} out[{i}] peak={peak:.4} max_abs={max_abs:.6e}");
+            assert!(max_abs <= 1e-3 * (1.0 + peak), "route_dedup icb={icb_flag} reuse={reuse_flag} out[{i}] max_abs={max_abs}");
+            if let Some(ref direct) = met_direct {
+                let d_abs = direct[i].iter().zip(&met[i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                eprintln!("route_dedup icb={icb_flag} reuse={reuse_flag} vs direct out[{i}] d_abs={d_abs:.6e}");
+                assert!(d_abs <= 1e-5, "route_dedup icb={icb_flag} reuse={reuse_flag} vs direct out[{i}] d_abs={d_abs}");
+            }
+        }
+        if met_direct.is_none() {
+            met_direct = Some(met);
+        }
+    }
+
+    // Direct ICB command count check + invalidation when an intervening op overwrites `expert_idx`:
+    // Sequence: [moe_g(e=2048), moe_u(e=2048), Silu(d), moe_d(e=2048), Silu(e=2048), moe_g2(e=2048)]
+    // -> moe_u skips (1 cmd), moe_d skips (1 cmd), Silu(2048) writes `e` -> moe_g2 MUST re-route (2 cmds) => 2+1+1+1+1+2 = 8 cmds (vs 10 without reuse).
+    let mk_moe = |dst: usize, scheme: QuantScheme| Thunk::DequantGroupedMatMulGguf {
+        input: 0,
+        w_q: icb_weight_tag_dummy(),
+        expert_idx: 2048,
+        dst,
+        m: 64,
+        k_dim: 256,
+        n: 256,
+        num_experts: 32,
+        scheme,
+        scale: None,
+    };
+    let thunks = vec![
+        mk_moe(4096, QuantScheme::GgufIQ4XS),
+        mk_moe(8192, QuantScheme::GgufIQ4XS),
+        Thunk::ActivationInPlace { data: 4096, len: 64 * 256, act: Activation::Silu, dt: rlx_metal::thunk::HalfFlag::F32 },
+        mk_moe(12288, QuantScheme::GgufQ4K),
+        Thunk::ActivationInPlace { data: 2048, len: 64, act: Activation::Silu, dt: rlx_metal::thunk::HalfFlag::F32 },
+        mk_moe(16384, QuantScheme::GgufIQ4XS),
+    ];
+    let segs = icb::compile_segments(&thunks, &arena, Some(&arena), &dev.device);
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs[0].segment.command_count, 8, "expected 2 route skips saving 2 cmds (10 -> 8)");
+
+    let _no_reuse = rlx_ir::env::scoped("RLX_METAL_MOE_ROUTE_REUSE", "0");
+    let segs_off = icb::compile_segments(&thunks, &arena, Some(&arena), &dev.device);
+    assert_eq!(segs_off.len(), 1);
+    assert_eq!(segs_off[0].segment.command_count, 10);
+}

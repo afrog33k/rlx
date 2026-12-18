@@ -6364,6 +6364,134 @@ kernel void sgemm_small_n_rows_off(
     }
 }
 
+// Coalesced small-M (2..=16) SGEMM: 32 lanes walk contiguous B columns, 8 simdgroups split K.
+kernel void sgemm_f32_m16_coal_off(
+    device const char* arena [[buffer(0)]],
+    constant ulong& a_off    [[buffer(1)]],
+    constant ulong& b_off    [[buffer(2)]],
+    constant ulong& c_off    [[buffer(3)]],
+    constant uint& M         [[buffer(4)]],
+    constant uint& K         [[buffer(5)]],
+    constant uint& N         [[buffer(6)]],
+    device const uchar* wbuf [[buffer(7)]],
+    uint2  tgid  [[threadgroup_position_in_grid]],
+    ushort2 tpitg [[thread_position_in_threadgroup]]
+) {
+    if (M == 0u || M > 16u || N == 0u) return;
+    const uint lane = tpitg.x;
+    const uint sgid = tpitg.y;
+    const uint col  = tgid.x * 32u + lane;
+    device const float* A = (device const float*)(arena + a_off);
+    device const float* B = (device const float*)(wbuf + b_off);
+    device float*       C = (device float*)(arena + c_off);
+    threadgroup float red[8][32];
+    const bool col_ok = col < N;
+    if (M <= 8u) {
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint k = sgid; k < K; k += 8u) {
+            const float bv = col_ok ? B[(ulong)k * N + col] : 0.0f;
+            for (uint r = 0u; r < M; ++r) {
+                acc[r] = fma(A[(ulong)r * K + k], bv, acc[r]);
+            }
+        }
+        for (uint r = 0u; r < M; ++r) {
+            if (r > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+            red[sgid][lane] = acc[r];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sgid == 0u && col_ok) {
+                C[(ulong)r * N + col] = ((red[0][lane] + red[1][lane]) + (red[2][lane] + red[3][lane]))
+                                      + ((red[4][lane] + red[5][lane]) + (red[6][lane] + red[7][lane]));
+            }
+        }
+    } else {
+        float acc[16] = {
+            0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
+        };
+        for (uint k = sgid; k < K; k += 8u) {
+            const float bv = col_ok ? B[(ulong)k * N + col] : 0.0f;
+            for (uint r = 0u; r < M; ++r) {
+                acc[r] = fma(A[(ulong)r * K + k], bv, acc[r]);
+            }
+        }
+        for (uint r = 0u; r < M; ++r) {
+            if (r > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+            red[sgid][lane] = acc[r];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sgid == 0u && col_ok) {
+                C[(ulong)r * N + col] = ((red[0][lane] + red[1][lane]) + (red[2][lane] + red[3][lane]))
+                                      + ((red[4][lane] + red[5][lane]) + (red[6][lane] + red[7][lane]));
+            }
+        }
+    }
+}
+
+// Split-K twin of `sgemm_f32_m16_coal_off`: stores [sk, M, N] partials into `scr` for `q8_0_sk_reduce`.
+kernel void sgemm_f32_m16_coal_sk_off(
+    device const char* arena [[buffer(0)]],
+    constant ulong& a_off    [[buffer(1)]],
+    constant ulong& b_off    [[buffer(2)]],
+    device float* scr        [[buffer(3)]],
+    constant uint& M         [[buffer(4)]],
+    constant uint& K         [[buffer(5)]],
+    constant uint& N         [[buffer(6)]],
+    device const uchar* wbuf [[buffer(7)]],
+    constant uint& sk        [[buffer(8)]],
+    uint2  tgid  [[threadgroup_position_in_grid]],
+    ushort2 tpitg [[thread_position_in_threadgroup]]
+) {
+    if (M == 0u || M > 16u || N == 0u || tgid.y >= sk) return;
+    const uint lane = tpitg.x;
+    const uint sgid = tpitg.y;
+    const uint col  = tgid.x * 32u + lane;
+    const uint s    = tgid.y;
+    const uint chunk = (K + sk - 1u) / sk;
+    const uint k_start = min(K, s * chunk);
+    const uint k_end   = min(K, (s + 1u) * chunk);
+    device const float* A = (device const float*)(arena + a_off);
+    device const float* B = (device const float*)(wbuf + b_off);
+    threadgroup float red[8][32];
+    const bool col_ok = col < N;
+    if (M <= 8u) {
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint k = k_start + sgid; k < k_end; k += 8u) {
+            const float bv = col_ok ? B[(ulong)k * N + col] : 0.0f;
+            for (uint r = 0u; r < M; ++r) {
+                acc[r] = fma(A[(ulong)r * K + k], bv, acc[r]);
+            }
+        }
+        for (uint r = 0u; r < M; ++r) {
+            if (r > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+            red[sgid][lane] = acc[r];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sgid == 0u && col_ok) {
+                scr[((ulong)s * M + r) * N + col] = ((red[0][lane] + red[1][lane]) + (red[2][lane] + red[3][lane]))
+                                                  + ((red[4][lane] + red[5][lane]) + (red[6][lane] + red[7][lane]));
+            }
+        }
+    } else {
+        float acc[16] = {
+            0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
+        };
+        for (uint k = k_start + sgid; k < k_end; k += 8u) {
+            const float bv = col_ok ? B[(ulong)k * N + col] : 0.0f;
+            for (uint r = 0u; r < M; ++r) {
+                acc[r] = fma(A[(ulong)r * K + k], bv, acc[r]);
+            }
+        }
+        for (uint r = 0u; r < M; ++r) {
+            if (r > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+            red[sgid][lane] = acc[r];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sgid == 0u && col_ok) {
+                scr[((ulong)s * M + r) * N + col] = ((red[0][lane] + red[1][lane]) + (red[2][lane] + red[3][lane]))
+                                                  + ((red[4][lane] + red[5][lane]) + (red[6][lane] + red[7][lane]));
+            }
+        }
+    }
+}
+
 // Compact small-K SGEMM (`K <= 32, M <= 256, N >= 64`): 1 column per thread,
 // 256 threads/TG, up to 24 rows/TG -> 5 TGs for (24,16,1025) instead of 33+ tiled TGs.
 kernel void sgemm_small_k(
@@ -6699,12 +6827,100 @@ kernel void topk_lastax(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        if (t == 0) {
-            dst[o * k + ki] = (float)bi[0];
-            pv = bv[0];
-            pi = bi[0];
+    if (t == 0) {
+        dst[o * k + ki] = (float)bi[0];
+        pv = bv[0];
+        pi = bi[0];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void argmax_split_f32(
+    device const char* arena [[buffer(0)]],
+    constant ulong& src_off  [[buffer(1)]],
+    device float* scr        [[buffer(2)]],
+    constant uint& axis_dim  [[buffer(3)]],
+    constant uint& splits    [[buffer(4)]],
+    uint2 tgid  [[threadgroup_position_in_grid]],
+    uint2 tpitg [[thread_position_in_threadgroup]]
+) {
+    threadgroup float bv[256];
+    threadgroup uint  bi[256];
+    const uint tid = tpitg.x;
+    const uint NONE = 0xffffffffu;
+    const uint o = tgid.y;
+    const uint s = tgid.x;
+    if (s >= splits) return;
+    const uint chunk = (axis_dim + splits - 1u) / splits;
+    const uint start = min(axis_dim, s * chunk);
+    const uint end   = min(axis_dim, (s + 1u) * chunk);
+    device const float* row = (device const float*)(arena + src_off) + (ulong)o * axis_dim;
+    float best = -INFINITY;
+    uint besti = NONE;
+    for (uint i = start + tid; i < end; i += 256u) {
+        const float v = row[i];
+        if (besti == NONE || v > best || (v == best && i < besti)) {
+            best = v;
+            besti = i;
+        }
+    }
+    bv[tid] = best;
+    bi[tid] = besti;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint step = 128u; step > 0u; step >>= 1u) {
+        if (tid < step) {
+            const float ov = bv[tid + step];
+            const uint  oi = bi[tid + step];
+            if (oi != NONE && (bi[tid] == NONE || ov > bv[tid] || (ov == bv[tid] && oi < bi[tid]))) {
+                bv[tid] = ov;
+                bi[tid] = oi;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        const ulong out_off = ((ulong)o * splits + s) * 2u;
+        scr[out_off + 0u] = bv[0];
+        scr[out_off + 1u] = as_type<float>(bi[0]);
+    }
+}
+
+kernel void argmax_reduce_f32(
+    device char* arena      [[buffer(0)]],
+    device const float* scr [[buffer(1)]],
+    constant ulong& dst_off [[buffer(2)]],
+    constant uint& splits   [[buffer(3)]],
+    uint tgid  [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup float bv[32];
+    threadgroup uint  bi[32];
+    const uint NONE = 0xffffffffu;
+    const uint o = tgid;
+    float v = -INFINITY;
+    uint idx = NONE;
+    if (tid < splits) {
+        const ulong off = ((ulong)o * splits + tid) * 2u;
+        v = scr[off + 0u];
+        idx = as_type<uint>(scr[off + 1u]);
+    }
+    bv[tid] = v;
+    bi[tid] = idx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            const float ov = bv[tid + s];
+            const uint  oi = bi[tid + s];
+            if (oi != NONE && (bi[tid] == NONE || ov > bv[tid] || (ov == bv[tid] && oi < bi[tid]))) {
+                bv[tid] = ov;
+                bi[tid] = oi;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        ((device float*)(arena + dst_off))[o] = float(bi[0]);
     }
 }
 
@@ -11911,23 +12127,24 @@ kernel void gated_delta_net_sg(
     const uint b = dims.x, s = dims.y, h = dims.z, n = dims.w;
     if (n != GDN_SG_N) return;
 
-    const uint tx = tpitg.x; // 0..31 within simdgroup
-    const uint ty = tpitg.y; // simdgroup index in threadgroup
+    const uint tx = tpitg.x; // 0..31 contiguous columns
+    const uint ty = tpitg.y; // 0..3 32-row slice of S[is][col]
     const uint bi = tgpig.z;
     const uint hi = tgpig.y;
-    const uint col = tgpig.x * GDN_SG_NSG + ty; // state column j
-    if (bi >= b || hi >= h || col >= n || tx >= 32u) return;
+    if (bi >= b || hi >= h || tgpig.x * 32u >= n || tx >= 32u || ty >= GDN_SG_NSG) return;
 
+    const uint col = tgpig.x * 32u + tx;
+    const uint is_base = ty * 32u;
     const float scale = rsqrt(float(n));
     const ulong s_base = state_off + (ulong)((bi * h + hi) * n * n);
     device float* s_mat = arena + s_base;
 
-    // Register tile of column `col`: S[is][col] for is = tx*4 .. tx*4+3.
-    float ls[GDN_SG_NSG];
+    threadgroup float tg_red[GDN_SG_NSG][32];
+    float ls[32];
     #pragma unroll
-    for (uint j = 0u; j < GDN_SG_NSG; ++j) {
-        const uint is = tx * GDN_SG_NSG + j;
-        ls[j] = (use_carry != 0u) ? s_mat[is * n + col] : 0.0f;
+    for (uint j = 0u; j < 32u; ++j) {
+        const uint is = is_base + j;
+        ls[j] = (use_carry != 0u) ? s_mat[(ulong)is * n + col] : 0.0f;
     }
 
     const uint hs_n = h * n;
@@ -11942,46 +12159,50 @@ kernel void gated_delta_net_sg(
 
         float s_k = 0.0f;
         #pragma unroll
-        for (uint j = 0u; j < GDN_SG_NSG; ++j) {
-            const uint is = tx * GDN_SG_NSG + j;
-            // per-channel decay uses the row/key channel `is`; per-head uses g_exp.
+        for (uint j = 0u; j < 32u; ++j) {
+            const uint is = is_base + j;
             const float a = (gate_per_channel != 0u) ? exp(arena[g_off + qkv_step + is]) : g_exp;
             ls[j] *= a;
             s_k += ls[j] * k_ptr[is];
         }
-        s_k = simd_sum(s_k);
+        if (ti > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_red[ty][tx] = s_k;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        s_k = (tg_red[0][tx] + tg_red[1][tx]) + (tg_red[2][tx] + tg_red[3][tx]);
 
         const float d = (v_ptr[col] - s_k) * beta_t;
 
         float y = 0.0f;
         #pragma unroll
-        for (uint j = 0u; j < GDN_SG_NSG; ++j) {
-            const uint is = tx * GDN_SG_NSG + j;
+        for (uint j = 0u; j < 32u; ++j) {
+            const uint is = is_base + j;
             ls[j] += k_ptr[is] * d;
             y += ls[j] * q_ptr[is];
         }
-        y = simd_sum(y);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_red[ty][tx] = y;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (tx == 0u) {
-            arena[dst_off + qkv_step + col] = y * scale;
+        if (ty == 0u) {
+            const float yt = (tg_red[0][tx] + tg_red[1][tx]) + (tg_red[2][tx] + tg_red[3][tx]);
+            arena[dst_off + qkv_step + col] = yt * scale;
         }
         if (save_ckpt) {
             const ulong out_elems = ulong(b) * ulong(s) * ulong(hs_n);
             const ulong ckpt_base = dst_off + out_elems
                 + (ulong(bi * s + ti) * ulong(h) + ulong(hi)) * ulong(n) * ulong(n);
             #pragma unroll
-            for (uint j = 0u; j < GDN_SG_NSG; ++j) {
-                const uint is = tx * GDN_SG_NSG + j;
+            for (uint j = 0u; j < 32u; ++j) {
+                const uint is = is_base + j;
                 arena[ckpt_base + ulong(is) * ulong(n) + ulong(col)] = ls[j];
             }
         }
     }
 
-    // Write column back (carry / next step).
     #pragma unroll
-    for (uint j = 0u; j < GDN_SG_NSG; ++j) {
-        const uint is = tx * GDN_SG_NSG + j;
-        s_mat[is * n + col] = ls[j];
+    for (uint j = 0u; j < 32u; ++j) {
+        const uint is = is_base + j;
+        s_mat[(ulong)is * n + col] = ls[j];
     }
 }
 
@@ -17476,6 +17697,8 @@ pub struct Kernels {
     pub df_matmul: LazyPipeline,
     pub df_sum: LazyPipeline,
     pub topk_lastax: LazyPipeline,
+    pub argmax_split_f32: LazyPipeline,
+    pub argmax_reduce_f32: LazyPipeline,
     pub grouped_matmul: LazyPipeline,
     pub grouped_gemv_splitk: LazyPipeline,
     pub grouped_gemv_splitk_bt: LazyPipeline,
@@ -17488,6 +17711,8 @@ pub struct Kernels {
     pub gemv_small_n_f32_off: LazyPipeline,
     pub sgemm_small_n_rows: LazyPipeline,
     pub sgemm_small_n_rows_off: LazyPipeline,
+    pub sgemm_f32_m16_coal_off: LazyPipeline,
+    pub sgemm_f32_m16_coal_sk_off: LazyPipeline,
     pub scatter_add_zero: LazyPipeline,
     pub scatter_add_accumulate: LazyPipeline,
     pub transpose_nd: LazyPipeline,
@@ -18603,6 +18828,8 @@ impl Kernels {
             reduce_axes: pipeline("reduce_axes"),
             reduce_axes_simd_f32: pipeline("reduce_axes_simd_f32"),
             topk_lastax: pipeline("topk_lastax"),
+            argmax_split_f32: pipeline("argmax_split_f32"),
+            argmax_reduce_f32: pipeline("argmax_reduce_f32"),
             grouped_matmul: pipeline("grouped_matmul"),
             grouped_gemv_splitk: pipeline("grouped_gemv_splitk"),
             grouped_gemv_splitk_bt: pipeline("grouped_gemv_splitk_bt"),
@@ -18613,6 +18840,8 @@ impl Kernels {
             gemv_small_n_f32_off: pipeline("gemv_small_n_f32_off"),
             sgemm_small_n_rows: pipeline("sgemm_small_n_rows"),
             sgemm_small_n_rows_off: pipeline("sgemm_small_n_rows_off"),
+            sgemm_f32_m16_coal_off: pipeline("sgemm_f32_m16_coal_off"),
+            sgemm_f32_m16_coal_sk_off: pipeline("sgemm_f32_m16_coal_sk_off"),
             scatter_add_zero: pipeline("scatter_add_zero"),
             scatter_add_accumulate: pipeline("scatter_add_accumulate"),
             transpose_nd: pipeline("transpose_nd"),

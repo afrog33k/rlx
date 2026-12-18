@@ -941,6 +941,17 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                 && weight_ok(b)
                 && !crate::thunk::is_weight_off(*a)
                 && !crate::thunk::is_weight_off(*c);
+            let m16_coal = plain_f32w
+                && crate::blas::sgemm_m16_coal_ok(*m as usize, *k as usize, *n as usize);
+            let m16_coal_cmds = if m16_coal {
+                Some(if crate::blas::sgemm_m16_coal_sk(*m as usize, *k as usize, *n as usize) > 1 {
+                    2u64
+                } else {
+                    1u64
+                })
+            } else {
+                None
+            };
             let small = crate::blas::small_n_gemv(*m as usize, *n as usize);
             let small_k = plain_f32w && crate::blas::small_k_sgemm(*m as usize, *k as usize, *n as usize);
             let variant =
@@ -966,16 +977,19 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                     variant,
                     crate::cost::SgemmVariant::Simd | crate::cost::SgemmVariant::SimdPadded
                 );
-            (*m == 1
-                && plain_f32w
-                && (small || small_k || (*n >= 64 && splitk)))
-            .then_some(1)
-            .or(f16w_mma_rows.then_some(1))
-            .or(bf16_rows.then_some(1))
-            .or(small_any_m.then_some(1))
-            .or(small_k.then_some(1))
-            .or(steel_sgemm.then_some(1))
-            .or(tiled_simd.then_some(1))
+            m16_coal_cmds
+                .or_else(|| {
+                    (*m == 1
+                        && plain_f32w
+                        && (small || small_k || (*n >= 64 && splitk)))
+                    .then_some(1)
+                })
+                .or(f16w_mma_rows.then_some(1))
+                .or(bf16_rows.then_some(1))
+                .or(small_any_m.then_some(1))
+                .or(small_k.then_some(1))
+                .or(steel_sgemm.then_some(1))
+                .or(tiled_simd.then_some(1))
         }
         // `data`'s index table stays in the arena; `meta` needs 4 + rank*2 u32s.
         Thunk::GatherElements {
@@ -1012,7 +1026,22 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                 ))
             .then_some(1)
         }
-        Thunk::TopK { src, dst, .. } => (off_ok(src) && off_ok(dst)).then_some(1),
+        Thunk::TopK {
+            src,
+            dst,
+            outer,
+            axis_dim,
+            k,
+        } => {
+            if crate::backend::encode::ops::topk_argmax_split_ok(*outer, *axis_dim, *k) > 0
+                && !crate::thunk::is_weight_off(*src)
+                && !crate::thunk::is_weight_off(*dst)
+            {
+                Some(2)
+            } else {
+                (off_ok(src) && off_ok(dst)).then_some(1)
+            }
+        }
         // The float4 out-of-place kernels (`gelu_approx_out4` / `silu_out4`) are
         // one command. Every other f32 activation is `copy_f32` into `dst`
         // followed by the in-place kernel on `dst` — the per-op fallback,
@@ -1557,6 +1586,7 @@ fn encode_icb_commands(
     let mut cmd_idx = 0usize;
     let mut fenced = 0usize;
     let mut wave_uses_q8_scr = false;
+    let mut last_small_moe_route: Option<(usize, u32, u32)> = None;
     let mut i = 0usize;
     while i < icb_thunks.len() {
         let (t, abs_idx) = icb_thunks[i];
@@ -1567,6 +1597,17 @@ fn encode_icb_commands(
         if let Some(run) = q8_multi_run(icb_thunks, i, has_weight, barriers) {
             if trace {
                 eprintln!("[icb] encode cmd {cmd_idx} (q8_0 multi x{})", run.items.len());
+            }
+            if let Some((e_off, e_m, _)) = last_small_moe_route {
+                let e_range = rlx_ir::arena_range::ByteRange::f32_elems(e_off, e_m as usize);
+                if run.items.iter().any(|&(_, _, dst_off, n_dim)| {
+                    e_range.overlaps(&rlx_ir::arena_range::ByteRange::f32_elems(
+                        dst_off,
+                        (run.m as usize) * (n_dim as usize),
+                    ))
+                }) {
+                    last_small_moe_route = None;
+                }
             }
             let cmd = icb.indirect_compute_command_at_index(cmd_idx as u64);
             let cb_off = cmd_idx * CONSTANTS_BYTES_PER_CMD;
@@ -1605,6 +1646,30 @@ fn encode_icb_commands(
         if trace {
             eprintln!("[icb] encode cmd {cmd_idx}");
         }
+        let small_moe_key = match t {
+            Thunk::DequantGroupedMatMulGguf {
+                expert_idx,
+                m,
+                k_dim,
+                n,
+                num_experts,
+                scheme,
+                ..
+            } if crate::backend::encode::ops::moe_small_grouped_ok(
+                *scheme,
+                *m as usize,
+                *k_dim as usize,
+                *n as usize,
+                *num_experts as usize,
+            ) =>
+            {
+                Some((*expert_idx, *m, *num_experts))
+            }
+            _ => None,
+        };
+        let skip_small_moe_route = small_moe_key.is_some()
+            && last_small_moe_route == small_moe_key
+            && rlx_ir::env::var("RLX_METAL_MOE_ROUTE_REUSE").as_deref() != Some("0");
         let cmd = icb.indirect_compute_command_at_index(cmd_idx as u64);
         let cb_off = cmd_idx * CONSTANTS_BYTES_PER_CMD;
         encode_thunk_into_icb(
@@ -1623,11 +1688,24 @@ fn encode_icb_commands(
             constants,
             cb_off,
             kk,
+            skip_small_moe_route,
         );
         let uses_scr = match t {
             Thunk::DequantMatMulGguf { m, k, n, scheme, x_f16, dst_f16, .. } => {
                 !*x_f16 && !*dst_f16 && q8_sk_count(*m, *k, *n, *scheme) > 1
                     && !(*m == 1 && q8_col_slab.is_some() && k.is_multiple_of(32) && *n > 0 && q8_col_sk(*k, *n) == 1)
+            }
+            Thunk::Sgemm { m, k, n, dt, b_f16, b_bf16, a_f16, ta, tb, .. } => {
+                matches!(dt, crate::thunk::HalfFlag::F32)
+                    && !*ta
+                    && !*tb
+                    && !*a_f16
+                    && !*b_f16
+                    && !*b_bf16
+                    && crate::blas::sgemm_m16_coal_sk(*m as usize, *k as usize, *n as usize) > 1
+            }
+            Thunk::TopK { outer, axis_dim, k, .. } => {
+                crate::backend::encode::ops::topk_argmax_split_ok(*outer, *axis_dim, *k) > 0
             }
             _ => false,
         };
@@ -1650,7 +1728,35 @@ fn encode_icb_commands(
         if let Thunk::CustomGpuOp { kernel, attrs, .. } = t {
             fenced += kernel.icb_internal_barriers(attrs) as usize;
         }
-        cmd_idx += icb_cmd_count(t, has_weight).unwrap_or(1) as usize;
+        let cmds_used = if small_moe_key.is_some() {
+            last_small_moe_route = small_moe_key;
+            if skip_small_moe_route { 1 } else { 2 }
+        } else {
+            if matches!(
+                t,
+                Thunk::DequantGroupedMatMulGguf { .. }
+                    | Thunk::MoeW13SwiGluGguf { .. }
+                    | Thunk::MoeSteelGroupedGguf { .. }
+            ) {
+                last_small_moe_route = None;
+            } else if let Some((e_off, e_m, _)) = last_small_moe_route {
+                match crate::thunk::hazard_io(t) {
+                    None => last_small_moe_route = None,
+                    Some((_, writes)) => {
+                        let e_range = rlx_ir::arena_range::ByteRange::f32_elems(e_off, e_m as usize);
+                        let arena_writes: Vec<_> = writes
+                            .into_iter()
+                            .filter(|w| w.off < (1usize << 61))
+                            .collect();
+                        if crate::thunk::ranges_hazard(&[e_range], &arena_writes) {
+                            last_small_moe_route = None;
+                        }
+                    }
+                }
+            }
+            icb_cmd_count(t, has_weight).unwrap_or(1) as usize
+        };
+        cmd_idx += cmds_used;
         i += 1;
     }
     (cmd_idx, fenced)
@@ -2465,6 +2571,7 @@ fn encode_thunk_into_icb(
     constants_buf: &Buffer,
     cb_off: usize,
     k: &IcbKernels,
+    skip_small_moe_route: bool,
 ) {
     use rlx_ir::op::{Activation, BinaryOp};
 
@@ -3052,7 +3159,7 @@ fn encode_thunk_into_icb(
             let nsg = 4u64;
             cmd.concurrent_dispatch_threadgroups(
                 MTLSize {
-                    width: (*state_size as u64).div_ceil(nsg),
+                    width: (*state_size as u64).div_ceil(32),
                     height: *heads as u64,
                     depth: *batch as u64,
                 },
@@ -3755,27 +3862,32 @@ fn encode_thunk_into_icb(
                 };
                 let u32b = |v: u32| v.to_ne_bytes();
                 let u64b = |v: u64| v.to_ne_bytes();
-                let (c0, o0) = (
-                    icb.indirect_compute_command_at_index(cmd_idx as u64),
-                    cb_off,
-                );
-                c0.set_compute_pipeline_state(kk.moe_small_route_u32.icb());
-                c0.set_kernel_buffer(0, Some(&**arena), 0);
-                c0.set_kernel_buffer(1, Some(route), 0);
-                put(c0, o0, 2, &u64b(*expert_idx as u64));
-                put(c0, o0, 3, &u32b(*m));
-                put(c0, o0, 4, &u32b(*num_experts));
-                put(c0, o0, 5, &u32b(sorted_at));
-                put(c0, o0, 6, &u32b(tile_at));
-                c0.concurrent_dispatch_threadgroups(
-                    MTLSize { width: 1, height: 1, depth: 1 },
-                    MTLSize { width: 256, height: 1, depth: 1 },
-                );
-                let (c1, o1) = (
-                    icb.indirect_compute_command_at_index((cmd_idx + 1) as u64),
-                    cb_off + CONSTANTS_BYTES_PER_CMD,
-                );
-                c1.set_barrier();
+                let (c1, o1) = if skip_small_moe_route {
+                    (cmd, cb_off)
+                } else {
+                    let (c0, o0) = (
+                        icb.indirect_compute_command_at_index(cmd_idx as u64),
+                        cb_off,
+                    );
+                    c0.set_compute_pipeline_state(kk.moe_small_route_u32.icb());
+                    c0.set_kernel_buffer(0, Some(&**arena), 0);
+                    c0.set_kernel_buffer(1, Some(route), 0);
+                    put(c0, o0, 2, &u64b(*expert_idx as u64));
+                    put(c0, o0, 3, &u32b(*m));
+                    put(c0, o0, 4, &u32b(*num_experts));
+                    put(c0, o0, 5, &u32b(sorted_at));
+                    put(c0, o0, 6, &u32b(tile_at));
+                    c0.concurrent_dispatch_threadgroups(
+                        MTLSize { width: 1, height: 1, depth: 1 },
+                        MTLSize { width: 256, height: 1, depth: 1 },
+                    );
+                    let (c1, o1) = (
+                        icb.indirect_compute_command_at_index((cmd_idx + 1) as u64),
+                        cb_off + CONSTANTS_BYTES_PER_CMD,
+                    );
+                    c1.set_barrier();
+                    (c1, o1)
+                };
                 let coalesced = crate::backend::encode::ops::moe_small_grouped_coalesced();
                 let (pipe, cols_per_tg) = match scheme {
                     rlx_ir::quant::QuantScheme::GgufNVFP4 => (kk.nvfp4_mm_grouped_m8_f16.icb(), 32u64),
@@ -4436,7 +4548,7 @@ fn encode_thunk_into_icb(
         // buffers at offset 0, the byte offsets as `ulong` constants (the same
         // contract the dequant GEMVs use).
         Thunk::Sgemm {
-            a, b, c, m, k: kk_dim, n, b_f16, b_bf16, ..
+            a, b, c, m, k: kk_dim, n, dt, b_f16, b_bf16, a_f16, ta, tb,
         } => {
             let kernels = crate::kernels::kernels();
             let (a_buf, a_off) = icb_resolve_off(*a, arena, weight_buffer);
@@ -4508,6 +4620,71 @@ fn encode_thunk_into_icb(
                         depth: 1,
                     },
                     MTLSize { width: tx, height: ty, depth: 1 },
+                );
+                let _ = (a_buf, c_buf);
+                return;
+            }
+            if matches!(dt, crate::thunk::HalfFlag::F32)
+                && !*a_f16
+                && !*ta
+                && !*tb
+                && crate::blas::sgemm_m16_coal_ok(*m as usize, *kk_dim as usize, *n as usize)
+            {
+                write_u32_at(32, *m);
+                let sk = crate::blas::sgemm_m16_coal_sk(*m as usize, *kk_dim as usize, *n as usize);
+                if sk > 1
+                    && (*m as u64 * *n as u64 * sk as u64) <= 524_288
+                    && let Ok(scr) = kernels.q8_split_scratch()
+                {
+                    let cb1 = cb_off + CONSTANTS_BYTES_PER_CMD;
+                    write_u32_at(36, sk);
+                    unsafe {
+                        let p = constants_buf.contents() as *mut u8;
+                        std::ptr::write(p.add(cb1) as *mut u64, c_off as u64);
+                        std::ptr::write(p.add(cb1 + 8) as *mut u32, *m);
+                        std::ptr::write(p.add(cb1 + 12) as *mut u32, *n);
+                        std::ptr::write(p.add(cb1 + 16) as *mut u32, sk);
+                    }
+                    cmd.set_compute_pipeline_state(kernels.sgemm_f32_m16_coal_sk_off.icb());
+                    cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                    cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_at(0));
+                    cmd.set_kernel_buffer(2, Some(&**constants_buf), cb_at(8));
+                    cmd.set_kernel_buffer(3, Some(scr), 0);
+                    cmd.set_kernel_buffer(4, Some(&**constants_buf), cb_at(32));
+                    cmd.set_kernel_buffer(5, Some(&**constants_buf), cb_at(24));
+                    cmd.set_kernel_buffer(6, Some(&**constants_buf), cb_at(28));
+                    cmd.set_kernel_buffer(7, Some(&**b_buf), 0);
+                    cmd.set_kernel_buffer(8, Some(&**constants_buf), cb_at(36));
+                    cmd.concurrent_dispatch_threadgroups(
+                        MTLSize { width: (*n as u64).div_ceil(32), height: sk as u64, depth: 1 },
+                        MTLSize { width: 32, height: 8, depth: 1 },
+                    );
+                    let c1 = icb.indirect_compute_command_at_index((cmd_idx + 1) as u64);
+                    c1.set_barrier();
+                    c1.set_compute_pipeline_state(kernels.q8_0_sk_reduce.icb());
+                    c1.set_kernel_buffer(0, Some(&**arena), 0);
+                    c1.set_kernel_buffer(1, Some(scr), 0);
+                    c1.set_kernel_buffer(2, Some(&**constants_buf), cb1 as u64);
+                    c1.set_kernel_buffer(3, Some(&**constants_buf), (cb1 + 8) as u64);
+                    c1.set_kernel_buffer(4, Some(&**constants_buf), (cb1 + 12) as u64);
+                    c1.set_kernel_buffer(5, Some(&**constants_buf), (cb1 + 16) as u64);
+                    c1.concurrent_dispatch_threads(
+                        MTLSize { width: *n as u64, height: *m as u64, depth: 1 },
+                        MTLSize { width: 256u64.min(*n as u64).max(1), height: 1, depth: 1 },
+                    );
+                    resources.borrow_mut().push(scr);
+                    let _ = (a_buf, c_buf);
+                    return;
+                }
+                cmd.set_compute_pipeline_state(kernels.sgemm_f32_m16_coal_off.icb());
+                cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                for (idx, off) in [(1u64, 0usize), (2, 8), (3, 16), (4, 32), (5, 24), (6, 28)] {
+                    cmd.set_kernel_buffer(idx, Some(&**constants_buf), cb_at(off));
+                }
+                cmd.set_kernel_buffer(7, Some(&**b_buf), 0);
+                cmd.concurrent_dispatch_threadgroups(
+                    MTLSize { width: (*n as u64).div_ceil(32), height: 1, depth: 1 },
+                    MTLSize { width: 32, height: 8, depth: 1 },
                 );
                 let _ = (a_buf, c_buf);
                 return;
@@ -4764,8 +4941,46 @@ fn encode_thunk_into_icb(
             axis_dim,
             k: top_k,
         } => {
+            let splits = crate::backend::encode::ops::topk_argmax_split_ok(*outer, *axis_dim, *top_k);
+            let kk = crate::kernels::kernels();
+            if splits > 0
+                && let Ok(scr) = kk.q8_split_scratch()
+            {
+                write_u64_at(0, *src as u64);
+                write_u32_at(8, *axis_dim);
+                write_u32_at(12, splits);
+                let cb1 = cb_off + CONSTANTS_BYTES_PER_CMD;
+                unsafe {
+                    let p = constants_buf.contents() as *mut u8;
+                    std::ptr::write(p.add(cb1) as *mut u64, *dst as u64);
+                    std::ptr::write(p.add(cb1 + 8) as *mut u32, splits);
+                }
+                cmd.set_compute_pipeline_state(kk.argmax_split_f32.icb());
+                cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_at(0));
+                cmd.set_kernel_buffer(2, Some(scr), 0);
+                cmd.set_kernel_buffer(3, Some(&**constants_buf), cb_at(8));
+                cmd.set_kernel_buffer(4, Some(&**constants_buf), cb_at(12));
+                cmd.concurrent_dispatch_threadgroups(
+                    MTLSize { width: splits as u64, height: *outer as u64, depth: 1 },
+                    MTLSize { width: 256, height: 1, depth: 1 },
+                );
+                let c1 = icb.indirect_compute_command_at_index((cmd_idx + 1) as u64);
+                c1.set_barrier();
+                c1.set_compute_pipeline_state(kk.argmax_reduce_f32.icb());
+                c1.set_kernel_buffer(0, Some(&**arena), 0);
+                c1.set_kernel_buffer(1, Some(scr), 0);
+                c1.set_kernel_buffer(2, Some(&**constants_buf), cb1 as u64);
+                c1.set_kernel_buffer(3, Some(&**constants_buf), (cb1 + 8) as u64);
+                c1.concurrent_dispatch_threadgroups(
+                    MTLSize { width: *outer as u64, height: 1, depth: 1 },
+                    MTLSize { width: 32, height: 1, depth: 1 },
+                );
+                resources.borrow_mut().push(scr);
+                return;
+            }
             write_u32s(&[*axis_dim, *top_k]);
-            cmd.set_compute_pipeline_state(crate::kernels::kernels().topk_lastax.icb());
+            cmd.set_compute_pipeline_state(kk.topk_lastax.icb());
             cmd.set_kernel_buffer(0, Some(&**arena), *src as u64);
             cmd.set_kernel_buffer(1, Some(&**arena), *dst as u64);
             cmd.set_kernel_buffer(2, Some(&**constants_buf), cb_arg(0));

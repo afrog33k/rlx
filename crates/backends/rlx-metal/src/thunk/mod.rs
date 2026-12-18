@@ -3693,7 +3693,7 @@ fn note_thunk_io_gap(t: &Thunk) {
 /// Opaque (returns `None`) for a custom op whose kernel writes beyond its
 /// `output` slot, for a routed NVFP4 GEMV (it may write the shared worklist
 /// buffer), and for every `Thunk` variant `mlp_io` does not model.
-fn hazard_io(
+pub(crate) fn hazard_io(
     t: &Thunk,
 ) -> Option<(
     Vec<rlx_ir::arena_range::ByteRange>,
@@ -4120,7 +4120,7 @@ fn hazard_io(
 /// is treated as its base byte, which keeps the test at least as conservative as
 /// an offset-equality check while still catching a view that starts inside a
 /// known extent.
-fn ranges_hazard(
+pub(crate) fn ranges_hazard(
     a: &[rlx_ir::arena_range::ByteRange],
     b: &[rlx_ir::arena_range::ByteRange],
 ) -> bool {

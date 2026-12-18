@@ -219,6 +219,29 @@ pub(crate) fn small_n_rows_sgemm(m: usize, n: usize) -> bool {
         && rlx_ir::env::var("RLX_METAL_GEMV_SMALL_N").as_deref() != Some("0")
 }
 
+/// Coalesced small-M (`2..=16`) FP32 SGEMM (`sgemm_f32_m16_coal_off` / `_sk_off`),
+/// default ON (opt-out `RLX_METAL_SGEMM_M16_COAL=0`).
+pub(crate) fn sgemm_m16_coal_ok(m: usize, k: usize, n: usize) -> bool {
+    (2..=16).contains(&m)
+        && n >= 64
+        && k >= 256
+        && rlx_ir::env::var("RLX_METAL_SGEMM_M16_COAL").as_deref() != Some("0")
+}
+
+pub(crate) fn sgemm_m16_coal_sk(m: usize, k: usize, n: usize) -> u32 {
+    if !sgemm_m16_coal_ok(m, k, n) {
+        return 1;
+    }
+    let n_grps = (n as u32).div_ceil(32);
+    let target = if k >= 4096 { 128u32 } else { 64u32 };
+    if n_grps >= target {
+        return 1;
+    }
+    let max_k = ((k as u32) / 64).max(1);
+    let max_scr = 524_288u32 / ((m * n) as u32).max(1);
+    target.div_ceil(n_grps).min(max_k).min(max_scr).clamp(1, 16)
+}
+
 pub fn metal_sgemm_bufs(
     enc: &ComputeCommandEncoderRef,
     a: &Buffer,
@@ -234,6 +257,69 @@ pub fn metal_sgemm_bufs(
     let m_u = m as u32;
     let k_u = k as u32;
     let n_u = n as u32;
+    if sgemm_m16_coal_ok(m, k, n) && std::ptr::eq(a as *const _, c as *const _) {
+        let kk = kernels();
+        let a_u = a_off as u64;
+        let b_u = b_off as u64;
+        let c_u = c_off as u64;
+        let sk = sgemm_m16_coal_sk(m, k, n);
+        if sk > 1
+            && (m as u64 * n as u64 * sk as u64) <= 524_288
+            && let Ok(scr) = kk.q8_split_scratch()
+        {
+            enc.memory_barrier_buffers();
+            enc.set_compute_pipeline_state(&kk.sgemm_f32_m16_coal_sk_off);
+            enc.set_buffer(0, Some(a), 0);
+            enc.set_bytes(1, 8, &a_u as *const _ as *const _);
+            enc.set_bytes(2, 8, &b_u as *const _ as *const _);
+            enc.set_buffer(3, Some(scr), 0);
+            enc.set_bytes(4, 4, &m_u as *const _ as *const _);
+            enc.set_bytes(5, 4, &k_u as *const _ as *const _);
+            enc.set_bytes(6, 4, &n_u as *const _ as *const _);
+            enc.set_buffer(7, Some(b), 0);
+            enc.set_bytes(8, 4, &sk as *const _ as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize {
+                    width: (n as u64).div_ceil(32),
+                    height: sk as u64,
+                    depth: 1,
+                },
+                MTLSize { width: 32, height: 8, depth: 1 },
+            );
+            enc.memory_barrier_buffers();
+            enc.set_compute_pipeline_state(&kk.q8_0_sk_reduce);
+            enc.set_buffer(0, Some(c), 0);
+            enc.set_buffer(1, Some(scr), 0);
+            enc.set_bytes(2, 8, &c_u as *const _ as *const _);
+            enc.set_bytes(3, 4, &m_u as *const _ as *const _);
+            enc.set_bytes(4, 4, &n_u as *const _ as *const _);
+            enc.set_bytes(5, 4, &sk as *const _ as *const _);
+            enc.dispatch_threads(
+                MTLSize { width: n as u64, height: m as u64, depth: 1 },
+                MTLSize { width: 256u64.min(n as u64).max(1), height: 1, depth: 1 },
+            );
+            enc.memory_barrier_buffers();
+            return;
+        }
+        enc.set_compute_pipeline_state(&kk.sgemm_f32_m16_coal_off);
+        enc.set_buffer(0, Some(a), 0);
+        enc.set_bytes(1, 8, &a_u as *const _ as *const _);
+        enc.set_bytes(2, 8, &b_u as *const _ as *const _);
+        enc.set_bytes(3, 8, &c_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &m_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &k_u as *const _ as *const _);
+        enc.set_bytes(6, 4, &n_u as *const _ as *const _);
+        enc.set_buffer(7, Some(b), 0);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: (n as u64).div_ceil(32),
+                height: 1,
+                depth: 1,
+            },
+            MTLSize { width: 32, height: 8, depth: 1 },
+        );
+        return;
+    }
     enc.set_buffer(0, Some(a), a_off as u64);
     enc.set_buffer(1, Some(b), b_off as u64);
     enc.set_buffer(2, Some(c), c_off as u64);

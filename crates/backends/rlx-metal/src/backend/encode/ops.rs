@@ -10172,7 +10172,7 @@ pub(crate) fn encode_gated_delta_net(
     if use_sg {
         const NSG: u64 = 4;
         let grid = crate::mtl::MTLSize {
-            width: (state_size as u64) / NSG,
+            width: (state_size as u64).div_ceil(32),
             height: heads as u64,
             depth: batch as u64,
         };
@@ -12815,6 +12815,20 @@ pub(crate) fn encode_grouped_matmul(
     enc.dispatch_threads(grid, tg);
 }
 
+/// Split-axis argmax split count for `TopK { k: 1, axis_dim >= 4096 }`, default 16
+/// (opt-out `RLX_METAL_ARGMAX_SPLIT=0`).
+pub(crate) fn topk_argmax_split_ok(outer: u32, axis_dim: u32, k_val: u32) -> u32 {
+    if k_val == 1
+        && axis_dim >= 4096
+        && (outer as u64 * 16 * 2) <= 524_288
+        && rlx_ir::env::var("RLX_METAL_ARGMAX_SPLIT").as_deref() != Some("0")
+    {
+        16
+    } else {
+        0
+    }
+}
+
 pub(crate) fn encode_topk(
     enc: &crate::mtl::ComputeCommandEncoderRef,
     k: &crate::kernels::Kernels,
@@ -12825,6 +12839,36 @@ pub(crate) fn encode_topk(
     axis_dim: u32,
     k_val: u32,
 ) {
+    let splits = topk_argmax_split_ok(outer, axis_dim, k_val);
+    if splits > 0
+        && let Ok(scr) = k.q8_split_scratch()
+    {
+        enc.memory_barrier_buffers();
+        let s_u = src as u64;
+        let d_u = dst as u64;
+        enc.set_compute_pipeline_state(&k.argmax_split_f32);
+        enc.set_buffer(0, Some(buffer), 0);
+        enc.set_bytes(1, 8, &s_u as *const u64 as *const _);
+        enc.set_buffer(2, Some(scr), 0);
+        enc.set_bytes(3, 4, &axis_dim as *const u32 as *const _);
+        enc.set_bytes(4, 4, &splits as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize { width: splits as u64, height: outer as u64, depth: 1 },
+            crate::mtl::MTLSize { width: 256, height: 1, depth: 1 },
+        );
+        enc.memory_barrier_buffers();
+        enc.set_compute_pipeline_state(&k.argmax_reduce_f32);
+        enc.set_buffer(0, Some(buffer), 0);
+        enc.set_buffer(1, Some(scr), 0);
+        enc.set_bytes(2, 8, &d_u as *const u64 as *const _);
+        enc.set_bytes(3, 4, &splits as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize { width: outer as u64, height: 1, depth: 1 },
+            crate::mtl::MTLSize { width: 32, height: 1, depth: 1 },
+        );
+        enc.memory_barrier_buffers();
+        return;
+    }
     enc.set_compute_pipeline_state(&k.topk_lastax);
     enc.set_buffer(0, Some(buffer), src as u64);
     enc.set_buffer(1, Some(buffer), dst as u64);
