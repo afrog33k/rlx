@@ -7558,6 +7558,11 @@ impl MetalExecutable {
                     encode_qwen4_gdn_lazy_fused3(enc, k, &self.arena.buffer, args);
                 }
 
+                Thunk::Qwen4GdnGatedRmsNorm { args } => {
+                    let enc = e!();
+                    encode_qwen4_gdn_gated_rms_norm(enc, k, &self.arena.buffer, args);
+                }
+
                 Thunk::Qwen4HcCollapse {
                     x,
                     w_q,
@@ -10871,6 +10876,44 @@ impl MetalExecutable {
                             scheme: *scheme,
                         });
                     }
+                }
+
+                Thunk::MoeGateUpSwiGluGguf {
+                    input,
+                    w_gate,
+                    w_up,
+                    expert_idx,
+                    dst,
+                    m,
+                    k_dim,
+                    n,
+                    num_experts,
+                    scheme,
+                    scale_gate,
+                    scale_up,
+                } => {
+                    let sg = scale_gate.map(|off| self.resolve_off(off));
+                    let su = scale_up.map(|off| self.resolve_off(off));
+                    let (w_buf, w_gate_raw) = self.resolve_off(*w_gate);
+                    let (_, w_up_raw) = self.resolve_off(*w_up);
+                    encode_moe_iq4xs_gate_up_swiglu(
+                        e!(),
+                        k,
+                        &self.arena.buffer,
+                        w_buf,
+                        *input,
+                        w_gate_raw,
+                        w_up_raw,
+                        *expert_idx,
+                        *dst,
+                        *m as usize,
+                        *k_dim as usize,
+                        *n as usize,
+                        *num_experts as usize,
+                        *scheme,
+                        sg,
+                        su,
+                    );
                 }
 
                 Thunk::MoeW13SwiGluGguf {

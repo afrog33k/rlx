@@ -240,3 +240,102 @@ fn icb_refuses_operands_past_4gib() {
         "an operand past 4 GiB must not be recorded into a segment"
     );
 }
+
+#[test]
+fn op_slice_step1_lowers_to_narrow_icb_and_matches_cpu() {
+    use rlx_ir::{DType, Graph, Op, Shape};
+    use rlx_metal::arena::Arena;
+    use rlx_metal::thunk::ThunkSchedule;
+
+    let Some(dev) = metal_device() else {
+        eprintln!("no Metal device; skipping");
+        return;
+    };
+
+    let (batch, seq, inter) = (1usize, 8usize, 64usize);
+    let mut g = Graph::new("slice_step1_icb");
+    let x = g.input("x", Shape::new(&[batch, seq, 2 * inter], DType::F32));
+    let gate = g.add_node(
+        Op::Slice {
+            axis: 2,
+            start: 0,
+            len: inter,
+            step: 1,
+        },
+        vec![x],
+        Shape::new(&[batch, seq, inter], DType::F32),
+    );
+    let up = g.add_node(
+        Op::Slice {
+            axis: 2,
+            start: inter,
+            len: inter,
+            step: 1,
+        },
+        vec![x],
+        Shape::new(&[batch, seq, inter], DType::F32),
+    );
+    let y = g.add_node(
+        Op::Binary(rlx_ir::op::BinaryOp::Mul),
+        vec![gate, up],
+        Shape::new(&[batch, seq, inter], DType::F32),
+    );
+    g.set_outputs(vec![y]);
+
+    let plan = rlx_opt::memory::plan_memory_with_options_policy(
+        &g,
+        128,
+        Default::default(),
+        rlx_opt::memory::ArenaWidthPolicy::NativeBf16Widened,
+    );
+    let arena = Arena::from_plan_with_graph(plan, Some(&g));
+    let tl = ThunkSchedule::compile(&g, &arena);
+
+    assert!(
+        !tl.thunks.iter().any(|t| matches!(t, Thunk::Slice { .. })),
+        "Op::Slice {{ step: 1 }} must not emit host Thunk::Slice"
+    );
+    let gpu_slice_count = tl
+        .thunks
+        .iter()
+        .filter(|t| matches!(t, Thunk::Narrow { .. } | Thunk::SplitLastAxis { .. }))
+        .count();
+    assert!(gpu_slice_count >= 1, "expected GPU Narrow/SplitLastAxis thunks");
+
+    let x_data: Vec<f32> = (0..(batch * seq * 2 * inter))
+        .map(|i| ((i % 97) as f32 - 48.0) * 0.05)
+        .collect();
+    let x_off = arena.offsets[&x];
+    let y_off = arena.offsets[&y];
+    unsafe {
+        let p = (arena.buffer.contents() as *mut u8).add(x_off) as *mut f32;
+        std::ptr::copy_nonoverlapping(x_data.as_ptr(), p, x_data.len());
+    }
+
+    let segment =
+        icb::try_compile(&tl.thunks, &arena.buffer, None, &dev.device).expect("ICB compiles");
+    assert_eq!(segment.command_count, (gpu_slice_count + 1) as u64);
+
+    let cb = dev.queue.new_command_buffer();
+    let enc = cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
+    segment.execute_on(enc, &arena.buffer, None);
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+    assert!(cb.error_string().is_none(), "{:?}", cb.error_string());
+
+    let got: &[f32] = unsafe {
+        std::slice::from_raw_parts(
+            (arena.buffer.contents() as *const u8).add(y_off) as *const f32,
+            batch * seq * inter,
+        )
+    };
+    let cpu_sess = rlx_runtime::Session::new(rlx_runtime::Device::Cpu);
+    let mut cpu_exec = cpu_sess.compile(g);
+    let cpu_out = cpu_exec.run(&[("x", &x_data)]);
+    let want = &cpu_out[0];
+    assert_eq!(got.len(), want.len());
+    for (idx, (&gv, &wv)) in got.iter().zip(want.iter()).enumerate() {
+        assert_eq!(gv.to_bits(), wv.to_bits(), "mismatch at {idx}: {gv} vs {wv}");
+    }
+}

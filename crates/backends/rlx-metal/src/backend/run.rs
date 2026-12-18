@@ -51,6 +51,16 @@ fn thunk_shape_key(t: &crate::thunk::Thunk, name: &str) -> String {
         } => {
             format!("grouped_mm({scheme:?}, m={m}, k={k_dim}, n={n}, e={num_experts})")
         }
+        crate::thunk::Thunk::MoeGateUpSwiGluGguf {
+            m,
+            k_dim,
+            n,
+            num_experts,
+            scheme,
+            ..
+        } => {
+            format!("moe_gate_up_swiglu({scheme:?}, m={m}, k={k_dim}, n={n}, e={num_experts})")
+        }
         crate::thunk::Thunk::MoeSteelGroupedGguf {
             m,
             k_dim,

@@ -1,5 +1,6 @@
 // Qwen4 Apple8-safe MSL kernels (Wave M2U-3):
 // - qwen4_gdn_lazy_fused3: 3-into-1 fused Conv1d + GDN prep + GatedDeltaNet (TG <= 24.2 KB)
+// - qwen4_gdn_gated_rms_norm: fused GDN post-scan RMSNorm(scan) * SiLU/Sigmoid(z) (TG == 0 B)
 // - qwen4_hc_collapse_q8_0 / qwen4_hc_collapse_q6_k: HC collapse (TG <= 8 KB)
 // - qwen4_hc_combine_rms_norm_mix_q8_0: HC combine + grouped RMSNorm + mix (m == 1, TG == 16 KB)
 // - qwen4_hc_combine_rms_norm_m8 / qwen4_hc_mix_q8_0_m8: m <= 8 HC combine+norm + mix (TG <= 128 B)
@@ -26,6 +27,19 @@ struct Qwen4GdnFused3Args {
     uint use_scan_carry;
     uint has_pad;
     float eps;
+    uint save_checkpoints;
+    uint _pad;
+};
+
+struct Qwen4GdnGatedRmsNormArgs {
+    ulong scan_off;
+    ulong z_off;
+    ulong gamma_off;
+    ulong dst_off;
+    uint rows;
+    uint n;
+    float eps;
+    uint gate_sigmoid;
 };
 
 struct Qwen4HcCollapseArgs {
@@ -282,16 +296,19 @@ kernel void qwen4_gdn_lazy_fused3(
         beta_sh[ti] = b_val;
     }
 
-    // Export next_conv [3, conv_dim] without clobbering conv_in_off (separate output slot).
+    // Export next_conv [3, conv_dim] (mode 1) or padded_conv [3 + seq, conv_dim] (mode 2)
+    // without clobbering conv_in_off (separate output slot).
     if (args.write_conv_out != 0u && tile == 0u && (sgid & 3u) < 3u) {
         const uint kind = sgid & 3u;
         const uint r_start = sgid >> 2u;
+        const uint n_rows = (args.write_conv_out == 2u) ? (3u + seq) : 3u;
+        const uint r_base = (args.write_conv_out == 2u) ? 0u : seq;
         if ((kind < 2u && hi < nk) || kind == 2u) {
             const uint c_base = (kind == 0u) ? (kh * n)
                               : (kind == 1u) ? (key_dim + kh * n)
                                              : (2u * key_dim + hi * n);
-            for (uint r_out = r_start; r_out < 3u; r_out += 2u) {
-                const uint src_t = seq + r_out;
+            for (uint r_out = r_start; r_out < n_rows; r_out += 2u) {
+                const uint src_t = r_base + r_out;
                 #pragma unroll
                 for (uint m = 0u; m < 4u; ++m) {
                     const uint c = c_base + m * 32u + uint(lane);
@@ -339,50 +356,77 @@ kernel void qwen4_gdn_lazy_fused3(
 
         for (uint ti = 0u; ti < seq; ++ti) {
             if (args.has_pad != 0u && pad_sh[ti] < 0.5f) {
+                threadgroup const float* q_ptr = q_sh + ti * Q4M_GDN_MAX_N;
+                float q_acc = 0.0f;
+                #pragma unroll
+                for (uint blk = 0u; blk < 8u; ++blk) {
+                    const uint r0 = blk * 16u + r_g * 4u;
+                    #pragma unroll
+                    for (uint sub = 0u; sub < 4u; ++sub) {
+                        q_acc = fma(s_col[blk * 4u + sub], q_ptr[r0 + sub], q_acc);
+                    }
+                }
+                q_acc += simd_shuffle_xor(q_acc, 4);
+                q_acc += simd_shuffle_xor(q_acc, 8);
                 if (r_g == 0u) {
-                    out_dst[ulong(ti) * hs_n + hi * n + col] = 0.0f;
+                    out_dst[ulong(ti) * hs_n + hi * n + col] = q_acc;
                 }
-                continue;
-            }
-            threadgroup const float* k_ptr = k_sh + ti * Q4M_GDN_MAX_N;
-            threadgroup const float* q_ptr = q_sh + ti * Q4M_GDN_MAX_N;
-            const float g_exp = g_exp_sh[ti];
-            const float beta_t = beta_sh[ti];
+            } else {
+                threadgroup const float* k_ptr = k_sh + ti * Q4M_GDN_MAX_N;
+                threadgroup const float* q_ptr = q_sh + ti * Q4M_GDN_MAX_N;
+                const float g_exp = g_exp_sh[ti];
+                const float beta_t = beta_sh[ti];
 
-            float sk = 0.0f;
-            #pragma unroll
-            for (uint blk = 0u; blk < 8u; ++blk) {
-                const uint r0 = blk * 16u + r_g * 4u;
+                float sk = 0.0f;
                 #pragma unroll
-                for (uint sub = 0u; sub < 4u; ++sub) {
-                    const float s = s_col[blk * 4u + sub] * g_exp;
-                    s_col[blk * 4u + sub] = s;
-                    sk = fma(s, k_ptr[r0 + sub], sk);
+                for (uint blk = 0u; blk < 8u; ++blk) {
+                    const uint r0 = blk * 16u + r_g * 4u;
+                    #pragma unroll
+                    for (uint sub = 0u; sub < 4u; ++sub) {
+                        const float s = s_col[blk * 4u + sub] * g_exp;
+                        s_col[blk * 4u + sub] = s;
+                        sk = fma(s, k_ptr[r0 + sub], sk);
+                    }
                 }
-            }
-            sk += simd_shuffle_xor(sk, 4);
-            sk += simd_shuffle_xor(sk, 8);
+                sk += simd_shuffle_xor(sk, 4);
+                sk += simd_shuffle_xor(sk, 8);
 
-            const float delta = (v_sh[ti * Q4M_GDN_MAX_N + col] - sk) * beta_t;
-            float q_acc = 0.0f;
-            #pragma unroll
-            for (uint blk = 0u; blk < 8u; ++blk) {
-                const uint r0 = blk * 16u + r_g * 4u;
+                const float delta = (v_sh[ti * Q4M_GDN_MAX_N + col] - sk) * beta_t;
+                float q_acc = 0.0f;
                 #pragma unroll
-                for (uint sub = 0u; sub < 4u; ++sub) {
-                    const float s_new = fma(k_ptr[r0 + sub], delta, s_col[blk * 4u + sub]);
-                    s_col[blk * 4u + sub] = s_new;
-                    q_acc = fma(s_new, q_ptr[r0 + sub], q_acc);
+                for (uint blk = 0u; blk < 8u; ++blk) {
+                    const uint r0 = blk * 16u + r_g * 4u;
+                    #pragma unroll
+                    for (uint sub = 0u; sub < 4u; ++sub) {
+                        const float s_new = fma(k_ptr[r0 + sub], delta, s_col[blk * 4u + sub]);
+                        s_col[blk * 4u + sub] = s_new;
+                        q_acc = fma(s_new, q_ptr[r0 + sub], q_acc);
+                    }
+                }
+                q_acc += simd_shuffle_xor(q_acc, 4);
+                q_acc += simd_shuffle_xor(q_acc, 8);
+                if (r_g == 0u) {
+                    out_dst[ulong(ti) * hs_n + hi * n + col] = q_acc;
                 }
             }
-            q_acc += simd_shuffle_xor(q_acc, 4);
-            q_acc += simd_shuffle_xor(q_acc, 8);
-            if (r_g == 0u) {
-                out_dst[ulong(ti) * hs_n + hi * n + col] = q_acc;
+            if (args.save_checkpoints != 0u) {
+                const ulong ckpt_base = args.dst_off + ulong(seq) * hs_n
+                    + (ulong(ti) * heads + hi) * n * n;
+                #pragma unroll
+                for (uint blk = 0u; blk < 8u; ++blk) {
+                    const uint st_row = blk * 16u + h_lane;
+                    float c0 = s_col[blk * 4u + 0u];
+                    float c1 = s_col[blk * 4u + 1u];
+                    float c2 = s_col[blk * 4u + 2u];
+                    float c3 = s_col[blk * 4u + 3u];
+                    q4m_cf_xpose_4x4(c0, c1, c2, c3, ql);
+                    device float* cp = arena + ckpt_base + ulong(st_row) * n + col_base;
+                    cp[0] = c0; cp[1] = c1; cp[2] = c2; cp[3] = c3;
+                }
             }
         }
 
-        if (args.use_scan_carry != 0u) {
+        if (args.use_scan_carry != 0u && args.save_checkpoints == 0u) {
             #pragma unroll
             for (uint blk = 0u; blk < 8u; ++blk) {
                 const uint st_row = blk * 16u + h_lane;
@@ -817,12 +861,53 @@ kernel void qwen4_hc_mix_q8_0_m8(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (sg == 0u && ln < args.m) {
+        if (sg == 0u && ln < args.m) {
         float total = (red[0][ln] + red[1][ln]) + (red[2][ln] + red[3][ln]);
         if (j < args.n0 && args.silu_scale0 != 0.0f) {
             const float v = total * args.silu_scale0;
             total = v / (1.0f + exp(-v));
         }
         arena[out_off + ulong(ln) * out_stride + col] = total;
+    }
+}
+
+// Fused GDN post-scan RMSNorm(scan, gamma, eps) * SiLU/Sigmoid(z), n == 128.
+// Threadgroup memory: 0 bytes (Apple8-safe, ICB-safe).
+// Grid: (ceil(rows / 4), 1, 1), threads: (128, 1, 1).
+kernel void qwen4_gdn_gated_rms_norm(
+    device float* arena                     [[buffer(0)]],
+    constant Qwen4GdnGatedRmsNormArgs& args [[buffer(1)]],
+    uint tgid                               [[threadgroup_position_in_grid]],
+    ushort sgid                             [[simdgroup_index_in_threadgroup]],
+    ushort lane                             [[thread_index_in_simdgroup]]
+) {
+    const uint row = tgid * 4u + uint(sgid);
+    if (row >= args.rows || args.n != Q4M_GDN_MAX_N) return;
+
+    const ulong base = ulong(row) * Q4M_GDN_MAX_N;
+    device const float* scan_p = arena + args.scan_off + base;
+    device const float* z_p = arena + args.z_off + base;
+    device const float* g_p = arena + args.gamma_off;
+    device float* dst_p = arena + args.dst_off + base;
+
+    float xv[4];
+    float sum_sq = 0.0f;
+    #pragma unroll
+    for (uint m = 0u; m < 4u; ++m) {
+        const uint idx = m * 32u + uint(lane);
+        const float x = scan_p[idx];
+        xv[m] = x;
+        sum_sq = fma(x, x, sum_sq);
+    }
+    const float inv_rms = rsqrt(simd_sum(sum_sq) / float(Q4M_GDN_MAX_N) + args.eps);
+
+    #pragma unroll
+    for (uint m = 0u; m < 4u; ++m) {
+        const uint idx = m * 32u + uint(lane);
+        const float zv = z_p[idx];
+        const float nx = clamp(-zv, -88.0f, 88.0f);
+        const float sig = 1.0f / (1.0f + exp(nx));
+        const float gate = (args.gate_sigmoid != 0u) ? sig : (zv * sig);
+        dst_p[idx] = xv[m] * inv_rms * g_p[idx] * gate;
     }
 }

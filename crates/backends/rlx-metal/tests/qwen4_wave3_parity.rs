@@ -3180,3 +3180,380 @@ fn wave11a_q5k_q6k_m8_vec_and_icb_parity() {
         }
     }
 }
+
+#[test]
+fn wave12a_gdn_lazy_fused3_checkpoints_and_gated_norm_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let f = DType::F32;
+    let (nk, nv, n) = (2usize, 4usize, 128usize);
+    let key_dim = nk * n;
+    let val_dim = nv * n;
+    let conv_dim = 2 * key_dim + val_dim;
+    let seq = 8usize;
+
+    for with_pad in [false, true] {
+        let mut g = Graph::new(&format!("wave12a_gdn_ckpt_pad_{with_pad}"));
+        let x = g.input("x", Shape::new(&[1, seq, conv_dim], f));
+        let conv_in = g.input("conv_in", Shape::new(&[1, 3, conv_dim], f));
+        let conv_w = g.param("conv_w", Shape::new(&[conv_dim, 4], f));
+        let alpha = g.input("alpha", Shape::new(&[seq, nv], f));
+        let beta_pre = g.input("beta", Shape::new(&[seq, nv], f));
+        let z_in = g.input("z", Shape::new(&[seq, val_dim], f));
+        let ssm_a = g.param("ssm_a", Shape::new(&[nv], f));
+        let dt_bias = g.param("dt_bias", Shape::new(&[nv], f));
+        let scan_st = g.input("scan_state", Shape::new(&[1, nv, n, n], f));
+        let norm_g = g.param("ssm_norm", Shape::new(&[n], f));
+        let norm_zb = g.param("ssm_norm.zb", Shape::new(&[n], f));
+        let ones = g.param("l2_ones", Shape::new(&[n], f));
+        let zeros = g.param("l2_zeros", Shape::new(&[n], f));
+        let inv_sqrt_n = g.param("gdn.q_l2.inv_sqrt_n", Shape::new(&[1], f));
+        let pad_in = if with_pad {
+            Some(g.input("pad_keep", Shape::new(&[seq], f)))
+        } else {
+            None
+        };
+
+        let w2 = g.add_node(Op::Reshape { new_shape: vec![conv_dim as i64, 4] }, vec![conv_w], Shape::new(&[conv_dim, 4], f));
+        let padded = g.add_node(Op::Concat { axis: 1 }, vec![conv_in, x], Shape::new(&[1, 3 + seq, conv_dim], f));
+        let mut acc: Option<NodeId> = None;
+        for j in 0..4usize {
+            let tap = g.add_node(Op::Narrow { axis: 1, start: j, len: 1 }, vec![w2], Shape::new(&[conv_dim, 1], f));
+            let tap3 = g.add_node(Op::Reshape { new_shape: vec![1, 1, conv_dim as i64] }, vec![tap], Shape::new(&[1, 1, conv_dim], f));
+            let sl = g.add_node(Op::Narrow { axis: 1, start: j, len: seq }, vec![padded], Shape::new(&[1, seq, conv_dim], f));
+            let term = g.add_node(Op::Binary(BinaryOp::Mul), vec![sl, tap3], Shape::new(&[1, seq, conv_dim], f));
+            acc = Some(match acc {
+                Some(a) => g.add_node(Op::Binary(BinaryOp::Add), vec![a, term], Shape::new(&[1, seq, conv_dim], f)),
+                None => term,
+            });
+        }
+        let silu = g.add_node(Op::Activation(Activation::Silu), vec![acc.unwrap()], Shape::new(&[1, seq, conv_dim], f));
+
+        let q_p = g.add_node(Op::Narrow { axis: 2, start: 0, len: key_dim }, vec![silu], Shape::new(&[1, seq, key_dim], f));
+        let k_p = g.add_node(Op::Narrow { axis: 2, start: key_dim, len: key_dim }, vec![silu], Shape::new(&[1, seq, key_dim], f));
+        let v_p = g.add_node(Op::Narrow { axis: 2, start: 2 * key_dim, len: val_dim }, vec![silu], Shape::new(&[1, seq, val_dim], f));
+
+        let l2 = |g: &mut Graph, inp: NodeId| {
+            let r = g.add_node(Op::Reshape { new_shape: vec![1, seq as i64, nk as i64, n as i64] }, vec![inp], Shape::new(&[1, seq, nk, n], f));
+            let rn = g.add_node(Op::RmsNorm { axis: -1, eps: 1e-6 / n as f32 }, vec![r, ones, zeros], Shape::new(&[1, seq, nk, n], f));
+            g.add_node(Op::Binary(BinaryOp::Mul), vec![rn, inv_sqrt_n], Shape::new(&[1, seq, nk, n], f))
+        };
+        let q_l2 = l2(&mut g, q_p);
+        let k_l2 = l2(&mut g, k_p);
+        let q_rep = g.add_node(Op::Concat { axis: 2 }, vec![q_l2; nv / nk], Shape::new(&[1, seq, nv, n], f));
+        let k_rep = g.add_node(Op::Concat { axis: 2 }, vec![k_l2; nv / nk], Shape::new(&[1, seq, nv, n], f));
+        let v4 = g.add_node(Op::Reshape { new_shape: vec![1, seq as i64, nv as i64, n as i64] }, vec![v_p], Shape::new(&[1, seq, nv, n], f));
+
+        let biased = g.add_node(Op::Binary(BinaryOp::Add), vec![alpha, dt_bias], Shape::new(&[seq, nv], f));
+        let sp = g.add_node(Op::Activation(Activation::Softplus), vec![biased], Shape::new(&[seq, nv], f));
+        let g_raw = g.add_node(Op::Binary(BinaryOp::Mul), vec![ssm_a, sp], Shape::new(&[seq, nv], f));
+        let b_raw = g.add_node(Op::Activation(Activation::Sigmoid), vec![beta_pre], Shape::new(&[seq, nv], f));
+        let (g_masked, b_masked) = if let Some(pk) = pad_in {
+            let pk_r = g.add_node(Op::Reshape { new_shape: vec![seq as i64, 1] }, vec![pk], Shape::new(&[seq, 1], f));
+            (
+                g.add_node(Op::Binary(BinaryOp::Mul), vec![g_raw, pk_r], Shape::new(&[seq, nv], f)),
+                g.add_node(Op::Binary(BinaryOp::Mul), vec![b_raw, pk_r], Shape::new(&[seq, nv], f)),
+            )
+        } else {
+            (g_raw, b_raw)
+        };
+        let gate_g = g.add_node(Op::Reshape { new_shape: vec![1, seq as i64, nv as i64] }, vec![g_masked], Shape::new(&[1, seq, nv], f));
+        let beta = g.add_node(Op::Reshape { new_shape: vec![1, seq as i64, nv as i64] }, vec![b_masked], Shape::new(&[1, seq, nv], f));
+
+        let out_elems = seq * nv * n;
+        let ckpt_elems = out_elems * n;
+        let packed = g.add_node(
+            Op::GatedDeltaNet { state_size: n, carry_state: true, gate_per_channel: false },
+            vec![q_rep, k_rep, v4, gate_g, beta, scan_st],
+            Shape::new(&[out_elems + ckpt_elems], f),
+        );
+        let y_flat = g.add_node(Op::Narrow { axis: 0, start: 0, len: out_elems }, vec![packed], Shape::new(&[out_elems], f));
+        let y4 = g.add_node(Op::Reshape { new_shape: vec![1, seq as i64, nv as i64, n as i64] }, vec![y_flat], Shape::new(&[1, seq, nv, n], f));
+        let normed = g.add_node(Op::RmsNorm { axis: -1, eps: 1e-6 }, vec![y4, norm_g, norm_zb], Shape::new(&[1, seq, nv, n], f));
+        let z4 = g.add_node(Op::Reshape { new_shape: vec![1, seq as i64, nv as i64, n as i64] }, vec![z_in], Shape::new(&[1, seq, nv, n], f));
+        let z_act = g.add_node(Op::Activation(Activation::Silu), vec![z4], Shape::new(&[1, seq, nv, n], f));
+        let gated = g.add_node(Op::Binary(BinaryOp::Mul), vec![normed, z_act], Shape::new(&[1, seq, nv, n], f));
+        let flat = g.add_node(Op::Reshape { new_shape: vec![seq as i64, val_dim as i64] }, vec![gated], Shape::new(&[seq, val_dim], f));
+        g.set_outputs(vec![flat, packed, padded]);
+
+        let matches = rlx_metal::qwen4_prep::pure_ir_match(&g);
+        assert_eq!(matches.gdn_lazy_fused3.len(), 1);
+        assert!(matches.gdn_lazy_fused3[0].spec.save_checkpoints);
+        assert_eq!(matches.gdn_lazy_fused3[0].spec.write_conv_mode, 2);
+        assert_eq!(matches.gdn_gated_rms_norm.len(), 1);
+
+        let x_v: Vec<f32> = (0..seq * conv_dim).map(|i| (((i * 7 + 3) % 41) as f32 - 20.0) * 0.03).collect();
+        let cin_v: Vec<f32> = (0..3 * conv_dim).map(|i| (((i * 11 + 1) % 37) as f32 - 18.0) * 0.03).collect();
+        let cw_v: Vec<f32> = (0..conv_dim * 4).map(|i| (((i * 5 + 2) % 29) as f32 - 14.0) * 0.04).collect();
+        let a_v: Vec<f32> = (0..seq * nv).map(|i| (((i * 13 + 7) % 31) as f32 - 15.0) * 0.05).collect();
+        let b_v: Vec<f32> = (0..seq * nv).map(|i| (((i * 17 + 9) % 23) as f32 - 11.0) * 0.06).collect();
+        let z_v: Vec<f32> = (0..seq * val_dim).map(|i| (((i * 19 + 4) % 43) as f32 - 21.0) * 0.04).collect();
+        let ssm_a_v: Vec<f32> = (0..nv).map(|i| -0.08 * (i as f32 + 1.0)).collect();
+        let dt_b_v: Vec<f32> = (0..nv).map(|i| 0.1 * (i as f32 - 1.5)).collect();
+        let st_v: Vec<f32> = (0..nv * n * n).map(|i| (((i * 3 + 1) % 53) as f32 - 26.0) * 0.004).collect();
+        let ng_v: Vec<f32> = (0..n).map(|i| 0.8 + (i as f32) * 0.002).collect();
+        let zb_v = vec![0.0f32; n];
+        let ones_v = vec![1.0f32; n];
+        let inv_v = vec![1.0f32 / (n as f32).sqrt()];
+        let pad_v: Vec<f32> = (0..seq).map(|t| if t < 5 { 1.0 } else { 0.0 }).collect();
+
+        macro_rules! bind_params {
+            ($c:expr) => {
+                $c.set_param("conv_w", &cw_v);
+                $c.set_param("ssm_a", &ssm_a_v);
+                $c.set_param("dt_bias", &dt_b_v);
+                $c.set_param("ssm_norm", &ng_v);
+                $c.set_param("ssm_norm.zb", &zb_v);
+                $c.set_param("l2_ones", &ones_v);
+                $c.set_param("l2_zeros", &zb_v);
+                $c.set_param("gdn.q_l2.inv_sqrt_n", &inv_v);
+            };
+        }
+        let mut inputs_cpu: Vec<(&str, &[f32])> = vec![
+            ("x", &x_v),
+            ("conv_in", &cin_v),
+            ("alpha", &a_v),
+            ("beta", &b_v),
+            ("z", &z_v),
+            ("scan_state", &st_v),
+        ];
+        if with_pad {
+            inputs_cpu.push(("pad_keep", &pad_v));
+        }
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        bind_params!(c_cpu);
+        let cpu = c_cpu.run(&inputs_cpu);
+
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let mut c_met = Session::new(Device::Metal).compile(g.clone());
+            bind_params!(c_met);
+            let met = c_met.run(&inputs_cpu);
+
+            for (idx, (name, tol)) in [
+                ("gated_flat", 1e-4f32),
+                ("packed_out_plus_ckpt", 1e-4f32),
+                ("padded_conv", 1e-6f32),
+            ]
+            .iter()
+            .enumerate()
+            {
+                assert_eq!(cpu[idx].len(), met[idx].len());
+                let max_abs = cpu[idx]
+                    .iter()
+                    .zip(&met[idx])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_abs <= *tol,
+                    "with_pad={with_pad} icb={icb_flag} {name}: max_abs={max_abs} > tol={tol}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn wave12a_gdn_gated_rms_norm_silu_and_sigmoid_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let f = DType::F32;
+    let (nv, n) = (32usize, 128usize);
+    let val_dim = nv * n;
+    for seq in [8usize, 512usize] {
+        for use_sigmoid in [false, true] {
+            let mut g = Graph::new(&format!("gated_norm_{seq}_{use_sigmoid}"));
+            let scan = g.input("scan", Shape::new(&[1, seq, nv, n], f));
+            let z = g.input("z", Shape::new(&[seq, val_dim], f));
+            let gamma = g.param("ssm_norm", Shape::new(&[n], f));
+            let zb = g.param("ssm_norm.zb", Shape::new(&[n], f));
+            let normed = g.add_node(Op::RmsNorm { axis: -1, eps: 1e-6 }, vec![scan, gamma, zb], Shape::new(&[1, seq, nv, n], f));
+            let z4 = g.add_node(Op::Reshape { new_shape: vec![1, seq as i64, nv as i64, n as i64] }, vec![z], Shape::new(&[1, seq, nv, n], f));
+            let act = g.add_node(
+                Op::Activation(if use_sigmoid { Activation::Sigmoid } else { Activation::Silu }),
+                vec![z4],
+                Shape::new(&[1, seq, nv, n], f),
+            );
+            let mul = g.add_node(Op::Binary(BinaryOp::Mul), vec![normed, act], Shape::new(&[1, seq, nv, n], f));
+            let flat = g.add_node(Op::Reshape { new_shape: vec![seq as i64, val_dim as i64] }, vec![mul], Shape::new(&[seq, val_dim], f));
+            g.set_outputs(vec![flat]);
+
+            let s_v: Vec<f32> = (0..seq * val_dim).map(|i| (((i * 11 + 5) % 67) as f32 - 33.0) * 0.05).collect();
+            let z_v: Vec<f32> = (0..seq * val_dim).map(|i| (((i * 13 + 7) % 59) as f32 - 29.0) * 0.06).collect();
+            let g_v: Vec<f32> = (0..n).map(|i| 0.75 + (i as f32) * 0.004).collect();
+            let zb_v = vec![0.0f32; n];
+
+            let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+            c_cpu.set_param("ssm_norm", &g_v);
+            c_cpu.set_param("ssm_norm.zb", &zb_v);
+            let cpu = c_cpu.run(&[("scan", &s_v), ("z", &z_v)]).remove(0);
+
+            for icb_flag in ["0", "1"] {
+                let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+                let mut c_met = Session::new(Device::Metal).compile(g.clone());
+                c_met.set_param("ssm_norm", &g_v);
+                c_met.set_param("ssm_norm.zb", &zb_v);
+                let met = c_met.run(&[("scan", &s_v), ("z", &z_v)]).remove(0);
+                let max_abs = cpu.iter().zip(&met).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(max_abs < 1e-5, "seq={seq} sigmoid={use_sigmoid} icb={icb_flag}: max_abs={max_abs}");
+            }
+        }
+    }
+}
+
+#[test]
+fn wave12a_moe_iq4xs_gate_up_swiglu_and_down_route_reuse_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+    let _reuse = rlx_ir::env::scoped("RLX_METAL_MOE_ROUTE_REUSE", "1");
+    let (m, k, inter, out_n, e) = (64usize, 2048usize, 512usize, 256usize, 256usize);
+    let f = DType::F32;
+
+    let synth_iq4xs = |rows_per_e: usize, cols: usize, seed: u32| -> Vec<u8> {
+        let nb = cols / 256;
+        let row_bytes = nb * 136;
+        let mut out = vec![0u8; e * rows_per_e * row_bytes];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = ((i as u32).wrapping_mul(seed).wrapping_add(17) & 0xff) as u8;
+        }
+        // Valid small f16 scales at start of each 136-byte superblock.
+        for blk_idx in 0..(e * rows_per_e * nb) {
+            let off = blk_idx * 136;
+            let d = half::f16::from_f32(0.004 * (((blk_idx % 7) as f32) + 1.0)).to_le_bytes();
+            out[off] = d[0];
+            out[off + 1] = d[1];
+        }
+        out
+    };
+    let synth_q4k = |rows_per_e: usize, cols: usize| -> Vec<u8> {
+        let nb = cols / 256;
+        let row_bytes = nb * 144;
+        let mut out = vec![0u8; e * rows_per_e * row_bytes];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = ((i as u32).wrapping_mul(53).wrapping_add(29) & 0xff) as u8;
+        }
+        for blk_idx in 0..(e * rows_per_e * nb) {
+            let off = blk_idx * 144;
+            let d = half::f16::from_f32(0.003).to_le_bytes();
+            let dmin = half::f16::from_f32(0.001).to_le_bytes();
+            out[off] = d[0];
+            out[off + 1] = d[1];
+            out[off + 2] = dmin[0];
+            out[off + 3] = dmin[1];
+        }
+        out
+    };
+
+    let wg = synth_iq4xs(inter, k, 37);
+    let wu = synth_iq4xs(inter, k, 71);
+    let wd = synth_q4k(out_n, inter);
+
+    let x: Vec<f32> = (0..m * k).map(|i| (((i * 13 + 7) % 101) as f32 - 50.0) * 0.01).collect();
+    // Cover len=1 (10 experts), len=2 (10 experts), len=4 (3 experts), len=5 (1), and len=1 tail.
+    let mut e_idx = Vec::with_capacity(m);
+    for r in 0..m {
+        let val = if r < 10 {
+            r as f32
+        } else if r < 30 {
+            (20 + (r - 10) / 2) as f32
+        } else if r < 42 {
+            (40 + (r - 30) / 4) as f32
+        } else if r < 47 {
+            50.0f32
+        } else {
+            (60 + r) as f32
+        };
+        e_idx.push(val);
+    }
+
+    let mut g = Graph::new("wave12a_moe_gate_up_swiglu");
+    let x_in = g.input("x", Shape::new(&[m, k], f));
+    let e_in = g.input("e", Shape::new(&[m], f));
+    let wg_p = g.param("wg", Shape::new(&[wg.len()], DType::U8));
+    let wu_p = g.param("wu", Shape::new(&[wu.len()], DType::U8));
+    let wd_p = g.param("wd", Shape::new(&[wd.len()], DType::U8));
+
+    let gate = g.add_node(
+        Op::DequantGroupedMatMul { scheme: QuantScheme::GgufIQ4XS },
+        vec![x_in, wg_p, e_in],
+        Shape::new(&[m, inter], f),
+    );
+    let up = g.add_node(
+        Op::DequantGroupedMatMul { scheme: QuantScheme::GgufIQ4XS },
+        vec![x_in, wu_p, e_in],
+        Shape::new(&[m, inter], f),
+    );
+    let silu = g.add_node(Op::Activation(Activation::Silu), vec![gate], Shape::new(&[m, inter], f));
+    let act = g.add_node(Op::Binary(BinaryOp::Mul), vec![silu, up], Shape::new(&[m, inter], f));
+    let down = g.add_node(
+        Op::DequantGroupedMatMul { scheme: QuantScheme::GgufQ4K },
+        vec![act, wd_p, e_in],
+        Shape::new(&[m, out_n], f),
+    );
+    g.set_outputs(vec![act, down]);
+
+    let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+    c_cpu.set_param_typed("wg", &wg, DType::U8);
+    c_cpu.set_param_typed("wu", &wu, DType::U8);
+    c_cpu.set_param_typed("wd", &wd, DType::U8);
+    let cpu = c_cpu.run(&[("x", &x), ("e", &e_idx)]);
+
+    let mut direct_out: Option<Vec<Vec<f32>>> = None;
+    for icb_flag in ["0", "1"] {
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+        let mut c_met = Session::new(Device::Metal).compile(g.clone());
+        c_met.set_param_typed("wg", &wg, DType::U8);
+        c_met.set_param_typed("wu", &wu, DType::U8);
+        c_met.set_param_typed("wd", &wd, DType::U8);
+        let met = c_met.run(&[("x", &x), ("e", &e_idx)]);
+
+        for idx in 0..2 {
+            let peak = cpu[idx].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let tol = 1e-3 * (1.0 + peak);
+            let max_abs = cpu[idx]
+                .iter()
+                .zip(&met[idx])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_abs <= tol, "out[{idx}] icb={icb_flag}: max_abs={max_abs} > tol={tol}");
+        }
+        if let Some(ref dir) = direct_out {
+            for idx in 0..2 {
+                let d_abs = dir[idx]
+                    .iter()
+                    .zip(&met[idx])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert_eq!(d_abs, 0.0, "out[{idx}] icb vs direct d_abs={d_abs}");
+            }
+        } else {
+            direct_out = Some(met);
+        }
+    }
+}

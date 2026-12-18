@@ -4135,19 +4135,41 @@ impl ThunkSchedule {
                     step,
                 } => {
                     let in_shape = &graph.node(node.inputs[0]).shape;
-                    let rank = in_shape.rank();
-                    let in_dims: Vec<u32> = (0..rank)
-                        .map(|i| in_shape.dim(i).unwrap_static() as u32)
-                        .collect();
-                    Thunk::Slice {
-                        src: off(node.inputs[0]),
-                        dst: off(node.id),
-                        in_dims,
-                        axis: *axis as u32,
-                        start: *start as u32,
-                        len: *len as u32,
-                        step: *step,
-                        elem_bytes: in_shape.dtype().size_bytes() as u8,
+                    if *step == 1 && matches!(in_shape.dtype(), rlx_ir::DType::F32 | rlx_ir::DType::F16) {
+                        let rank = in_shape.rank();
+                        let outer: usize = (0..*axis)
+                            .map(|i| in_shape.dim(i).unwrap_static())
+                            .product::<usize>()
+                            .max(1);
+                        let inner: usize = (*axis + 1..rank)
+                            .map(|i| in_shape.dim(i).unwrap_static())
+                            .product::<usize>()
+                            .max(1);
+                        let in_axis = in_shape.dim(*axis).unwrap_static();
+                        Thunk::Narrow {
+                            src: off(node.inputs[0]),
+                            dst: off(node.id),
+                            outer: outer as u32,
+                            src_axis: (in_axis * inner) as u32,
+                            start: (*start * inner) as u32,
+                            len: (*len * inner) as u32,
+                            dt: node.shape.dtype().into(),
+                        }
+                    } else {
+                        let rank = in_shape.rank();
+                        let in_dims: Vec<u32> = (0..rank)
+                            .map(|i| in_shape.dim(i).unwrap_static() as u32)
+                            .collect();
+                        Thunk::Slice {
+                            src: off(node.inputs[0]),
+                            dst: off(node.id),
+                            in_dims,
+                            axis: *axis as u32,
+                            start: *start as u32,
+                            len: *len as u32,
+                            step: *step,
+                            elem_bytes: in_shape.dtype().size_bytes() as u8,
+                        }
                     }
                 }
 
@@ -5145,9 +5167,14 @@ impl ThunkSchedule {
                     };
                     let dst_byte = off(node.id);
                     let dst_off = (dst_byte / 4) as u64;
-                    let conv_out_off = if spec.write_conv_out {
-                        dst_off
-                            + (spec.seq * spec.nv * crate::qwen4_prep::QWEN4_GDN_STATE_SIZE) as u64
+                    let out_elems = (spec.seq * spec.nv * crate::qwen4_prep::QWEN4_GDN_STATE_SIZE) as u64;
+                    let ckpt_elems = if spec.save_checkpoints {
+                        out_elems * crate::qwen4_prep::QWEN4_GDN_STATE_SIZE as u64
+                    } else {
+                        0
+                    };
+                    let conv_out_off = if spec.write_conv_mode != 0 {
+                        dst_off + out_elems + ckpt_elems
                     } else {
                         0
                     };
@@ -5168,10 +5195,31 @@ impl ThunkSchedule {
                             nk: spec.nk as u32,
                             nv: spec.nv as u32,
                             has_conv_carry: u32::from(spec.has_conv_carry),
-                            write_conv_out: u32::from(spec.write_conv_out),
+                            write_conv_out: u32::from(spec.write_conv_mode),
                             use_scan_carry: u32::from(spec.use_scan_carry),
                             has_pad: u32::from(spec.has_pad),
                             eps: spec.eps,
+                            save_checkpoints: u32::from(spec.save_checkpoints),
+                            _pad: 0,
+                        },
+                    }
+                }
+
+                Op::Custom { name, attrs, .. }
+                    if name == crate::qwen4_prep::OP_METAL_GDN_GATED_RMS_NORM =>
+                {
+                    let spec = crate::qwen4_prep::GdnGatedRmsNormSpec::from_attrs(attrs)
+                        .expect("valid Qwen4GdnGatedRmsNorm attrs");
+                    Thunk::Qwen4GdnGatedRmsNorm {
+                        args: crate::qwen4_prep::Qwen4GdnGatedRmsNormArgs {
+                            scan_off: (off(node.inputs[0]) / 4) as u64,
+                            z_off: (off(node.inputs[1]) / 4) as u64,
+                            gamma_off: (off(node.inputs[2]) / 4) as u64,
+                            dst_off: (off(node.id) / 4) as u64,
+                            rows: spec.rows as u32,
+                            n: spec.n as u32,
+                            eps: spec.eps,
+                            gate_sigmoid: u32::from(spec.gate_sigmoid),
                         },
                     }
                 }
@@ -5518,6 +5566,7 @@ impl ThunkSchedule {
         fuse_decode_mlp_combined_gate_up(&mut thunks, &values);
         fuse_decode_swiglu_combined(&mut thunks, &values);
         crate::thunk::fuse_moe_steel(&mut thunks, &values);
+        crate::thunk::fuse_moe_iq4xs_gate_up_swiglu(&mut thunks, &values);
         crate::pure_ir_match::fuse_moe_decode(&mut thunks, &values);
         fuse_narrow_clusters(&mut thunks);
 

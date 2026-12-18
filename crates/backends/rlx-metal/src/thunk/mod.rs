@@ -1059,6 +1059,21 @@ pub enum Thunk {
         /// cannot fold it into the dot apply a per-row multiply afterwards.
         scale: Option<usize>,
     },
+    /// Fused MoE small-M (`<= 64`) IQ4_XS `gate + up + SwiGLU` kernel (88 B args struct).
+    MoeGateUpSwiGluGguf {
+        input: usize,
+        w_gate: usize,
+        w_up: usize,
+        expert_idx: usize,
+        dst: usize,
+        m: u32,
+        k_dim: u32,
+        n: u32,
+        num_experts: u32,
+        scheme: rlx_ir::quant::QuantScheme,
+        scale_gate: Option<usize>,
+        scale_up: Option<usize>,
+    },
     /// Fused Rung B `w13 + SwiGLU -> half` grouped steel MoE (`BM=32, BN=64`).
     MoeW13SwiGluGguf {
         input: usize,
@@ -1387,6 +1402,10 @@ pub enum Thunk {
     /// Qwen4 3-into-1 fused Conv1d + GDN prep + GatedDeltaNet (`<= 24.2 KiB` TG SMEM, ICB-safe).
     Qwen4GdnLazyFused3 {
         args: crate::qwen4_prep::Qwen4GdnFused3Args,
+    },
+    /// Qwen4 fused GDN post-scan RMSNorm(scan, gamma, eps) * SiLU/Sigmoid(z) (`0 B` TG SMEM, ICB-safe).
+    Qwen4GdnGatedRmsNorm {
+        args: crate::qwen4_prep::Qwen4GdnGatedRmsNormArgs,
     },
     /// Qwen4 hyper-connection collapse (`DequantMatMul + Sigmoid + Mul + Mean`, `<= 8 KiB` TG SMEM).
     Qwen4HcCollapse {
@@ -2734,6 +2753,7 @@ pub fn thunk_name(t: &Thunk) -> &'static str {
         Thunk::RngUniform { .. } => "rng_uniform",
         Thunk::GatedDeltaNet { .. } => "gated_delta_net",
         Thunk::Qwen4GdnLazyFused3 { .. } => "qwen4_gdn_lazy_fused3",
+        Thunk::Qwen4GdnGatedRmsNorm { .. } => "qwen4_gdn_gated_rms_norm",
         Thunk::Qwen4HcCollapse { .. } => "qwen4_hc_collapse",
         Thunk::Qwen4HcCombineRmsNormMix { .. } => "qwen4_hc_combine_rms_norm_mix",
         Thunk::GatedDeltaNetBackward { .. } => "gated_delta_net_backward",
@@ -2761,6 +2781,7 @@ pub fn thunk_name(t: &Thunk) -> &'static str {
         Thunk::SplineActivationBackwardX { .. } => "spline_activation_backward_x",
         Thunk::SplineActivationBackwardCoeff { .. } => "spline_activation_backward_coeff",
         Thunk::DequantGroupedMatMulGguf { .. } => "dequant_grouped_matmul_gguf",
+        Thunk::MoeGateUpSwiGluGguf { .. } => "moe_gate_up_swiglu_gguf",
         Thunk::MoeW13SwiGluGguf { .. } => "moe_w13_swiglu_gguf",
         Thunk::MoeSteelGroupedGguf { .. } => "moe_steel_grouped_gguf",
         Thunk::DequantGroupedMatMulMlx { .. } => "dequant_grouped_matmul_mlx",
@@ -2871,6 +2892,7 @@ impl Thunk {
             // safe lets bucketed decode bypass whole-graph MPSGraph.
             Thunk::GatedDeltaNet { .. }
             | Thunk::Qwen4GdnLazyFused3 { .. }
+            | Thunk::Qwen4GdnGatedRmsNorm { .. }
             | Thunk::Qwen4HcCollapse { .. }
             | Thunk::Qwen4HcCombineRmsNormMix { .. }
             | Thunk::SelectiveScan { .. }
@@ -2885,6 +2907,7 @@ impl Thunk {
             | Thunk::Mamba2 { .. }
             | Thunk::DequantMatMulGguf { .. }
             | Thunk::DequantGroupedMatMulGguf { .. }
+            | Thunk::MoeGateUpSwiGluGguf { .. }
             | Thunk::MoeW13SwiGluGguf { .. }
             | Thunk::MoeSteelGroupedGguf { .. }
             | Thunk::DequantGroupedMatMulMlx { .. }
@@ -3558,6 +3581,39 @@ fn mlp_io(t: &Thunk) -> Option<(Vec<usize>, Vec<usize>)> {
         BatchedSgemm { a, b, c, .. } => (vec![*a, *b], vec![*c]),
         FusedMmBiasAct { a, w, bias, c, .. } => (vec![*a, *w, *bias], vec![*c]),
         DequantMatMulGguf { x, w_q, dst, .. } => (vec![*x, *w_q], vec![*dst]),
+        DequantGroupedMatMulGguf {
+            input,
+            w_q,
+            expert_idx,
+            dst,
+            scale,
+            ..
+        } => {
+            let mut reads = vec![*input, *w_q, *expert_idx];
+            if let Some(s) = scale {
+                reads.push(*s);
+            }
+            (reads, vec![*dst])
+        }
+        MoeGateUpSwiGluGguf {
+            input,
+            w_gate,
+            w_up,
+            expert_idx,
+            dst,
+            scale_gate,
+            scale_up,
+            ..
+        } => {
+            let mut reads = vec![*input, *w_gate, *w_up, *expert_idx];
+            if let Some(s) = scale_gate {
+                reads.push(*s);
+            }
+            if let Some(s) = scale_up {
+                reads.push(*s);
+            }
+            (reads, vec![*dst])
+        }
         SynthMatMul {
             x,
             indices,
@@ -3830,6 +3886,44 @@ pub(crate) fn hazard_io(
         }
         return Some((reads, writes));
     }
+    if let Thunk::MoeGateUpSwiGluGguf {
+        input,
+        w_gate,
+        w_up,
+        expert_idx,
+        dst,
+        m,
+        k_dim,
+        n,
+        num_experts,
+        scale_gate,
+        scale_up,
+        ..
+    } = t
+    {
+        let mut reads = vec![
+            ByteRange::new(*input, *m as usize * *k_dim as usize * 4),
+            ByteRange::new(*expert_idx, *m as usize * 4),
+        ];
+        if !is_weight_off(*w_gate) {
+            reads.push(ByteRange::new(*w_gate, 0));
+        }
+        if !is_weight_off(*w_up) {
+            reads.push(ByteRange::new(*w_up, 0));
+        }
+        for s in [*scale_gate, *scale_up].into_iter().flatten() {
+            if !is_weight_off(s) {
+                reads.push(ByteRange::new(s, *num_experts as usize * 4));
+            }
+        }
+        let route_off = ((1u64 << 61) | 20) as usize;
+        reads.push(ByteRange::new(route_off, 4));
+        let writes = vec![
+            ByteRange::new(*dst, *m as usize * *n as usize * 4),
+            ByteRange::new(route_off, 4),
+        ];
+        return Some((reads, writes));
+    }
     if matches!(
         t,
         Thunk::MoeW13SwiGluGguf { .. } | Thunk::MoeSteelGroupedGguf { .. }
@@ -4058,6 +4152,64 @@ pub(crate) fn hazard_io(
         return Some((
             vec![ByteRange::new(*src, *m as usize * *n as usize * eb), ByteRange::new(*bias, *n as usize * eb)],
             vec![ByteRange::new(*dst, *m as usize * *n as usize * eb)],
+        ));
+    }
+    if let Thunk::Qwen4GdnLazyFused3 { args } = t {
+        let n_state = crate::qwen4_prep::QWEN4_GDN_STATE_SIZE;
+        let conv_dim = (2 * args.nk as usize + args.nv as usize) * n_state;
+        let x_bytes = args.seq as usize * conv_dim * 4;
+        let conv_w_bytes = conv_dim * 4 * 4;
+        let gb_bytes = args.seq as usize * args.nv as usize * 4;
+        let nv_bytes = args.nv as usize * 4;
+        let mut reads = vec![
+            ByteRange::new(args.x_off as usize * 4, x_bytes),
+            ByteRange::new(args.conv_w_off as usize * 4, conv_w_bytes),
+            ByteRange::new(args.alpha_off as usize * 4, gb_bytes),
+            ByteRange::new(args.beta_off as usize * 4, gb_bytes),
+            ByteRange::new(args.ssm_a_off as usize * 4, nv_bytes),
+            ByteRange::new(args.dt_bias_off as usize * 4, nv_bytes),
+        ];
+        if args.has_conv_carry != 0 {
+            reads.push(ByteRange::new(args.conv_in_off as usize * 4, 3 * conv_dim * 4));
+        }
+        if args.has_pad != 0 {
+            reads.push(ByteRange::new(args.pad_off as usize * 4, args.seq as usize * 4));
+        }
+        let dst_elems = args.seq as usize * args.nv as usize * n_state;
+        let ckpt_elems = if args.save_checkpoints != 0 {
+            dst_elems * n_state
+        } else {
+            0
+        };
+        let conv_out_elems = match args.write_conv_out {
+            1 => 3 * conv_dim,
+            2 => (3 + args.seq as usize) * conv_dim,
+            _ => 0,
+        };
+        let mut writes = vec![ByteRange::new(
+            args.dst_off as usize * 4,
+            (dst_elems + ckpt_elems + conv_out_elems) * 4,
+        )];
+        if args.use_scan_carry != 0 {
+            let st_bytes = args.nv as usize * n_state * n_state * 4;
+            let st_off = args.state_off as usize * 4;
+            reads.push(ByteRange::new(st_off, st_bytes));
+            if args.save_checkpoints == 0 {
+                writes.push(ByteRange::new(st_off, st_bytes));
+            }
+        }
+        return Some((reads, writes));
+    }
+    if let Thunk::Qwen4GdnGatedRmsNorm { args } = t {
+        let b = args.rows as usize * args.n as usize * 4;
+        let gb = args.n as usize * 4;
+        return Some((
+            vec![
+                ByteRange::new(args.scan_off as usize * 4, b),
+                ByteRange::new(args.z_off as usize * 4, b),
+                ByteRange::new(args.gamma_off as usize * 4, gb),
+            ],
+            vec![ByteRange::new(args.dst_off as usize * 4, b)],
         ));
     }
     if let Thunk::TopK {
@@ -4884,6 +5036,144 @@ fn u32_le_slice(bytes: &[u8], word: usize) -> Option<u32> {
     let off = word.checked_mul(4)?;
     let slice = bytes.get(off..off + 4)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+pub(crate) fn fuse_moe_iq4xs_gate_up_swiglu(thunks: &mut [Thunk], values: &SlotValues) {
+    if rlx_ir::env::var("RLX_METAL_MOE_GATE_UP_FUSE").as_deref() == Some("0")
+        || !crate::backend::encode::ops::moe_small_grouped_coalesced()
+    {
+        return;
+    }
+    let len = thunks.len();
+    for i in 0..len {
+        let Thunk::DequantGroupedMatMulGguf {
+            input: g_in,
+            w_q: w_gate,
+            expert_idx: g_eidx,
+            dst: g_dst,
+            m,
+            k_dim,
+            n,
+            num_experts,
+            scheme,
+            scale: scale_gate,
+        } = thunks[i]
+        else {
+            continue;
+        };
+        if !matches!(scheme, rlx_ir::quant::QuantScheme::GgufIQ4XS)
+            || !crate::backend::encode::ops::moe_small_grouped_ok(
+                scheme,
+                m as usize,
+                k_dim as usize,
+                n as usize,
+                num_experts as usize,
+            )
+        {
+            continue;
+        }
+        let Some(j) = (i + 1..len).find(|&idx| !matches!(thunks[idx], Thunk::Nop)) else {
+            continue;
+        };
+        let Thunk::DequantGroupedMatMulGguf {
+            input: u_in,
+            w_q: w_up,
+            expert_idx: u_eidx,
+            dst: u_dst,
+            m: um,
+            k_dim: uk,
+            n: un,
+            num_experts: une,
+            scheme: u_scheme,
+            scale: scale_up,
+        } = thunks[j]
+        else {
+            continue;
+        };
+        if u_in != g_in
+            || u_eidx != g_eidx
+            || um != m
+            || uk != k_dim
+            || un != n
+            || une != num_experts
+            || u_scheme != scheme
+            || g_dst == u_dst
+            || is_weight_off(w_gate) != is_weight_off(w_up)
+        {
+            continue;
+        }
+        if !values.unwritten(thunks, i + 1..j, &[], g_in, m as usize * k_dim as usize * 4)
+            || !values.unwritten(thunks, i + 1..j, &[], g_eidx, m as usize * 4)
+        {
+            continue;
+        }
+
+        let Some(a) = (j + 1..len).find(|&idx| !matches!(thunks[idx], Thunk::Nop)) else {
+            continue;
+        };
+        let Thunk::ActivationOut {
+            src: act_src,
+            dst: s_dst,
+            len: alen,
+            act: rlx_ir::op::Activation::Silu,
+            dt: HalfFlag::F32,
+        } = thunks[a]
+        else {
+            continue;
+        };
+        let mn = m.saturating_mul(n);
+        if alen != mn || (act_src != g_dst && act_src != u_dst) {
+            continue;
+        }
+
+        let Some(b) = (a + 1..len).find(|&idx| !matches!(thunks[idx], Thunk::Nop)) else {
+            continue;
+        };
+        let Thunk::BinaryFull {
+            lhs,
+            rhs,
+            dst: out_dst,
+            len: blen,
+            op: rlx_ir::op::BinaryOp::Mul,
+            dt: HalfFlag::F32,
+        } = thunks[b]
+        else {
+            continue;
+        };
+        let other_dst = if act_src == g_dst { u_dst } else { g_dst };
+        if blen != mn || !((lhs == s_dst && rhs == other_dst) || (lhs == other_dst && rhs == s_dst)) {
+            continue;
+        }
+        if !values.dead(thunks, i, g_dst, &[a, b], b)
+            || !values.dead(thunks, j, u_dst, &[a, b], b)
+            || !values.dead(thunks, a, s_dst, &[b], b)
+        {
+            continue;
+        }
+
+        let (final_w_gate, final_w_up, final_sg, final_su) = if act_src == g_dst {
+            (w_gate, w_up, scale_gate, scale_up)
+        } else {
+            (w_up, w_gate, scale_up, scale_gate)
+        };
+        thunks[i] = Thunk::MoeGateUpSwiGluGguf {
+            input: g_in,
+            w_gate: final_w_gate,
+            w_up: final_w_up,
+            expert_idx: g_eidx,
+            dst: out_dst,
+            m,
+            k_dim,
+            n,
+            num_experts,
+            scheme,
+            scale_gate: final_sg,
+            scale_up: final_su,
+        };
+        thunks[j] = Thunk::Nop;
+        thunks[a] = Thunk::Nop;
+        thunks[b] = Thunk::Nop;
+    }
 }
 
 pub(crate) fn fuse_moe_steel(thunks: &mut [Thunk], values: &SlotValues) {

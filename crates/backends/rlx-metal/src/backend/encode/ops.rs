@@ -9332,6 +9332,111 @@ pub fn moe_small_grouped_ok(
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Iq4XsGateUpArgs {
+    pub x_off: u64,
+    pub w_gate_off: u64,
+    pub w_up_off: u64,
+    pub dst_off: u64,
+    pub slab_bytes: u64,
+    pub scale_g_off: u64,
+    pub scale_u_off: u64,
+    pub m_dim: u32,
+    pub k_dim: u32,
+    pub n_dim: u32,
+    pub num_experts: u32,
+    pub has_scale_g: u32,
+    pub has_scale_u: u32,
+    pub sorted_at: u32,
+    pub tile_at: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_moe_iq4xs_gate_up_swiglu(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    input: usize,
+    w_gate: usize,
+    w_up: usize,
+    expert_idx: usize,
+    dst: usize,
+    m: usize,
+    k_dim: usize,
+    n: usize,
+    num_experts: usize,
+    scheme: rlx_ir::quant::QuantScheme,
+    scale_gate: Option<(&crate::mtl::Buffer, usize)>,
+    scale_up: Option<(&crate::mtl::Buffer, usize)>,
+) {
+    let route = moe_route_buffer().expect("MoE gate+up SwiGLU: route buffer");
+    let ([_, _, _, sorted_at], _) = moe_route_layout();
+    let tile_at = moe_route_tile32_at();
+    let set32 = |i: u64, v: usize| {
+        enc.set_bytes(i, 4, &(v as u32) as *const u32 as *const std::ffi::c_void)
+    };
+    let set64 = |i: u64, v: u64| {
+        enc.set_bytes(i, 8, &v as *const u64 as *const std::ffi::c_void)
+    };
+    enc.set_compute_pipeline_state(&k.moe_small_route_u32);
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_buffer(1, Some(route), 0);
+    set64(2, expert_idx as u64);
+    set32(3, m);
+    set32(4, num_experts);
+    set32(5, sorted_at as usize);
+    set32(6, tile_at as usize);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize { width: 1, height: 1, depth: 1 },
+        crate::mtl::MTLSize { width: 256, height: 1, depth: 1 },
+    );
+    enc.memory_barrier_buffers();
+
+    let block_elems = scheme.gguf_block_size() as usize;
+    let block_bytes = scheme.gguf_block_bytes() as usize;
+    let slab_bytes = ((k_dim * n) / block_elems * block_bytes) as u64;
+    let (sg_buf, sg_off) = scale_gate.unwrap_or((buffer, 0));
+    let (su_buf, su_off) = scale_up.unwrap_or((buffer, 0));
+    let args = Iq4XsGateUpArgs {
+        x_off: input as u64,
+        w_gate_off: w_gate as u64,
+        w_up_off: w_up as u64,
+        dst_off: dst as u64,
+        slab_bytes,
+        scale_g_off: sg_off as u64,
+        scale_u_off: su_off as u64,
+        m_dim: m as u32,
+        k_dim: k_dim as u32,
+        n_dim: n as u32,
+        num_experts: num_experts as u32,
+        has_scale_g: u32::from(scale_gate.is_some()),
+        has_scale_u: u32::from(scale_up.is_some()),
+        sorted_at,
+        tile_at,
+    };
+    enc.set_compute_pipeline_state(&k.iq4_xs_mm_grouped_gate_up_swiglu_m8_sg);
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_bytes(
+        1,
+        std::mem::size_of::<Iq4XsGateUpArgs>() as u64,
+        &args as *const _ as *const std::ffi::c_void,
+    );
+    enc.set_buffer(2, Some(w_buffer), 0);
+    enc.set_buffer(3, Some(route), 0);
+    enc.set_buffer(4, Some(sg_buf), 0);
+    enc.set_buffer(5, Some(su_buf), 0);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (n as u64).div_ceil(4),
+            height: m as u64,
+            depth: 1,
+        },
+        crate::mtl::MTLSize { width: 128, height: 1, depth: 1 },
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_moe_small_grouped_mm(
     enc: &crate::mtl::ComputeCommandEncoderRef,
@@ -10223,6 +10328,33 @@ pub(crate) fn encode_qwen4_gdn_lazy_fused3(
         },
         crate::mtl::MTLSize {
             width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+}
+
+pub(crate) fn encode_qwen4_gdn_gated_rms_norm(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    arena: &crate::mtl::Buffer,
+    args: &crate::qwen4_prep::Qwen4GdnGatedRmsNormArgs,
+) {
+    enc.set_compute_pipeline_state(&k.qwen4_gdn_gated_rms_norm);
+    enc.set_buffer(0, Some(arena), 0);
+    enc.set_bytes(
+        1,
+        std::mem::size_of::<crate::qwen4_prep::Qwen4GdnGatedRmsNormArgs>() as u64,
+        args as *const _ as *const _,
+    );
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (args.rows as u64).div_ceil(4),
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 128,
             height: 1,
             depth: 1,
         },
