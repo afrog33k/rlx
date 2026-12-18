@@ -6080,6 +6080,12 @@ pub(crate) fn m8_mma() -> bool {
     rlx_ir::env::flag_or("RLX_METAL_M8_MMA", true)
 }
 
+pub(crate) fn kquant_m8_mma() -> bool {
+    m8_mma()
+        && (steel_gemm() || f16_mma())
+        && !rlx_ir::env::flag("RLX_METAL_KQUANT_M8_DISABLE")
+}
+
 /// `RLX_METAL_STEEL_GEMM=1`: take the steel `2×2` warp-tiled F16 GEMMs (bank-
 /// padded SMEM, output tile aliased over the staging tiles) instead of the
 /// `8×1` F16 / f32 tiles. OFF by default — its half staging is a rounding the
@@ -6386,9 +6392,9 @@ pub(crate) fn encode_q8_0_mm_f16_m8_k4_wb(
     );
 }
 
-/// Small-M (`2..=8`) F16 `simdgroup_half8x8` tile (`BM=8, BN=32, BK=32`, 128 thr).
+/// Small-M (`2..=8`) F16 `simdgroup_half8x8` tile (`BM=8, BN={8,32}`, 128 thr).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_mm_m8_wb(
+fn encode_mm_m8_tiled_wb(
     enc: &crate::mtl::ComputeCommandEncoderRef,
     pipeline: &crate::mtl::ComputePipelineState,
     buffer: &crate::mtl::Buffer,
@@ -6399,6 +6405,7 @@ pub(crate) fn encode_mm_m8_wb(
     m_dim: usize,
     k_dim: usize,
     n_dim: usize,
+    cols_per_tg: usize,
 ) {
     enc.set_compute_pipeline_state(pipeline);
     enc.set_buffer(0, Some(buffer), 0);
@@ -6417,12 +6424,44 @@ pub(crate) fn encode_mm_m8_wb(
     enc.set_bytes(6, 4, &n_u as *const u32 as *const _);
     enc.dispatch_thread_groups(
         crate::mtl::MTLSize {
-            width: (n_dim as u64).div_ceil(32),
+            width: (n_dim as u64).div_ceil(cols_per_tg as u64),
             height: 1,
             depth: 1,
         },
         crate::mtl::MTLSize { width: 128, height: 1, depth: 1 },
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_mm_m8_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    pipeline: &crate::mtl::ComputePipelineState,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    encode_mm_m8_tiled_wb(enc, pipeline, buffer, w_buffer, x, w_q, dst, m_dim, k_dim, n_dim, 32);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_mm_m8_k4_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    pipeline: &crate::mtl::ComputePipelineState,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    encode_mm_m8_tiled_wb(enc, pipeline, buffer, w_buffer, x, w_q, dst, m_dim, k_dim, n_dim, 8);
 }
 
 pub(crate) fn encode_qk_mm_f32_xs(
@@ -8688,10 +8727,17 @@ pub(crate) fn gguf_fused_gemm_taken(scheme: rlx_ir::QuantScheme, m: usize, k: us
     let capped = m <= gguf_fused_gemm_max_m() && k.is_multiple_of(256);
     let kquant_sg =
         m >= 8 && k.is_multiple_of(256) && !rlx_ir::env::flag("RLX_METAL_KQUANT_SG_DISABLE");
+    let kquant_m8 = (2..=8).contains(&m) && k.is_multiple_of(256) && kquant_m8_mma();
     match scheme {
-        Q::GgufQ4K => (capped || kquant_sg) && !rlx_ir::env::flag("RLX_METAL_Q4K_GEMM_DISABLE"),
-        Q::GgufQ5K => (capped || kquant_sg) && !rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE"),
-        Q::GgufQ6K => (capped || kquant_sg) && !rlx_ir::env::flag("RLX_METAL_Q6K_GEMM_DISABLE"),
+        Q::GgufQ4K => {
+            (capped || kquant_sg || kquant_m8) && !rlx_ir::env::flag("RLX_METAL_Q4K_GEMM_DISABLE")
+        }
+        Q::GgufQ5K => {
+            (capped || kquant_sg || kquant_m8) && !rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE")
+        }
+        Q::GgufQ6K => {
+            (capped || kquant_sg || kquant_m8) && !rlx_ir::env::flag("RLX_METAL_Q6K_GEMM_DISABLE")
+        }
         Q::GgufQ8_0 => {
             let sg_ok = !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_SG_DISABLE");
             !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_DISABLE")
@@ -8977,16 +9023,22 @@ pub fn moe_small_grouped_ok(
     let min_m = rlx_ir::env::var("RLX_METAL_MOE_SMALL_MIN_M")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(16);
-    matches!(scheme, rlx_ir::quant::QuantScheme::GgufNVFP4)
-        && m >= min_m
-        && m <= 64
-        && k_dim.is_multiple_of(64)
-        && n >= 32
-        && num_experts > 0
-        && num_experts <= 256
-        && !nvfp4_routed_binned(m, num_experts)
-        && !nvfp4_routed_worklist(m)
-        && !nvfp4_routed_coalesced(m)
+    if m < min_m || m > 64 || n == 0 || num_experts == 0 || num_experts > 256 {
+        return false;
+    }
+    match scheme {
+        rlx_ir::quant::QuantScheme::GgufNVFP4 => {
+            k_dim.is_multiple_of(64)
+                && n >= 32
+                && !nvfp4_routed_binned(m, num_experts)
+                && !nvfp4_routed_worklist(m)
+                && !nvfp4_routed_coalesced(m)
+        }
+        rlx_ir::quant::QuantScheme::GgufIQ4XS | rlx_ir::quant::QuantScheme::GgufQ4K => {
+            (moe_steel() || f16_mma()) && k_dim.is_multiple_of(256)
+        }
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9033,7 +9085,13 @@ pub(crate) fn encode_moe_small_grouped_mm(
     let block_bytes = scheme.gguf_block_bytes() as usize;
     let slab = ((k_dim * n) / block_elems * block_bytes) as u64;
     let (s_buf, s_off) = scale.unwrap_or((buffer, 0));
-    enc.set_compute_pipeline_state(&k.nvfp4_mm_grouped_m8_f16);
+    let pipe = match scheme {
+        rlx_ir::quant::QuantScheme::GgufNVFP4 => &k.nvfp4_mm_grouped_m8_f16,
+        rlx_ir::quant::QuantScheme::GgufIQ4XS => &k.iq4_xs_mm_grouped_m8_f16,
+        rlx_ir::quant::QuantScheme::GgufQ4K => &k.q4k_mm_grouped_m8_f16,
+        _ => unreachable!("small grouped MoE GEMM scheme guard"),
+    };
+    enc.set_compute_pipeline_state(pipe);
     enc.set_buffer(0, Some(buffer), 0);
     set64(1, input as u64);
     set64(2, w_q as u64);

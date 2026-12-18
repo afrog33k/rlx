@@ -8566,6 +8566,24 @@ impl MetalExecutable {
                         (None, true) => 96,
                         (None, false) => 32,
                     };
+                    let kquant_m8 = crate::backend::encode::ops::kquant_m8_mma()
+                        && use_gpu_dequant
+                        && (2..=8).contains(&m_u)
+                        && k_u.is_multiple_of(256);
+                    let use_q4k_mm_m8 = kquant_m8
+                        && matches!(scheme, rlx_ir::QuantScheme::GgufQ4K)
+                        && !rlx_ir::env::flag("RLX_METAL_Q4K_GEMM_DISABLE");
+                    let use_q5k_mm_m8 = kquant_m8
+                        && matches!(scheme, rlx_ir::QuantScheme::GgufQ5K)
+                        && !rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE");
+                    let use_q6k_mm_m8 = kquant_m8
+                        && matches!(scheme, rlx_ir::QuantScheme::GgufQ6K)
+                        && !rlx_ir::env::flag("RLX_METAL_Q6K_GEMM_DISABLE");
+                    let use_iq4_xs_mm_m8 = kquant_m8
+                        && matches!(scheme, rlx_ir::QuantScheme::GgufIQ4XS)
+                        && !rlx_ir::env::flag("RLX_METAL_IQ4XS_GEMM_DISABLE");
+                    let use_kquant_m8 =
+                        use_q4k_mm_m8 || use_q5k_mm_m8 || use_q6k_mm_m8 || use_iq4_xs_mm_m8;
                     let kquant_sg_ok = use_gpu_dequant
                         && m_u >= 8
                         && k_u.is_multiple_of(256)
@@ -9441,6 +9459,47 @@ impl MetalExecutable {
                             k_u,
                             n_u,
                         );
+                    } else if use_kquant_m8 {
+                        let wide = n_u >= 16384;
+                        let enc = e!();
+                        let pipe = match (scheme, wide) {
+                            (rlx_ir::QuantScheme::GgufQ4K, true) => &k.q4k_mm_f16_m8,
+                            (rlx_ir::QuantScheme::GgufQ5K, true) => &k.q5k_mm_f16_m8,
+                            (rlx_ir::QuantScheme::GgufQ6K, true) => &k.q6k_mm_f16_m8,
+                            (rlx_ir::QuantScheme::GgufIQ4XS, true) => &k.iq4_xs_mm_f16_m8,
+                            (rlx_ir::QuantScheme::GgufQ4K, false) => &k.q4k_mm_f16_m8_k4,
+                            (rlx_ir::QuantScheme::GgufQ5K, false) => &k.q5k_mm_f16_m8_k4,
+                            (rlx_ir::QuantScheme::GgufQ6K, false) => &k.q6k_mm_f16_m8_k4,
+                            (rlx_ir::QuantScheme::GgufIQ4XS, false) => &k.iq4_xs_mm_f16_m8_k4,
+                            _ => unreachable!("kquant_m8 scheme guard"),
+                        };
+                        if wide {
+                            encode_mm_m8_wb(
+                                enc,
+                                pipe,
+                                &self.arena.buffer,
+                                w_chain_buf,
+                                *x,
+                                w_chain,
+                                *dst,
+                                m_u,
+                                k_u,
+                                n_u,
+                            );
+                        } else {
+                            encode_mm_m8_k4_wb(
+                                enc,
+                                pipe,
+                                &self.arena.buffer,
+                                w_chain_buf,
+                                *x,
+                                w_chain,
+                                *dst,
+                                m_u,
+                                k_u,
+                                n_u,
+                            );
+                        }
                     } else if use_iq4_xs_mm_sg && steel {
                         let enc = e!();
                         encode_steel_mm_wb(
@@ -10213,13 +10272,13 @@ impl MetalExecutable {
                     // buffer instead of a GEMV per token band. Checked before
                     // `routed`, which serves every `m` but re-reads each slab
                     // per band.
-                    let gpu_gemm = use_gpu_dequant
-                        && crate::backend::encode::ops::moe_grouped_gemm_ok(
+                    let small_gemm = use_gpu_dequant
+                        && crate::backend::encode::ops::moe_small_grouped_ok(
                             *scheme, m_u, k_u, n_u, ne,
                         );
-                    let small_gemm = use_gpu_dequant
-                        && !gpu_gemm
-                        && crate::backend::encode::ops::moe_small_grouped_ok(
+                    let gpu_gemm = use_gpu_dequant
+                        && !small_gemm
+                        && crate::backend::encode::ops::moe_grouped_gemm_ok(
                             *scheme, m_u, k_u, n_u, ne,
                         );
                     if !routed
@@ -10254,11 +10313,8 @@ impl MetalExecutable {
                                 off
                             }),
                         });
-                    } else if gpu_gemm {
-                        // Three GPU passes, routing read on the GPU: no flush,
-                        // no host sort, no unpermute, no row-scale pass (the
-                        // store folds it in).
-                        encode_moe_grouped_mm(
+                    } else if small_gemm {
+                        encode_moe_small_grouped_mm(
                             e!(),
                             k,
                             &self.arena.buffer,
@@ -10274,8 +10330,11 @@ impl MetalExecutable {
                             *scheme,
                             scale,
                         );
-                    } else if small_gemm {
-                        encode_moe_small_grouped_mm(
+                    } else if gpu_gemm {
+                        // Three GPU passes, routing read on the GPU: no flush,
+                        // no host sort, no unpermute, no row-scale pass (the
+                        // store folds it in).
+                        encode_moe_grouped_mm(
                             e!(),
                             k,
                             &self.arena.buffer,

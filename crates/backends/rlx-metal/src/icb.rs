@@ -733,9 +733,10 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                             && n.is_multiple_of(8)
                             && !rlx_ir::env::flag("RLX_METAL_Q4K_FUSED_DISABLE")
                             && !rlx_ir::env::flag("RLX_METAL_Q4K_SG_DISABLE"))
-                            || (*m >= 8
-                                && !rlx_ir::env::flag("RLX_METAL_KQUANT_SG_DISABLE")
-                                && !rlx_ir::env::flag("RLX_METAL_Q4K_GEMM_DISABLE"))) =>
+                            || (((2..=8).contains(m)
+                                && crate::backend::encode::ops::kquant_m8_mma())
+                                || (*m >= 8 && !rlx_ir::env::flag("RLX_METAL_KQUANT_SG_DISABLE")))
+                                && !rlx_ir::env::flag("RLX_METAL_Q4K_GEMM_DISABLE")) =>
                 {
                     Some(1)
                 }
@@ -744,9 +745,10 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                         && ((*m == 1
                             && !rlx_ir::env::flag("RLX_METAL_Q5K_FUSED_DISABLE")
                             && !rlx_ir::env::flag("RLX_METAL_Q5K_SG_DISABLE"))
-                            || (*m >= 8
-                                && !rlx_ir::env::flag("RLX_METAL_KQUANT_SG_DISABLE")
-                                && !rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE"))) =>
+                            || (((2..=8).contains(m)
+                                && crate::backend::encode::ops::kquant_m8_mma())
+                                || (*m >= 8 && !rlx_ir::env::flag("RLX_METAL_KQUANT_SG_DISABLE")))
+                                && !rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE")) =>
                 {
                     Some(1)
                 }
@@ -755,9 +757,10 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                         && ((*m == 1
                             && !rlx_ir::env::flag("RLX_METAL_Q6K_FUSED_DISABLE")
                             && !rlx_ir::env::flag("RLX_METAL_Q6K_SG_DISABLE"))
-                            || (*m >= 8
-                                && !rlx_ir::env::flag("RLX_METAL_KQUANT_SG_DISABLE")
-                                && !rlx_ir::env::flag("RLX_METAL_Q6K_GEMM_DISABLE"))) =>
+                            || (((2..=8).contains(m)
+                                && crate::backend::encode::ops::kquant_m8_mma())
+                                || (*m >= 8 && !rlx_ir::env::flag("RLX_METAL_KQUANT_SG_DISABLE")))
+                                && !rlx_ir::env::flag("RLX_METAL_Q6K_GEMM_DISABLE")) =>
                 {
                     Some(1)
                 }
@@ -795,6 +798,15 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
             // The token-grouped GEMM records three commands (count, scatter,
             // gemm) and passes every operand as a `ulong` constant, so no
             // 4 GiB guard applies. Its route buffer is pushed while recording.
+            if crate::backend::encode::ops::moe_small_grouped_ok(
+                *scheme,
+                *m as usize,
+                *k_dim as usize,
+                *n as usize,
+                *num_experts as usize,
+            ) {
+                return Some(2);
+            }
             if crate::backend::encode::ops::moe_grouped_gemm_ok(
                 *scheme,
                 *m as usize,
@@ -804,15 +816,6 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
             ) && !(matches!(scheme, QuantScheme::GgufIQ4XS | QuantScheme::GgufQ4K) && scale.is_some())
             {
                 return Some(3);
-            }
-            if crate::backend::encode::ops::moe_small_grouped_ok(
-                *scheme,
-                *m as usize,
-                *k_dim as usize,
-                *n as usize,
-                *num_experts as usize,
-            ) {
-                return Some(2);
             }
             if cfg.dequant_gpu_disable
                 || !weight_ok(w_q)
@@ -3372,6 +3375,32 @@ fn encode_thunk_into_icb(
                         },
                         MTLSize { width: 128, height: 1, depth: 1 },
                     ),
+                    Q::GgufQ4K | Q::GgufQ5K | Q::GgufQ6K | Q::GgufIQ4XS
+                        if *m <= 8 && crate::backend::encode::ops::kquant_m8_mma() =>
+                    {
+                        let wide = *n >= 16384;
+                        let pipe = match (scheme, wide) {
+                            (Q::GgufQ4K, true) => kk.q4k_mm_f16_m8.icb(),
+                            (Q::GgufQ5K, true) => kk.q5k_mm_f16_m8.icb(),
+                            (Q::GgufQ6K, true) => kk.q6k_mm_f16_m8.icb(),
+                            (Q::GgufIQ4XS, true) => kk.iq4_xs_mm_f16_m8.icb(),
+                            (Q::GgufQ4K, false) => kk.q4k_mm_f16_m8_k4.icb(),
+                            (Q::GgufQ5K, false) => kk.q5k_mm_f16_m8_k4.icb(),
+                            (Q::GgufQ6K, false) => kk.q6k_mm_f16_m8_k4.icb(),
+                            (Q::GgufIQ4XS, false) => kk.iq4_xs_mm_f16_m8_k4.icb(),
+                            _ => unreachable!("kquant_m8 scheme guard"),
+                        };
+                        let cols = if wide { 32 } else { 8 };
+                        (
+                            pipe,
+                            MTLSize {
+                                width: (*n as u64).div_ceil(cols),
+                                height: 1,
+                                depth: 1,
+                            },
+                            MTLSize { width: 128, height: 1, depth: 1 },
+                        )
+                    }
                     Q::GgufQ4K | Q::GgufQ5K | Q::GgufQ6K | Q::GgufIQ4XS => (
                         if steel {
                             match scheme {
@@ -3645,6 +3674,88 @@ fn encode_thunk_into_icb(
             let block = scheme.gguf_block_size() as u64;
             let bytes = scheme.gguf_block_bytes() as u64;
             let slab = (*k_dim as u64 * *n as u64 / block) * bytes;
+            if crate::backend::encode::ops::moe_small_grouped_ok(
+                *scheme,
+                *m as usize,
+                *k_dim as usize,
+                *n as usize,
+                *num_experts as usize,
+            ) {
+                let route = crate::backend::encode::ops::moe_route_buffer()
+                    .expect("small grouped MoE GEMM: route buffer");
+                let ([_, _, _, sorted_at], _) = crate::backend::encode::ops::moe_route_layout();
+                let tile_at = crate::backend::encode::ops::moe_route_tile32_at();
+                let put = |c: &crate::mtl::IndirectComputeCommandRef,
+                           off: usize,
+                           i: u64,
+                           bytes8: &[u8]| {
+                    unsafe {
+                        let base = constants_buf.contents() as *mut u8;
+                        std::ptr::copy_nonoverlapping(
+                            bytes8.as_ptr(),
+                            base.add(off + i as usize * 8),
+                            bytes8.len(),
+                        );
+                    }
+                    c.set_kernel_buffer(i, Some(&**constants_buf), (off + i as usize * 8) as u64);
+                };
+                let u32b = |v: u32| v.to_ne_bytes();
+                let u64b = |v: u64| v.to_ne_bytes();
+                let (c0, o0) = (
+                    icb.indirect_compute_command_at_index(cmd_idx as u64),
+                    cb_off,
+                );
+                c0.set_compute_pipeline_state(kk.moe_small_route_u32.icb());
+                c0.set_kernel_buffer(0, Some(&**arena), 0);
+                c0.set_kernel_buffer(1, Some(route), 0);
+                put(c0, o0, 2, &u64b(*expert_idx as u64));
+                put(c0, o0, 3, &u32b(*m));
+                put(c0, o0, 4, &u32b(*num_experts));
+                put(c0, o0, 5, &u32b(sorted_at));
+                put(c0, o0, 6, &u32b(tile_at));
+                c0.concurrent_dispatch_threadgroups(
+                    MTLSize { width: 1, height: 1, depth: 1 },
+                    MTLSize { width: 256, height: 1, depth: 1 },
+                );
+                let (c1, o1) = (
+                    icb.indirect_compute_command_at_index((cmd_idx + 1) as u64),
+                    cb_off + CONSTANTS_BYTES_PER_CMD,
+                );
+                c1.set_barrier();
+                let pipe = match scheme {
+                    rlx_ir::quant::QuantScheme::GgufNVFP4 => kk.nvfp4_mm_grouped_m8_f16.icb(),
+                    rlx_ir::quant::QuantScheme::GgufIQ4XS => kk.iq4_xs_mm_grouped_m8_f16.icb(),
+                    rlx_ir::quant::QuantScheme::GgufQ4K => kk.q4k_mm_grouped_m8_f16.icb(),
+                    _ => unreachable!("small grouped MoE GEMM scheme guard"),
+                };
+                c1.set_compute_pipeline_state(pipe);
+                c1.set_kernel_buffer(0, Some(&**arena), 0);
+                put(c1, o1, 1, &u64b(*input as u64));
+                put(c1, o1, 2, &u64b(w_raw as u64));
+                put(c1, o1, 3, &u64b(*dst as u64));
+                put(c1, o1, 4, &u32b(*m));
+                put(c1, o1, 5, &u32b(*k_dim));
+                put(c1, o1, 6, &u32b(*n));
+                put(c1, o1, 7, &u64b(slab));
+                put(c1, o1, 8, &u32b(u32::from(scale.is_some())));
+                put(c1, o1, 9, &u32b(*num_experts));
+                c1.set_kernel_buffer(10, Some(&**w_buf), 0);
+                c1.set_kernel_buffer(11, Some(route), 0);
+                c1.set_kernel_buffer(12, Some(&**s_buf), 0);
+                put(c1, o1, 13, &u64b(s_off as u64));
+                put(c1, o1, 14, &u32b(sorted_at));
+                put(c1, o1, 15, &u32b(tile_at));
+                c1.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: (*n as u64).div_ceil(32),
+                        height: *m as u64,
+                        depth: 1,
+                    },
+                    MTLSize { width: 128, height: 1, depth: 1 },
+                );
+                resources.borrow_mut().push(route);
+                return;
+            }
             if crate::backend::encode::ops::moe_grouped_gemm_ok(
                 *scheme,
                 *m as usize,
@@ -3839,82 +3950,6 @@ fn encode_thunk_into_icb(
                         MTLSize { width: 128, height: 1, depth: 1 },
                     );
                 }
-                resources.borrow_mut().push(route);
-                return;
-            }
-            if crate::backend::encode::ops::moe_small_grouped_ok(
-                *scheme,
-                *m as usize,
-                *k_dim as usize,
-                *n as usize,
-                *num_experts as usize,
-            ) {
-                let route = crate::backend::encode::ops::moe_route_buffer()
-                    .expect("small grouped MoE GEMM: route buffer");
-                let ([_, _, _, sorted_at], _) = crate::backend::encode::ops::moe_route_layout();
-                let tile_at = crate::backend::encode::ops::moe_route_tile32_at();
-                let put = |c: &crate::mtl::IndirectComputeCommandRef,
-                           off: usize,
-                           i: u64,
-                           bytes8: &[u8]| {
-                    unsafe {
-                        let base = constants_buf.contents() as *mut u8;
-                        std::ptr::copy_nonoverlapping(
-                            bytes8.as_ptr(),
-                            base.add(off + i as usize * 8),
-                            bytes8.len(),
-                        );
-                    }
-                    c.set_kernel_buffer(i, Some(&**constants_buf), (off + i as usize * 8) as u64);
-                };
-                let u32b = |v: u32| v.to_ne_bytes();
-                let u64b = |v: u64| v.to_ne_bytes();
-                let (c0, o0) = (
-                    icb.indirect_compute_command_at_index(cmd_idx as u64),
-                    cb_off,
-                );
-                c0.set_compute_pipeline_state(kk.moe_small_route_u32.icb());
-                c0.set_kernel_buffer(0, Some(&**arena), 0);
-                c0.set_kernel_buffer(1, Some(route), 0);
-                put(c0, o0, 2, &u64b(*expert_idx as u64));
-                put(c0, o0, 3, &u32b(*m));
-                put(c0, o0, 4, &u32b(*num_experts));
-                put(c0, o0, 5, &u32b(sorted_at));
-                put(c0, o0, 6, &u32b(tile_at));
-                c0.concurrent_dispatch_threadgroups(
-                    MTLSize { width: 1, height: 1, depth: 1 },
-                    MTLSize { width: 256, height: 1, depth: 1 },
-                );
-                let (c1, o1) = (
-                    icb.indirect_compute_command_at_index((cmd_idx + 1) as u64),
-                    cb_off + CONSTANTS_BYTES_PER_CMD,
-                );
-                c1.set_barrier();
-                c1.set_compute_pipeline_state(kk.nvfp4_mm_grouped_m8_f16.icb());
-                c1.set_kernel_buffer(0, Some(&**arena), 0);
-                put(c1, o1, 1, &u64b(*input as u64));
-                put(c1, o1, 2, &u64b(w_raw as u64));
-                put(c1, o1, 3, &u64b(*dst as u64));
-                put(c1, o1, 4, &u32b(*m));
-                put(c1, o1, 5, &u32b(*k_dim));
-                put(c1, o1, 6, &u32b(*n));
-                put(c1, o1, 7, &u64b(slab));
-                put(c1, o1, 8, &u32b(u32::from(scale.is_some())));
-                put(c1, o1, 9, &u32b(*num_experts));
-                c1.set_kernel_buffer(10, Some(&**w_buf), 0);
-                c1.set_kernel_buffer(11, Some(route), 0);
-                c1.set_kernel_buffer(12, Some(&**s_buf), 0);
-                put(c1, o1, 13, &u64b(s_off as u64));
-                put(c1, o1, 14, &u32b(sorted_at));
-                put(c1, o1, 15, &u32b(tile_at));
-                c1.concurrent_dispatch_threadgroups(
-                    MTLSize {
-                        width: (*n as u64).div_ceil(32),
-                        height: *m as u64,
-                        depth: 1,
-                    },
-                    MTLSize { width: 128, height: 1, depth: 1 },
-                );
                 resources.borrow_mut().push(route);
                 return;
             }
