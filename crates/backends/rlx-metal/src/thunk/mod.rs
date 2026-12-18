@@ -3764,9 +3764,9 @@ fn hazard_io(
         m,
         k,
         n,
-        scheme,
         x_f16,
         dst_f16,
+        ..
     } = t
     {
         let ab = *m as usize * *k as usize * if *x_f16 { 2 } else { 4 };
@@ -3775,13 +3775,7 @@ fn hazard_io(
         if !is_weight_off(*w_q) {
             reads.push(ByteRange::new(*w_q, 0));
         }
-        let mut writes = vec![ByteRange::new(*dst, cb)];
-        if !*x_f16 && !*dst_f16 && crate::icb::q8_sk_count(*m, *k, *n, *scheme) > 1 {
-            let sk_off = ((1u64 << 61) | 22) as usize;
-            reads.push(ByteRange::new(sk_off, 4));
-            writes.push(ByteRange::new(sk_off, 4));
-        }
-        return Some((reads, writes));
+        return Some((reads, vec![ByteRange::new(*dst, cb)]));
     }
     // Routed MoE GEMM: at prefill width two different experts' slabs are read
     // once per row band, and the flat `dst` region is written in place, so the

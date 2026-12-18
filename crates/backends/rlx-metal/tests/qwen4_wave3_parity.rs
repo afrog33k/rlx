@@ -1909,6 +1909,46 @@ fn q8_sk_concurrent_siblings_m8_icb_parity() {
             assert!(diff <= tol, "q8_multi_sk n_sibs={n_sibs} sibling={si}: diff={diff} > tol={tol}");
         }
     }
+
+    // Swallowed-barrier RAW race regression: [T0(Q8_0), T1(Q8_0), T2(Silu consuming T0.dst)]
+    // at both m=1 (q8_col_sk > 1) and m=8 (RLX_Q8_SK=1) across 10 iterations under ICB.
+    for m_chain in [1usize, 8usize] {
+        let (k_c, n_c) = (2048usize, 512usize);
+        let xc: Vec<f32> = (0..m_chain * k_c).map(|i| ((i as f32) * 0.017).cos() * 0.7).collect();
+        let w0c: Vec<f32> = (0..n_c * k_c).map(|i| ((i as f32) * 0.009).sin() * 0.35).collect();
+        let w1c: Vec<f32> = (0..n_c * k_c).map(|i| ((i as f32) * 0.015).cos() * 0.35).collect();
+        let p0c = rlx_gguf::quantize(&w0c, rlx_gguf::GgmlType::Q8_0).expect("quantize chain w0");
+        let p1c = rlx_gguf::quantize(&w1c, rlx_gguf::GgmlType::Q8_0).expect("quantize chain w1");
+
+        let mut gc = Graph::new(&format!("q8_multi_chain_m{m_chain}"));
+        let xnc = gc.input("x", Shape::new(&[m_chain, k_c], DType::F32));
+        let xac = gc.add_node(Op::Activation(Activation::Silu), vec![xnc], Shape::new(&[m_chain, k_c], DType::F32));
+        let w0n = gc.param("w0", Shape::new(&[p0c.len()], DType::U8));
+        let w1n = gc.param("w1", Shape::new(&[p1c.len()], DType::U8));
+        let t0 = gc.add_node(Op::DequantMatMul { scheme: QuantScheme::GgufQ8_0 }, vec![xac, w0n], Shape::new(&[m_chain, n_c], DType::F32));
+        let t1 = gc.add_node(Op::DequantMatMul { scheme: QuantScheme::GgufQ8_0 }, vec![xac, w1n], Shape::new(&[m_chain, n_c], DType::F32));
+        let t2 = gc.add_node(Op::Activation(Activation::Silu), vec![t0], Shape::new(&[m_chain, n_c], DType::F32));
+        gc.set_outputs(vec![t2, t1]);
+
+        let mut c_cpuc = Session::new(Device::Cpu).compile(gc.clone());
+        let mut c_metc = Session::new(Device::Metal).compile(gc);
+        c_cpuc.set_param_typed("w0", &p0c, DType::U8);
+        c_cpuc.set_param_typed("w1", &p1c, DType::U8);
+        c_metc.set_param_typed("w0", &p0c, DType::U8);
+        c_metc.set_param_typed("w1", &p1c, DType::U8);
+        let cpu_c = c_cpuc.run(&[("x", xc.as_slice())]);
+        let tol0 = 5e-3 * (1.0 + cpu_c[0].iter().map(|v| v.abs()).fold(0.0f32, f32::max));
+        let tol1 = 5e-3 * (1.0 + cpu_c[1].iter().map(|v| v.abs()).fold(0.0f32, f32::max));
+        for iter in 0..10 {
+            let met_c = c_metc.run(&[("x", xc.as_slice())]);
+            let d0 = cpu_c[0].iter().zip(&met_c[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let d1 = cpu_c[1].iter().zip(&met_c[1]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(
+                d0 <= tol0 && d1 <= tol1,
+                "q8_multi chain m={m_chain} iter={iter}: d0={d0} (tol {tol0}), d1={d1} (tol {tol1})"
+            );
+        }
+    }
 }
 
 #[test]
