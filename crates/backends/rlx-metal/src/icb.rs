@@ -1955,6 +1955,7 @@ struct Q8MultiSkItem {
 
 const _: () = assert!(16 + 4 * std::mem::size_of::<Q8MultiSkItem>() <= 216);
 const _: () = assert!(216 + std::mem::size_of::<u32>() <= CONSTANTS_BYTES_PER_CMD);
+const _: () = assert!(16 + 5 * std::mem::size_of::<Q8MultiSkItem>() <= CONSTANTS_BYTES_PER_CMD);
 
 pub(crate) fn q8_col_enabled() -> bool {
     !crate::runtime_config().dequant_gpu_disable
@@ -2158,7 +2159,7 @@ fn encode_q8_multi_into_icb(
         let sk = q8_col_sk(run.k_dim, total_n);
         let intra = q8_col_intra();
         let fp16_bt = q8_col_fp16();
-        if sk > 1 && run.items.len() <= 4 && (total_n as u64 * sk as u64) <= 524_288
+        if sk > 1 && run.items.len() <= 5 && (total_n as u64 * sk as u64) <= 524_288
             && let Ok(scr) = kk.q8_split_scratch()
         {
             let mut sk_items: Vec<Q8MultiSkItem> = Vec::with_capacity(run.items.len());
