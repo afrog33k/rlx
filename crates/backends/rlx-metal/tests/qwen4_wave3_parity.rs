@@ -2934,3 +2934,249 @@ fn wave10_icb_moe_route_dedup_parity() {
     assert_eq!(segs_off.len(), 1);
     assert_eq!(segs_off[0].segment.command_count, 10);
 }
+
+#[test]
+fn wave11a_hc_combine_rms_norm_mix_m8_and_icb_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+    let (hc, d, n0, n1) = (4usize, 2048usize, 256usize, 4usize);
+    let wf0: Vec<f32> = (0..n0 * hc * d)
+        .map(|i| (((i * 19 + 3) % 97) as f32 - 48.0) * 0.005)
+        .collect();
+    let wf1: Vec<f32> = (0..n1 * hc * d)
+        .map(|i| (((i * 31 + 7) % 89) as f32 - 44.0) * 0.006)
+        .collect();
+    let w0_bytes = rlx_gguf::quantize(&wf0, rlx_gguf::GgmlType::Q8_0).expect("q8 w0");
+    let w1_bytes = rlx_gguf::quantize(&wf1, rlx_gguf::GgmlType::Q8_0).expect("q8 w1");
+    let gamma_vals: Vec<f32> = (0..hc * d)
+        .map(|i| 0.8 + 0.4 * ((i as f32) * 0.003).sin())
+        .collect();
+    let ones_vals = vec![1.0f32; d];
+    let zeros_vals = vec![0.0f32; d];
+
+    for &(m, use_gated_residual, two_projs) in &[
+        (1usize, false, true),
+        (4usize, false, true),
+        (8usize, false, true),
+        (8usize, false, false),
+    ] {
+        let res_vals: Vec<f32> = (0..m * hc * d)
+            .map(|i| ((i as f32) * 0.007).sin() * 0.5)
+            .collect();
+        let y_vals: Vec<f32> = (0..m * d)
+            .map(|i| ((i as f32) * 0.013).cos() * 0.4)
+            .collect();
+        let inj_vals: Vec<f32> = (0..m * hc)
+            .map(|i| ((i as f32) * 0.37 - 1.5).sin() * 1.2)
+            .collect();
+
+        let mut g = Graph::new(&format!("wave11a_hc_combine_m{m}_gr{use_gated_residual}_p2_{two_projs}"));
+        let res = g.input("res", Shape::new(&[1, m, hc, d], DType::F32));
+        let y = g.input("y", Shape::new(&[1, m, d], DType::F32));
+        let inj_raw = g.input("inj_raw", Shape::new(&[m, hc], DType::F32));
+        let gamma = g.param("gamma", Shape::new(&[hc * d], DType::F32));
+        let ones = g.param("ones", Shape::new(&[d], DType::F32));
+        let zeros = g.param("zeros", Shape::new(&[d], DType::F32));
+        let w0 = g.param("w0", Shape::new(&[w0_bytes.len()], DType::U8));
+        let w1 = two_projs.then(|| g.param("w1", Shape::new(&[w1_bytes.len()], DType::U8)));
+        let inv_hc = g.add_node(Op::Constant { data: 0.25f32.to_le_bytes().to_vec() }, vec![], Shape::new(&[1], DType::F32));
+        let two = g.add_node(Op::Constant { data: 2.0f32.to_le_bytes().to_vec() }, vec![], Shape::new(&[1], DType::F32));
+
+        let inj_s = g.add_node(Op::Binary(BinaryOp::Mul), vec![inj_raw, inv_hc], Shape::new(&[m, hc], DType::F32));
+        let inj_sig = g.add_node(Op::Activation(Activation::Sigmoid), vec![inj_s], Shape::new(&[m, hc], DType::F32));
+        let inj = g.add_node(Op::Binary(BinaryOp::Mul), vec![inj_sig, two], Shape::new(&[m, hc], DType::F32));
+        let w4 = g.add_node(Op::Reshape { new_shape: vec![1, m as i64, hc as i64, 1] }, vec![inj], Shape::new(&[1, m, hc, 1], DType::F32));
+        let y4 = g.add_node(Op::Reshape { new_shape: vec![1, m as i64, 1, d as i64] }, vec![y], Shape::new(&[1, m, 1, d], DType::F32));
+        let comb = if use_gated_residual {
+            g.add_node(Op::GatedResidual, vec![res, y4, w4], Shape::new(&[1, m, hc, d], DType::F32))
+        } else {
+            let placed = g.add_node(Op::Binary(BinaryOp::Mul), vec![y4, w4], Shape::new(&[1, m, hc, d], DType::F32));
+            g.add_node(Op::Binary(BinaryOp::Add), vec![res, placed], Shape::new(&[1, m, hc, d], DType::F32))
+        };
+        let flat = g.add_node(Op::Reshape { new_shape: vec![m as i64, hc as i64, d as i64] }, vec![comb], Shape::new(&[m, hc, d], DType::F32));
+        let normed = g.add_node(Op::RmsNorm { axis: -1, eps: 1e-6 }, vec![flat, ones, zeros], Shape::new(&[m, hc, d], DType::F32));
+        let g2 = g.add_node(Op::Reshape { new_shape: vec![hc as i64, d as i64] }, vec![gamma], Shape::new(&[hc, d], DType::F32));
+        let scaled = g.add_node(Op::Binary(BinaryOp::Mul), vec![normed, g2], Shape::new(&[m, hc, d], DType::F32));
+        let norm_out = g.add_node(Op::Reshape { new_shape: vec![m as i64, (hc * d) as i64] }, vec![scaled], Shape::new(&[m, hc * d], DType::F32));
+        let out0_raw = g.add_node(Op::DequantMatMul { scheme: QuantScheme::GgufQ8_0 }, vec![norm_out, w0], Shape::new(&[m, n0], DType::F32));
+        let out0_s = g.add_node(Op::Binary(BinaryOp::Mul), vec![out0_raw, inv_hc], Shape::new(&[m, n0], DType::F32));
+        let out0 = g.add_node(Op::Activation(Activation::Silu), vec![out0_s], Shape::new(&[m, n0], DType::F32));
+        let mut outs = vec![comb, norm_out, out0];
+        if let Some(w1_id) = w1 {
+            outs.push(g.add_node(Op::DequantMatMul { scheme: QuantScheme::GgufQ8_0 }, vec![norm_out, w1_id], Shape::new(&[m, n1], DType::F32)));
+        }
+        g.set_outputs(outs);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param("gamma", &gamma_vals);
+        c_cpu.set_param("ones", &ones_vals);
+        c_cpu.set_param("zeros", &zeros_vals);
+        c_cpu.set_param_typed("w0", &w0_bytes, DType::U8);
+        if two_projs {
+            c_cpu.set_param_typed("w1", &w1_bytes, DType::U8);
+        }
+        let cpu = c_cpu.run(&[("res", &res_vals), ("y", &y_vals), ("inj_raw", &inj_vals)]);
+
+        let mut direct_out: Option<Vec<Vec<f32>>> = None;
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let mut c_met = Session::new(Device::Metal).compile(g.clone());
+            c_met.set_param("gamma", &gamma_vals);
+            c_met.set_param("ones", &ones_vals);
+            c_met.set_param("zeros", &zeros_vals);
+            c_met.set_param_typed("w0", &w0_bytes, DType::U8);
+            if two_projs {
+                c_met.set_param_typed("w1", &w1_bytes, DType::U8);
+            }
+            let met = c_met.run(&[("res", &res_vals), ("y", &y_vals), ("inj_raw", &inj_vals)]);
+            assert_eq!(met.len(), cpu.len());
+            for i in 0..cpu.len() {
+                let peak = cpu[i].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let max_abs = cpu[i].iter().zip(&met[i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                eprintln!("hc_combine_mix m={m} p2={two_projs} icb={icb_flag} out[{i}] peak={peak:.4} max_abs={max_abs:.6e}");
+                let tol = if m == 1 && i >= 2 { 1e-2 * (1.0 + peak) } else { 2e-4 * (1.0 + peak) };
+                assert!(max_abs <= tol, "hc_combine_mix m={m} icb={icb_flag} out[{i}] max_abs={max_abs} > tol={tol}");
+                if let Some(ref dir) = direct_out {
+                    let d_abs = dir[i].iter().zip(&met[i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    assert_eq!(d_abs, 0.0, "hc_combine_mix m={m} icb vs direct out[{i}] d_abs={d_abs}");
+                }
+            }
+            if direct_out.is_none() {
+                direct_out = Some(met);
+            }
+        }
+    }
+
+    // Verify ICB command counts for m=1 (1 cmd) vs m=8 (2 cmds), paired with 1 ActivationInPlace so run.len() >= MIN_ICB_RUN.
+    let dev = metal_device().expect("Metal device");
+    let arena = dev.device.new_buffer(64 * 1024, rlx_metal::mtl::MTLResourceOptions::StorageModeShared);
+    let act = Thunk::ActivationInPlace {
+        data: 0,
+        len: 256,
+        act: Activation::Silu,
+        dt: rlx_metal::thunk::HalfFlag::F32,
+    };
+    for (m, expected_cmds) in [(1u32, 2u64), (8u32, 3u64)] {
+        let th = Thunk::Qwen4HcCombineRmsNormMix {
+            args: rlx_metal::qwen4_prep::Qwen4HcCombineMixArgs {
+                res_off: 0,
+                y_off: 0,
+                inject_off: 0,
+                gamma_off: 0,
+                combine_out_off: 0,
+                norm_out_off: 0,
+                w0_byte_off: 0,
+                w1_byte_off: 0,
+                out0_off: 0,
+                out1_off: 0,
+                n0: 256,
+                n1: 4,
+                hc: 4,
+                d: 2048,
+                inv_hc: 0.25,
+                eps: 1e-6,
+                silu_scale0: 0.25,
+                m,
+            },
+            w0_q: icb_weight_tag_dummy(),
+            w1_q: icb_weight_tag_dummy(),
+        };
+        let segs = icb::compile_segments(&[act.clone(), th], &arena, Some(&arena), &dev.device);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].segment.command_count, expected_cmds);
+    }
+}
+
+#[test]
+fn wave11a_q5k_q6k_m8_vec_and_icb_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _steel = rlx_ir::env::scoped("RLX_METAL_STEEL_GEMM", "1");
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+
+    for &(scheme, ggml, m, k, n) in &[
+        (QuantScheme::GgufQ5K, rlx_gguf::GgmlType::Q5K, 8usize, 2048usize, 4096usize),
+        (QuantScheme::GgufQ5K, rlx_gguf::GgmlType::Q5K, 8, 2048, 8192),
+        (QuantScheme::GgufQ5K, rlx_gguf::GgmlType::Q5K, 3, 512, 13),
+        (QuantScheme::GgufQ6K, rlx_gguf::GgmlType::Q6K, 8, 2048, 4096),
+        (QuantScheme::GgufQ6K, rlx_gguf::GgmlType::Q6K, 3, 512, 13),
+    ] {
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 17 + 5) % 131) as f32 - 65.0) * 0.01)
+            .collect();
+        let w_bytes: Vec<u8> = match ggml {
+            rlx_gguf::GgmlType::Q5K => {
+                let wf: Vec<f32> = (0..n * k)
+                    .map(|i| (((i * 23 + 11) % 97) as f32 - 48.0) * 0.008)
+                    .collect();
+                rlx_gguf::quantize(&wf, ggml).expect("quantize q5k")
+            }
+            rlx_gguf::GgmlType::Q6K => {
+                let nb = k / 256;
+                let mut out = Vec::with_capacity(n * nb * 210);
+                for row in 0..n {
+                    for b in 0..nb {
+                        let mut blk = vec![0u8; 210];
+                        for (i, byte) in blk[..208].iter_mut().enumerate() {
+                            *byte = (((i as u32).wrapping_mul(37).wrapping_add(((row * nb + b) as u32).wrapping_mul(101))) & 0xff) as u8;
+                        }
+                        blk[208..210].copy_from_slice(&half::f16::from_f32(0.002 * (((row + b) % 7) as f32 + 1.0)).to_le_bytes());
+                        out.extend_from_slice(&blk);
+                    }
+                }
+                out
+            }
+            _ => unreachable!(),
+        };
+
+        let mut g = Graph::new(&format!("q5k_q6k_m8_vec_{ggml:?}_{m}_{k}_{n}"));
+        let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+        let w_p = g.param("w", Shape::new(&[w_bytes.len()], DType::U8));
+        let y = g.add_node(
+            Op::DequantMatMul { scheme },
+            vec![x_in, w_p],
+            Shape::new(&[m, n], DType::F32),
+        );
+        g.set_outputs(vec![y]);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param_typed("w", &w_bytes, DType::U8);
+        let cpu = c_cpu.run(&[("x", x.as_slice())]).remove(0);
+        let peak = cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let tol = 5e-3 * (1.0 + peak);
+
+        let mut direct_out: Option<Vec<f32>> = None;
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let mut c_met = Session::new(Device::Metal).compile(g.clone());
+            c_met.set_param_typed("w", &w_bytes, DType::U8);
+            let met = c_met.run(&[("x", x.as_slice())]).remove(0);
+            let max_abs = cpu.iter().zip(&met).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            eprintln!("q5k_q6k_m8_vec {ggml:?} ({m},{k},{n}) icb={icb_flag} peak={peak:.4} max_abs={max_abs:.6e}");
+            assert!(max_abs <= tol, "{ggml:?} ({m},{k},{n}) icb={icb_flag}: max_abs={max_abs} > tol={tol}");
+            if let Some(ref dir) = direct_out {
+                let d_abs = dir.iter().zip(&met).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert_eq!(d_abs, 0.0, "{ggml:?} ({m},{k},{n}) icb vs direct d_abs={d_abs}");
+            } else {
+                direct_out = Some(met);
+            }
+        }
+    }
+}

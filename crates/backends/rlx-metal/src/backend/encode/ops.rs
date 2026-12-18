@@ -10273,28 +10273,72 @@ pub(crate) fn encode_qwen4_hc_combine_rms_norm_mix(
     wbuf1: &crate::mtl::Buffer,
     args: &crate::qwen4_prep::Qwen4HcCombineMixArgs,
 ) {
-    enc.set_compute_pipeline_state(&k.qwen4_hc_combine_rms_norm_mix_q8_0);
-    enc.set_buffer(0, Some(arena), 0);
-    enc.set_bytes(
-        1,
-        std::mem::size_of::<crate::qwen4_prep::Qwen4HcCombineMixArgs>() as u64,
-        args as *const _ as *const _,
-    );
-    enc.set_buffer(2, Some(wbuf0), 0);
-    enc.set_buffer(3, Some(wbuf1), 0);
     let total_n = (args.n0 + args.n1) as u64;
-    enc.dispatch_thread_groups(
-        crate::mtl::MTLSize {
-            width: total_n.div_ceil(2),
-            height: 1,
-            depth: 1,
-        },
-        crate::mtl::MTLSize {
-            width: 256,
-            height: 1,
-            depth: 1,
-        },
-    );
+    if args.m <= 1 {
+        enc.set_compute_pipeline_state(&k.qwen4_hc_combine_rms_norm_mix_q8_0);
+        enc.set_buffer(0, Some(arena), 0);
+        enc.set_bytes(
+            1,
+            std::mem::size_of::<crate::qwen4_prep::Qwen4HcCombineMixArgs>() as u64,
+            args as *const _ as *const _,
+        );
+        enc.set_buffer(2, Some(wbuf0), 0);
+        enc.set_buffer(3, Some(wbuf1), 0);
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize {
+                width: total_n.div_ceil(2),
+                height: 1,
+                depth: 1,
+            },
+            crate::mtl::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    } else {
+        enc.set_compute_pipeline_state(&k.qwen4_hc_combine_rms_norm_m8);
+        enc.set_buffer(0, Some(arena), 0);
+        enc.set_bytes(
+            1,
+            std::mem::size_of::<crate::qwen4_prep::Qwen4HcCombineMixArgs>() as u64,
+            args as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize {
+                width: args.hc as u64,
+                height: args.m as u64,
+                depth: 1,
+            },
+            crate::mtl::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+
+        enc.set_compute_pipeline_state(&k.qwen4_hc_mix_q8_0_m8);
+        enc.set_buffer(0, Some(arena), 0);
+        enc.set_bytes(
+            1,
+            std::mem::size_of::<crate::qwen4_prep::Qwen4HcCombineMixArgs>() as u64,
+            args as *const _ as *const _,
+        );
+        enc.set_buffer(2, Some(wbuf0), 0);
+        enc.set_buffer(3, Some(wbuf1), 0);
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize {
+                width: total_n,
+                height: 1,
+                depth: 1,
+            },
+            crate::mtl::MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
 }
 
 /// Native MSL gated-delta-net backward. One thread per `(batch, head)`,

@@ -93,6 +93,8 @@ pub struct IcbKernels {
     pub qwen4_hc_collapse_q8_0: ComputePipelineState,
     pub qwen4_hc_collapse_q6_k: ComputePipelineState,
     pub qwen4_hc_combine_rms_norm_mix_q8_0: ComputePipelineState,
+    pub qwen4_hc_combine_rms_norm_m8: ComputePipelineState,
+    pub qwen4_hc_mix_q8_0_m8: ComputePipelineState,
     pub sdpa_verify_m8_partial_d256: ComputePipelineState,
     pub sdpa_verify_m8_combine_d256: ComputePipelineState,
 }
@@ -136,6 +138,8 @@ impl IcbKernels {
             qwen4_hc_collapse_q8_0: make("qwen4_hc_collapse_q8_0"),
             qwen4_hc_collapse_q6_k: make("qwen4_hc_collapse_q6_k"),
             qwen4_hc_combine_rms_norm_mix_q8_0: make("qwen4_hc_combine_rms_norm_mix_q8_0"),
+            qwen4_hc_combine_rms_norm_m8: make("qwen4_hc_combine_rms_norm_m8"),
+            qwen4_hc_mix_q8_0_m8: make("qwen4_hc_mix_q8_0_m8"),
             sdpa_verify_m8_partial_d256: make("sdpa_verify_m8_partial_d256"),
             sdpa_verify_m8_combine_d256: make("sdpa_verify_m8_combine_d256"),
         }
@@ -672,12 +676,18 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
         .then_some(1),
         Thunk::Qwen4HcCombineRmsNormMix { args, w0_q, w1_q } => (weight_ok(w0_q)
             && weight_ok(w1_q)
+            && (1..=crate::qwen4_prep::QWEN4_HC_COMBINE_MAX_M as u32).contains(&args.m)
             && args.hc == 4
             && args.d == 2048
             && args.n0 > 0
             && args.n0 + args.n1 <= 512
-            && crate::qwen4_prep::Qwen4MetalKernelKind::HcCombineRmsNormMixQ8_0.is_apple8_safe())
-        .then_some(1),
+            && if args.m == 1 {
+                crate::qwen4_prep::Qwen4MetalKernelKind::HcCombineRmsNormMixQ8_0.is_apple8_safe()
+            } else {
+                crate::qwen4_prep::Qwen4MetalKernelKind::HcCombineRmsNormM8.is_apple8_safe()
+                    && crate::qwen4_prep::Qwen4MetalKernelKind::HcMixQ8_0M8.is_apple8_safe()
+            })
+        .then_some(if args.m == 1 { 1 } else { 2 }),
         // Raw-GPU custom ops (the whole `ink2.*` set and fused elementwise
         // regions) delegate: the kernel knows its own pipeline, binds and grid.
         Thunk::CustomGpuOp { kernel, inputs, output, attrs, .. } => {
@@ -3256,24 +3266,62 @@ fn encode_thunk_into_icb(
                     *args,
                 );
             }
-            cmd.set_compute_pipeline_state(&k.qwen4_hc_combine_rms_norm_mix_q8_0);
-            cmd.set_kernel_buffer(0, Some(&**arena), 0);
-            cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
-            cmd.set_kernel_buffer(2, Some(&**w0_buf), 0);
-            cmd.set_kernel_buffer(3, Some(&**w1_buf), 0);
             let total_n = (args.n0 + args.n1) as u64;
-            cmd.concurrent_dispatch_threadgroups(
-                MTLSize {
-                    width: total_n.div_ceil(2),
-                    height: 1,
-                    depth: 1,
-                },
-                MTLSize {
-                    width: 256,
-                    height: 1,
-                    depth: 1,
-                },
-            );
+            if args.m <= 1 {
+                cmd.set_compute_pipeline_state(&k.qwen4_hc_combine_rms_norm_mix_q8_0);
+                cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+                cmd.set_kernel_buffer(2, Some(&**w0_buf), 0);
+                cmd.set_kernel_buffer(3, Some(&**w1_buf), 0);
+                cmd.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: total_n.div_ceil(2),
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 256,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            } else {
+                cmd.set_compute_pipeline_state(&k.qwen4_hc_combine_rms_norm_m8);
+                cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+                cmd.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: args.hc as u64,
+                        height: args.m as u64,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 256,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+
+                let c1 = icb.indirect_compute_command_at_index((cmd_idx + 1) as u64);
+                c1.set_barrier();
+                c1.set_compute_pipeline_state(&k.qwen4_hc_mix_q8_0_m8);
+                c1.set_kernel_buffer(0, Some(&**arena), 0);
+                c1.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+                c1.set_kernel_buffer(2, Some(&**w0_buf), 0);
+                c1.set_kernel_buffer(3, Some(&**w1_buf), 0);
+                c1.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: total_n,
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 128,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            }
         }
         // ── Inkling-2 decode set ────────────────────────────────────────────
         // Raw-GPU custom ops (the ten `ink2.*` kernels and fused elementwise

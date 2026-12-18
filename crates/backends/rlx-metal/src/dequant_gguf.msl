@@ -3736,12 +3736,21 @@ inline void dq_kquant_q5k_8(
     const uint um = 1u << sb;
     device const uchar* qh = blk + 16u + kq;
     device const uchar* ql = blk + 48u + g * 32u + kq;
-    for (uint t = 0u; t < 8u; ++t) {
-        const uchar qbyte = ql[t];
-        const uint nib = is_hi ? (uint(qbyte) >> 4) : (uint(qbyte) & 0x0Fu);
-        const uint hb  = (qh[t] & um) ? 16u : 0u;
-        const float v  = dl * float(nib + hb) - ml;
-        if (t < 4u) { lo[t] = v; } else { hi[t - 4u] = v; }
+    const uint2 qh8 = *(device const uint2*)qh;
+    const uint2 ql8 = *(device const uint2*)ql;
+    #pragma unroll
+    for (uint t = 0u; t < 4u; ++t) {
+        const uint qlo0 = (ql8.x >> (8u * t)) & 0xFFu;
+        const uint qhi0 = (qh8.x >> (8u * t)) & 0xFFu;
+        const uint nib0 = is_hi ? (qlo0 >> 4u) : (qlo0 & 0x0Fu);
+        const uint hb0  = (qhi0 & um) ? 16u : 0u;
+        lo[t] = dl * float(nib0 + hb0) - ml;
+
+        const uint qlo1 = (ql8.y >> (8u * t)) & 0xFFu;
+        const uint qhi1 = (qh8.y >> (8u * t)) & 0xFFu;
+        const uint nib1 = is_hi ? (qlo1 >> 4u) : (qlo1 & 0x0Fu);
+        const uint hb1  = (qhi1 & um) ? 16u : 0u;
+        hi[t] = dl * float(nib1 + hb1) - ml;
     }
 }
 
@@ -3758,12 +3767,19 @@ inline void dq_kquant_q6k_8(
     const bool hi_nib = (qp >> 1u) != 0u;
     device const uchar* ql = blk + h * 64u + (qp & 1u) * 32u + kq;
     device const uchar* qh = blk + 128u + h * 32u + kq;
-    for (uint t = 0u; t < 8u; ++t) {
-        const uint ql_nib = hi_nib ? (uint(ql[t]) >> 4) : (uint(ql[t]) & 0x0Fu);
-        const uint qh_bits = (uint(qh[t]) >> qh_shift) & 3u;
-        const int q_int = int(ql_nib | (qh_bits << 4u)) - 32;
-        const float v = dl * float(q_int);
-        if (t < 4u) { lo[t] = v; } else { hi[t - 4u] = v; }
+    const packed_uchar4 ql0 = *(device const packed_uchar4*)(ql);
+    const packed_uchar4 ql1 = *(device const packed_uchar4*)(ql + 4u);
+    const packed_uchar4 qh0 = *(device const packed_uchar4*)(qh);
+    const packed_uchar4 qh1 = *(device const packed_uchar4*)(qh + 4u);
+    #pragma unroll
+    for (uint t = 0u; t < 4u; ++t) {
+        const uint ql_nib0 = hi_nib ? (uint(ql0[t]) >> 4u) : (uint(ql0[t]) & 0x0Fu);
+        const uint qh_bits0 = (uint(qh0[t]) >> qh_shift) & 3u;
+        lo[t] = dl * float(int(ql_nib0 | (qh_bits0 << 4u)) - 32);
+
+        const uint ql_nib1 = hi_nib ? (uint(ql1[t]) >> 4u) : (uint(ql1[t]) & 0x0Fu);
+        const uint qh_bits1 = (uint(qh1[t]) >> qh_shift) & 3u;
+        hi[t] = dl * float(int(ql_nib1 | (qh_bits1 << 4u)) - 32);
     }
 }
 

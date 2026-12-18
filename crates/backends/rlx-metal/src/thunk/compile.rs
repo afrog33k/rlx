@@ -5200,7 +5200,7 @@ impl ThunkSchedule {
                     let spec = crate::qwen4_prep::HcCombineRmsNormMixSpec::from_attrs(attrs)
                         .expect("valid Qwen4HcCombineRmsNormMix attrs");
                     let out_base = (off(node.id) / 4) as u64;
-                    let hc_d = (spec.hc * spec.d) as u64;
+                    let comb_elems = (spec.m * spec.hc * spec.d) as u64;
                     let w0_q = off(node.inputs[4]);
                     let w1_q = if spec.n1 > 0 {
                         off(node.inputs[5])
@@ -5214,16 +5214,16 @@ impl ThunkSchedule {
                             inject_off: (off(node.inputs[2]) / 4) as u64,
                             gamma_off: (off(node.inputs[3]) / 4) as u64,
                             combine_out_off: out_base,
-                            norm_out_off: out_base + hc_d,
+                            norm_out_off: out_base + comb_elems,
                             w0_byte_off: crate::thunk::raw_off(w0_q) as u64,
                             w1_byte_off: if spec.n1 > 0 {
                                 crate::thunk::raw_off(w1_q) as u64
                             } else {
                                 0
                             },
-                            out0_off: out_base + 2 * hc_d,
+                            out0_off: out_base + 2 * comb_elems,
                             out1_off: if spec.n1 > 0 {
-                                out_base + 2 * hc_d + spec.n0 as u64
+                                out_base + 2 * comb_elems + (spec.m * spec.n0) as u64
                             } else {
                                 0
                             },
@@ -5234,7 +5234,7 @@ impl ThunkSchedule {
                             inv_hc: spec.inv_hc,
                             eps: spec.eps,
                             silu_scale0: spec.silu_scale0,
-                            _pad: 0,
+                            m: spec.m as u32,
                         },
                         w0_q,
                         w1_q,
