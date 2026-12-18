@@ -41,6 +41,7 @@ impl MetalExecutable {
         }
         self.bf16_shadow_buffer = None;
         self.bf16_shadow_dirty = true;
+        self.residency_dirty = true;
         // A bind or a re-bind rewrites the arena a segment's transposed gate
         // weights were built from: rebuild them on the segment's next execution
         // (`IcbSegment::flush_down_transposes`). Free when ICB is off.

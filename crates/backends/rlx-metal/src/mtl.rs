@@ -511,6 +511,11 @@ mtl_obj!(
     BlitCommandEncoder,
     BlitCommandEncoderRef
 );
+mtl_obj!(
+    /// `MTLResidencySet`.
+    ResidencySet,
+    ResidencySetRef
+);
 
 // ---------------------------------------------------------------------------
 // Device
@@ -779,6 +784,37 @@ impl DeviceRef {
             IndirectCommandBuffer::from_retained(ptr)
         }
     }
+
+    /// `newResidencySetWithDescriptor:error:` (macOS 15+) — +1, or `None` if unsupported/failed.
+    pub fn new_residency_set(&self, initial_capacity: u64) -> Option<ResidencySet> {
+        unsafe {
+            let cls = objc::runtime::Class::get("MTLResidencySetDescriptor")?;
+            let ok: bool = msg_send![
+                self.as_ptr(),
+                respondsToSelector: sel!(newResidencySetWithDescriptor:error:)
+            ];
+            if !ok {
+                return None;
+            }
+            let desc: *mut Object = msg_send![cls, new];
+            if desc.is_null() {
+                return None;
+            }
+            let _: () = msg_send![desc, setInitialCapacity: initial_capacity as usize];
+            let mut err: *mut Object = std::ptr::null_mut();
+            let ptr: *mut Object = msg_send![
+                self.as_ptr(),
+                newResidencySetWithDescriptor: desc
+                                        error: &mut err
+            ];
+            let _: () = msg_send![desc, release];
+            if ptr.is_null() {
+                None
+            } else {
+                Some(ResidencySet::from_retained(ptr))
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -794,6 +830,26 @@ impl CommandQueueRef {
         unsafe {
             let ptr: *mut Object = msg_send![self.as_ptr(), commandBuffer];
             CommandBufferRef::borrow(ptr)
+        }
+    }
+
+    /// `addResidencySet:` (macOS 15+).
+    pub fn add_residency_set(&self, set: &ResidencySetRef) {
+        unsafe {
+            let ok: bool = msg_send![self.as_ptr(), respondsToSelector: sel!(addResidencySet:)];
+            if ok {
+                let _: () = msg_send![self.as_ptr(), addResidencySet: set.as_ptr()];
+            }
+        }
+    }
+
+    /// `removeResidencySet:` (macOS 15+).
+    pub fn remove_residency_set(&self, set: &ResidencySetRef) {
+        unsafe {
+            let ok: bool = msg_send![self.as_ptr(), respondsToSelector: sel!(removeResidencySet:)];
+            if ok {
+                let _: () = msg_send![self.as_ptr(), removeResidencySet: set.as_ptr()];
+            }
         }
     }
 }
@@ -1103,6 +1159,50 @@ impl BlitCommandEncoderRef {
         unsafe {
             let _: () = msg_send![self.as_ptr(), endEncoding];
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ResidencySet
+// ---------------------------------------------------------------------------
+
+impl ResidencySetRef {
+    /// `addAllocation:` on any `MTLAllocation` (`MTLBuffer`, `MTLIndirectCommandBuffer`, etc.).
+    ///
+    /// # Safety
+    /// `alloc` must be a non-null Objective-C pointer implementing `MTLAllocation`.
+    pub unsafe fn add_allocation_ptr(&self, alloc: *mut Object) {
+        if !alloc.is_null() {
+            unsafe {
+                let _: () = msg_send![self.as_ptr(), addAllocation: alloc];
+            }
+        }
+    }
+
+    pub fn commit(&self) {
+        unsafe {
+            let _: () = msg_send![self.as_ptr(), commit];
+        }
+    }
+
+    pub fn request_residency(&self) {
+        unsafe {
+            let _: () = msg_send![self.as_ptr(), requestResidency];
+        }
+    }
+
+    pub fn end_residency(&self) {
+        unsafe {
+            let _: () = msg_send![self.as_ptr(), endResidency];
+        }
+    }
+
+    pub fn allocation_count(&self) -> usize {
+        unsafe { msg_send![self.as_ptr(), allocationCount] }
+    }
+
+    pub fn allocated_size(&self) -> u64 {
+        unsafe { msg_send![self.as_ptr(), allocatedSize] }
     }
 }
 

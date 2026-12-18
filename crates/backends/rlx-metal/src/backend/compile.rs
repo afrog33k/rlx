@@ -1489,6 +1489,8 @@ impl MetalExecutable {
             mps_plan,
             mps_hybrid,
             icb_segments,
+            residency_set: None,
+            residency_dirty: true,
             pending_cmd_bufs: Vec::new(),
             active_extent: None,
             max_matmul_flops,

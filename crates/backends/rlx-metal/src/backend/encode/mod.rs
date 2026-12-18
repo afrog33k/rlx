@@ -228,6 +228,7 @@ impl MetalExecutable {
         thunk_range: Option<std::ops::Range<usize>>,
     ) -> Option<crate::mtl::CommandBuffer> {
         self.ensure_bf16_shadow_weights();
+        self.ensure_residency_set();
         /// Host-side thunk queued between GPU segments (unified-memory arena).
         enum DeferredHostOp {
             GatedDeltaNet {

@@ -1565,8 +1565,8 @@ pub fn should_compile_icb(thunks: &[Thunk]) -> bool {
         return false;
     }
     let max_m = max_matmul_m(thunks);
-    if cmds >= 4000
-        && max_m >= 64
+    if thunks.len() >= 1000
+        && max_m >= 128
         && rlx_ir::env::var("RLX_METAL_ICB_SKIP_PREFILL").as_deref() != Some("0")
     {
         return false;
@@ -3494,12 +3494,12 @@ fn encode_thunk_into_icb(
                 c1.set_kernel_buffer(3, Some(&**w1_buf), 0);
                 c1.concurrent_dispatch_threadgroups(
                     MTLSize {
-                        width: total_n.div_ceil(4),
+                        width: total_n,
                         height: 1,
                         depth: 1,
                     },
                     MTLSize {
-                        width: 256,
+                        width: 128,
                         height: 1,
                         depth: 1,
                     },

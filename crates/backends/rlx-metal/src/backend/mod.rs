@@ -91,6 +91,11 @@ pub struct MetalExecutable {
     /// time; runtime calls `executeCommandsInBuffer` once per segment.
     /// Empty when ICB is disabled or no run exceeds the minimum length.
     icb_segments: Vec<crate::icb::IcbRange>,
+    /// Persistent `MTLResidencySet` pinning this executable's MTLBuffers & ICBs
+    /// on the command queue across idle gaps (`macOS 15+`).
+    residency_set: Option<crate::mtl::ResidencySet>,
+    /// True until `ensure_residency_set()` commits the current buffer set.
+    residency_dirty: bool,
     /// In-flight command buffers from `commit_no_wait`. Drained by
     /// `sync_pending`. Used by callers that pipeline multiple commits
     /// to amortize the GPU sync latency (~150µs/commit on Apple Silicon).
@@ -639,6 +644,9 @@ impl MetalExecutable {
             .iter()
             .any(|r| r.segment.bf16_shadow_buffer.is_some());
         if matches.is_empty() {
+            if had_icb_shadow || self.bf16_shadow_buffer.is_some() {
+                self.residency_dirty = true;
+            }
             self.bf16_shadow_buffer = None;
             if had_icb_shadow && crate::icb::should_compile_icb(&self.schedule.thunks) {
                 let dev_ref = metal_device().expect("Metal device required");
@@ -694,6 +702,7 @@ impl MetalExecutable {
             }
         }
         self.bf16_shadow_buffer = Some(shadow_buf);
+        self.residency_dirty = true;
 
         if crate::icb::should_compile_icb(&self.schedule.thunks) {
             self.icb_segments = crate::icb::compile_segments_with_shared_and_shadow(
@@ -705,6 +714,92 @@ impl MetalExecutable {
                 &dev.device,
             );
         }
+    }
+
+    pub(crate) fn release_residency_set(&mut self) {
+        if let Some(set) = self.residency_set.take() {
+            if let Some(md) = metal_device() {
+                md.queue.remove_residency_set(&set);
+            }
+            set.end_residency();
+        }
+    }
+
+    pub(crate) fn ensure_residency_set(&mut self) {
+        if !self.residency_dirty {
+            return;
+        }
+        self.residency_dirty = false;
+        self.release_residency_set();
+        let env = rlx_ir::env::var("RLX_METAL_RESIDENCY_SET");
+        if env.as_deref() == Some("0") {
+            return;
+        }
+        let force = env.as_deref() == Some("1");
+        let mut allocs: Vec<(*mut objc::runtime::Object, u64)> = Vec::new();
+        let mut push_ptr = |ptr: *mut objc::runtime::Object, bytes: u64| {
+            if !ptr.is_null() && !allocs.iter().any(|&(p, _)| p == ptr) {
+                allocs.push((ptr, bytes));
+            }
+        };
+        push_ptr(self.arena.buffer.as_ptr(), self.arena.buffer.length());
+        if let Some(ref wb) = self.weight_buffer {
+            push_ptr(wb.as_ptr(), wb.length());
+        }
+        if let Some(ref sb) = self.bf16_shadow_buffer {
+            push_ptr(sb.as_ptr(), sb.length());
+        }
+        if let Some(ref sib) = self.shared_input_buffer {
+            push_ptr(sib.as_ptr(), sib.length());
+        }
+        for range in &self.icb_segments {
+            let seg = &range.segment;
+            push_ptr(seg.icb.as_ptr(), 0);
+            push_ptr(seg.constants.as_ptr(), seg.constants.length());
+            if let Some(ref alt) = seg.alt_no_splitk {
+                push_ptr(alt.icb.as_ptr(), 0);
+                push_ptr(alt.constants.as_ptr(), alt.constants.length());
+            }
+            for b in &seg.resources {
+                push_ptr(b.as_ptr(), b.length());
+            }
+            for b in &seg.owned {
+                push_ptr(b.as_ptr(), b.length());
+            }
+            for b in &seg.shared_input_buffers {
+                push_ptr(b.as_ptr(), b.length());
+            }
+            if let Some(ref bs) = seg.bf16_shadow_buffer {
+                push_ptr(bs.as_ptr(), bs.length());
+            }
+        }
+        let total_bytes: u64 = allocs.iter().map(|&(_, b)| b).sum();
+        if !force && total_bytes < 16 * 1024 * 1024 {
+            return;
+        }
+        let Some(md) = metal_device() else {
+            return;
+        };
+        let Some(set) = md.device.new_residency_set(allocs.len() as u64) else {
+            return;
+        };
+        for &(ptr, _) in &allocs {
+            unsafe {
+                set.add_allocation_ptr(ptr);
+            }
+        }
+        set.commit();
+        set.request_residency();
+        md.queue.add_residency_set(&set);
+        if rlx_ir::env::flag("RLX_METAL_TRACE") {
+            eprintln!(
+                "[metal-residency] thunks={} allocs={} bytes={:.1}MiB",
+                self.schedule.thunks.len(),
+                set.allocation_count(),
+                set.allocated_size() as f64 / (1024.0 * 1024.0)
+            );
+        }
+        self.residency_set = Some(set);
     }
 
     /// Byte offset of a param in either the activation arena or weight buffer.
@@ -820,6 +915,7 @@ impl Drop for MetalExecutable {
         self.sync_pending_copies();
         self.sync_pending();
         crate::device::drain_command_queue();
+        self.release_residency_set();
         crate::mps_blas::invalidate_caches();
     }
 }

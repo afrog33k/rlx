@@ -4414,7 +4414,10 @@ fn wave12d_icb_optimize_and_prefill_filter() {
         len: 1,
         dt: rlx_metal::thunk::HalfFlag::F32,
     };
-    let mut prefill_thunks = vec![dummy_copy.clone(); 4200];
+    let mut prefill_thunks = vec![Thunk::Nop; 6680];
+    for t in prefill_thunks.iter_mut().take(3000) {
+        *t = dummy_copy.clone();
+    }
     prefill_thunks[0] = make_mm(512);
     let mut verify_thunks = vec![dummy_copy.clone(); 3847];
     verify_thunks[0] = make_mm(8);
@@ -4424,7 +4427,7 @@ fn wave12d_icb_optimize_and_prefill_filter() {
 
     {
         let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
-        assert!(!icb::should_compile_icb(&prefill_thunks), "prefill >=4000 & max_m>=64 must skip ICB");
+        assert!(!icb::should_compile_icb(&prefill_thunks), "prefill thunks.len()>=1000 & max_m>=128 must skip ICB");
         assert!(icb::should_compile_icb(&verify_thunks), "verify m=8 (+grouped m=64) must keep ICB");
         assert!(icb::should_compile_icb(&drafter_236), "drafter 236 must keep ICB");
         {
@@ -4438,6 +4441,65 @@ fn wave12d_icb_optimize_and_prefill_filter() {
         }
     }
     let _ = dev;
+}
+
+#[test]
+fn wave12e_residency_set_lifecycle_and_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let md = metal_device().expect("Metal device required");
+    let buf = md
+        .device
+        .new_buffer(64 * 1024, rlx_metal::mtl::MTLResourceOptions::StorageModeShared);
+    let set = md
+        .device
+        .new_residency_set(2)
+        .expect("macOS 15+ MTLResidencySet must be supported");
+    unsafe {
+        set.add_allocation_ptr(buf.as_ptr());
+    }
+    set.commit();
+    set.request_residency();
+    assert!(set.allocation_count() >= 1);
+    assert!(set.allocated_size() >= buf.length());
+    md.queue.add_residency_set(&set);
+    md.queue.remove_residency_set(&set);
+    set.end_residency();
+
+    let n = 1024usize;
+    let a: Vec<f32> = (0..n).map(|i| (i as f32) * 0.002 - 0.5).collect();
+    let b: Vec<f32> = (0..n).map(|i| 1.0 + (i as f32) * 0.001).collect();
+    let mut g = Graph::new("wave12e_residency_parity");
+    let ga = g.input("a", Shape::new(&[1, n], DType::F32));
+    let gb = g.input("b", Shape::new(&[1, n], DType::F32));
+    let gs = g.add_node(Op::Activation(Activation::Silu), vec![ga], Shape::new(&[1, n], DType::F32));
+    let gm = g.add_node(Op::Binary(BinaryOp::Mul), vec![gs, gb], Shape::new(&[1, n], DType::F32));
+    g.set_outputs(vec![gm]);
+    let cpu = Session::new(Device::Cpu)
+        .compile(g.clone())
+        .run(&[("a", &a), ("b", &b)])
+        .remove(0);
+
+    let _res = rlx_ir::env::scoped("RLX_METAL_RESIDENCY_SET", "1");
+    let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+    let met = Session::new(Device::Metal)
+        .compile(g)
+        .run(&[("a", &a), ("b", &b)])
+        .remove(0);
+    let max_abs = cpu
+        .iter()
+        .zip(&met)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_abs <= 1e-5, "wave12e_residency_parity max_abs={max_abs}");
 }
 
 
