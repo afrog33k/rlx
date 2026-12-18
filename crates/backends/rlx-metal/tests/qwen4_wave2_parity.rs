@@ -146,6 +146,7 @@ fn q4k_grouped_moe_routed_and_prefill_non_icb_and_icb_match_cpu() {
         .new_buffer(64 * 1024, rlx_metal::mtl::MTLResourceOptions::StorageModeShared);
     for (m, gemm_flag, expect_cmds) in [(8u32, "0", 2u64), (64u32, "1", 4u64)] {
         let _moe = rlx_ir::env::scoped("RLX_METAL_MOE_GEMM", gemm_flag);
+        let _small = rlx_ir::env::scoped("RLX_METAL_MOE_SMALL_M8", "0");
         let act = Thunk::ActivationInPlace {
             data: 0,
             len: m * k as u32,

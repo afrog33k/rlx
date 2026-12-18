@@ -1922,7 +1922,7 @@ fn q8_multi_item(
         }
     } else if (2..=8).contains(m) {
         if !crate::backend::encode::ops::m8_mma()
-            || !(128..16384).contains(&(*n as usize))
+            || !(1..16384).contains(&(*n as usize))
             || !(*k as usize).is_multiple_of(128)
             || rlx_ir::env::var("RLX_METAL_Q8_M8_K4").as_deref() == Some("0")
         {
@@ -2113,25 +2113,34 @@ pub fn q8_sk_count(m: u32, k: u32, n: u32, scheme: rlx_ir::quant::QuantScheme) -
     }
     if !matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ8_0)
         || crate::runtime_config().dequant_gpu_disable
-        || !rlx_ir::env::flag("RLX_Q8_SK")
         || rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_DISABLE")
         || rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_SG_DISABLE")
-        || k < 512
-        || !(128..16384).contains(&n)
+        || !(1..16384).contains(&n)
     {
         return 1;
     }
-    if m == 1 {
-        1
-    } else if (2..=8).contains(&m)
+    if (2..=8).contains(&m)
         && crate::backend::encode::ops::m8_mma()
         && k.is_multiple_of(128)
         && rlx_ir::env::var("RLX_METAL_Q8_M8_K4").as_deref() != Some("0")
     {
-        if n <= 1024 { 4 } else { 2 }
-    } else {
-        1
+        if (1..128).contains(&n)
+            && k >= 2048
+            && rlx_ir::env::var("RLX_METAL_Q8_SMALL_N_SK").as_deref() != Some("0")
+        {
+            let n_grps = n.div_ceil(8);
+            let ng4 = (k / 128).max(1);
+            let max_scr = 524_288u32 / (m * n).max(1);
+            return 64u32.div_ceil(n_grps).min(ng4).min(max_scr).clamp(1, 16);
+        }
+        if k >= 512 && rlx_ir::env::flag("RLX_Q8_SK") {
+            let ng4 = (k / 128).max(1);
+            let max_scr = 524_288u32 / (m * n).max(1);
+            let want = if n <= 1024 { 4 } else { 2 };
+            return want.min(ng4).min(max_scr).max(1);
+        }
     }
+    1
 }
 
 fn encode_q8_multi_into_icb(
@@ -2277,12 +2286,14 @@ fn encode_q8_multi_into_icb(
     } else {
         arena
     };
-    let sk_on = rlx_ir::env::flag("RLX_Q8_SK")
-        && run.k_dim >= 512
-        && (2..=8).contains(&run.m)
-        && crate::backend::encode::ops::m8_mma()
-        && run.k_dim.is_multiple_of(128)
-        && rlx_ir::env::var("RLX_METAL_Q8_M8_K4").as_deref() != Some("0");
+    let sk_on = (run.m == 1 && rlx_ir::env::flag("RLX_Q8_SK") && run.k_dim >= 512)
+        || ((2..=8).contains(&run.m)
+            && crate::backend::encode::ops::m8_mma()
+            && run.k_dim.is_multiple_of(128)
+            && rlx_ir::env::var("RLX_METAL_Q8_M8_K4").as_deref() != Some("0")
+            && run.items.iter().any(|&(_, _, _, n_dim)| {
+                q8_sk_count(run.m, run.k_dim, n_dim, rlx_ir::quant::QuantScheme::GgufQ8_0) > 1
+            }));
     if sk_on {
         let cols_per_tg = if run.m > 1 { 8u32 } else { 4u32 };
         let mut sk_items: Vec<Q8MultiSkItem> = Vec::with_capacity(run.items.len());
@@ -3315,7 +3326,7 @@ fn encode_thunk_into_icb(
                         },
                         MTLSize { width: 128, height: 1, depth: 1 },
                     ),
-                    Q::GgufQ8_0 if *m <= 8 && m8_mma && (128..16384).contains(&(*n as usize)) && (*kdim as usize).is_multiple_of(128) && rlx_ir::env::var("RLX_METAL_Q8_M8_K4").as_deref() != Some("0") => {
+                    Q::GgufQ8_0 if *m <= 8 && m8_mma && (1..16384).contains(&(*n as usize)) && (*kdim as usize).is_multiple_of(128) && rlx_ir::env::var("RLX_METAL_Q8_M8_K4").as_deref() != Some("0") => {
                         let sk = q8_sk_count(*m, *kdim, *n, *scheme);
                         if sk > 1 && (*m as u64 * *n as u64 * sk as u64) <= 524_288 {
                             if let Ok(scr) = kk.q8_split_scratch() {
@@ -3765,10 +3776,23 @@ fn encode_thunk_into_icb(
                     cb_off + CONSTANTS_BYTES_PER_CMD,
                 );
                 c1.set_barrier();
-                let pipe = match scheme {
-                    rlx_ir::quant::QuantScheme::GgufNVFP4 => kk.nvfp4_mm_grouped_m8_f16.icb(),
-                    rlx_ir::quant::QuantScheme::GgufIQ4XS => kk.iq4_xs_mm_grouped_m8_f16.icb(),
-                    rlx_ir::quant::QuantScheme::GgufQ4K => kk.q4k_mm_grouped_m8_f16.icb(),
+                let coalesced = crate::backend::encode::ops::moe_small_grouped_coalesced();
+                let (pipe, cols_per_tg) = match scheme {
+                    rlx_ir::quant::QuantScheme::GgufNVFP4 => (kk.nvfp4_mm_grouped_m8_f16.icb(), 32u64),
+                    rlx_ir::quant::QuantScheme::GgufIQ4XS => {
+                        if coalesced {
+                            (kk.iq4_xs_mm_grouped_m8_sg.icb(), 8u64)
+                        } else {
+                            (kk.iq4_xs_mm_grouped_m8_f16.icb(), 32u64)
+                        }
+                    }
+                    rlx_ir::quant::QuantScheme::GgufQ4K => {
+                        if coalesced {
+                            (kk.q4k_mm_grouped_m8_sg.icb(), 16u64)
+                        } else {
+                            (kk.q4k_mm_grouped_m8_f16.icb(), 32u64)
+                        }
+                    }
                     _ => unreachable!("small grouped MoE GEMM scheme guard"),
                 };
                 c1.set_compute_pipeline_state(pipe);
@@ -3790,7 +3814,7 @@ fn encode_thunk_into_icb(
                 put(c1, o1, 15, &u32b(tile_at));
                 c1.concurrent_dispatch_threadgroups(
                     MTLSize {
-                        width: (*n as u64).div_ceil(32),
+                        width: (*n as u64).div_ceil(cols_per_tg),
                         height: *m as u64,
                         depth: 1,
                     },

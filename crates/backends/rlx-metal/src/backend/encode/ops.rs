@@ -6600,6 +6600,56 @@ pub(crate) fn encode_q8_0_mm_f16_m8_k4_wb(
     k_dim: usize,
     n_dim: usize,
 ) {
+    let sk = crate::icb::q8_sk_count(
+        m_dim as u32,
+        k_dim as u32,
+        n_dim as u32,
+        rlx_ir::quant::QuantScheme::GgufQ8_0,
+    );
+    if sk > 1
+        && (m_dim as u64 * n_dim as u64 * sk as u64) <= 524_288
+        && let Ok(scr) = k.q8_split_scratch()
+    {
+        enc.memory_barrier_buffers();
+        enc.set_compute_pipeline_state(&k.q8_0_mm_f16_m8_k4_sk);
+        enc.set_buffer(0, Some(buffer), 0);
+        let x_u = x as u64;
+        let w_u = w_q as u64;
+        let m_u = m_dim as u32;
+        let k_u = k_dim as u32;
+        let n_u = n_dim as u32;
+        enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
+        enc.set_bytes(2, 8, &w_u as *const u64 as *const _);
+        enc.set_buffer(3, Some(scr), 0);
+        enc.set_bytes(4, 4, &m_u as *const u32 as *const _);
+        enc.set_bytes(5, 4, &k_u as *const u32 as *const _);
+        enc.set_bytes(6, 4, &n_u as *const u32 as *const _);
+        enc.set_buffer(7, Some(w_buffer), 0);
+        enc.set_bytes(8, 4, &sk as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize {
+                width: (n_dim as u64).div_ceil(8),
+                height: sk as u64,
+                depth: 1,
+            },
+            crate::mtl::MTLSize { width: 128, height: 1, depth: 1 },
+        );
+        enc.memory_barrier_buffers();
+        let d_u = dst as u64;
+        enc.set_compute_pipeline_state(&k.q8_0_sk_reduce);
+        enc.set_buffer(0, Some(buffer), 0);
+        enc.set_buffer(1, Some(scr), 0);
+        enc.set_bytes(2, 8, &d_u as *const u64 as *const _);
+        enc.set_bytes(3, 4, &m_u as *const u32 as *const _);
+        enc.set_bytes(4, 4, &n_u as *const u32 as *const _);
+        enc.set_bytes(5, 4, &sk as *const u32 as *const _);
+        enc.dispatch_threads(
+            crate::mtl::MTLSize { width: n_dim as u64, height: m_dim as u64, depth: 1 },
+            crate::mtl::MTLSize { width: 256u64.min(n_dim as u64).max(1), height: 1, depth: 1 },
+        );
+        enc.memory_barrier_buffers();
+        return;
+    }
     let use_bn16 = k_dim.is_multiple_of(256) && rlx_ir::env::var("RLX_Q8_BN16").as_deref() == Some("1");
     enc.set_compute_pipeline_state(if use_bn16 { &k.q8_0_mm_f16_m8_k8_bn16 } else { &k.q8_0_mm_f16_m8_k4 });
     enc.set_buffer(0, Some(buffer), 0);
@@ -9233,6 +9283,12 @@ pub(crate) fn moe_route_buffer() -> Result<&'static crate::mtl::Buffer, String> 
     }
 }
 
+/// Coalesced superblock-per-simdgroup grouped MoE kernel (`m <= 64`, `IQ4_XS` / `Q4_K`),
+/// default ON (opt-out `RLX_METAL_MOE_SMALL_COALESCED=0`).
+pub fn moe_small_grouped_coalesced() -> bool {
+    rlx_ir::env::flag_or("RLX_METAL_MOE_SMALL_COALESCED", true)
+}
+
 /// Whether the token-grouped MoE GEMM takes this shape (`RLX_METAL_MOE_GEMM`,
 /// OFF by default: `=1` opts in).
 ///
@@ -9270,7 +9326,7 @@ pub fn moe_small_grouped_ok(
                 && !nvfp4_routed_coalesced(m)
         }
         rlx_ir::quant::QuantScheme::GgufIQ4XS | rlx_ir::quant::QuantScheme::GgufQ4K => {
-            (moe_steel() || f16_mma()) && k_dim.is_multiple_of(256)
+            (moe_steel() || f16_mma() || moe_small_grouped_coalesced()) && k_dim.is_multiple_of(256)
         }
         _ => false,
     }
@@ -9320,10 +9376,23 @@ pub(crate) fn encode_moe_small_grouped_mm(
     let block_bytes = scheme.gguf_block_bytes() as usize;
     let slab = ((k_dim * n) / block_elems * block_bytes) as u64;
     let (s_buf, s_off) = scale.unwrap_or((buffer, 0));
-    let pipe = match scheme {
-        rlx_ir::quant::QuantScheme::GgufNVFP4 => &k.nvfp4_mm_grouped_m8_f16,
-        rlx_ir::quant::QuantScheme::GgufIQ4XS => &k.iq4_xs_mm_grouped_m8_f16,
-        rlx_ir::quant::QuantScheme::GgufQ4K => &k.q4k_mm_grouped_m8_f16,
+    let coalesced = moe_small_grouped_coalesced();
+    let (pipe, cols_per_tg) = match scheme {
+        rlx_ir::quant::QuantScheme::GgufNVFP4 => (&k.nvfp4_mm_grouped_m8_f16, 32u64),
+        rlx_ir::quant::QuantScheme::GgufIQ4XS => {
+            if coalesced {
+                (&k.iq4_xs_mm_grouped_m8_sg, 8u64)
+            } else {
+                (&k.iq4_xs_mm_grouped_m8_f16, 32u64)
+            }
+        }
+        rlx_ir::quant::QuantScheme::GgufQ4K => {
+            if coalesced {
+                (&k.q4k_mm_grouped_m8_sg, 16u64)
+            } else {
+                (&k.q4k_mm_grouped_m8_f16, 32u64)
+            }
+        }
         _ => unreachable!("small grouped MoE GEMM scheme guard"),
     };
     enc.set_compute_pipeline_state(pipe);
@@ -9345,7 +9414,7 @@ pub(crate) fn encode_moe_small_grouped_mm(
     set32(15, tile_at as usize);
     enc.dispatch_thread_groups(
         crate::mtl::MTLSize {
-            width: (n as u64).div_ceil(32),
+            width: (n as u64).div_ceil(cols_per_tg),
             height: m as u64,
             depth: 1,
         },

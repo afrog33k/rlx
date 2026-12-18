@@ -17809,6 +17809,8 @@ pub struct Kernels {
     pub nvfp4_mm_grouped_m8_f16: LazyPipeline,
     pub iq4_xs_mm_grouped_m8_f16: LazyPipeline,
     pub q4k_mm_grouped_m8_f16: LazyPipeline,
+    pub iq4_xs_mm_grouped_m8_sg: LazyPipeline,
+    pub q4k_mm_grouped_m8_sg: LazyPipeline,
     pub q8_0_mm_grouped_f32_sg: LazyPipeline,
     pub nvfp4_mm_grouped_f32_sg: LazyPipeline,
     /// The grouped tiles in F16 tensor-core form (`RLX_METAL_F16_MMA=1`).
@@ -18854,6 +18856,8 @@ impl Kernels {
             nvfp4_mm_grouped_m8_f16: pipeline("nvfp4_mm_grouped_m8_f16"),
             iq4_xs_mm_grouped_m8_f16: pipeline("iq4_xs_mm_grouped_m8_f16"),
             q4k_mm_grouped_m8_f16: pipeline("q4k_mm_grouped_m8_f16"),
+            iq4_xs_mm_grouped_m8_sg: pipeline("iq4_xs_mm_grouped_m8_sg"),
+            q4k_mm_grouped_m8_sg: pipeline("q4k_mm_grouped_m8_sg"),
             q8_0_mm_grouped_f32_sg: pipeline("q8_0_mm_grouped_f32_sg"),
             nvfp4_mm_grouped_f32_sg: pipeline("nvfp4_mm_grouped_f32_sg"),
             q8_0_mm_grouped_f16_sg: pipeline("q8_0_mm_grouped_f16_sg"),

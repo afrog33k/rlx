@@ -8723,7 +8723,7 @@ impl MetalExecutable {
                     let use_q8_0_mm_f16 = use_q8_0_mm_sg && f16_mma;
                     let use_nvfp4_mm_f16 = use_nvfp4_mm_sg && f16_mma;
                     let use_q8_0_mm_f16_m8 = use_q8_0_mm_sg_small && m8_mma && n_u >= 16384;
-                    let use_q8_0_mm_f16_m8_k4 = use_q8_0_mm_sg_small && m8_mma && (128..16384).contains(&n_u) && k_u.is_multiple_of(128) && rlx_ir::env::var("RLX_METAL_Q8_M8_K4").as_deref() != Some("0");
+                    let use_q8_0_mm_f16_m8_k4 = use_q8_0_mm_sg_small && m8_mma && (1..16384).contains(&n_u) && k_u.is_multiple_of(128) && rlx_ir::env::var("RLX_METAL_Q8_M8_K4").as_deref() != Some("0");
                     let use_nvfp4_mm_f16_m8 = use_nvfp4_mm_small && m8_mma && n_u >= 16384;
                     // Steel `2×2` warp tiles (`RLX_METAL_STEEL_GEMM=1`): the
                     // same shapes, but a 32×32 sub-tile per warp and padded
