@@ -10460,12 +10460,12 @@ pub(crate) fn encode_qwen4_hc_combine_rms_norm_mix(
         enc.set_buffer(3, Some(wbuf1), 0);
         enc.dispatch_thread_groups(
             crate::mtl::MTLSize {
-                width: total_n,
+                width: total_n.div_ceil(4),
                 height: 1,
                 depth: 1,
             },
             crate::mtl::MTLSize {
-                width: 128,
+                width: 256,
                 height: 1,
                 depth: 1,
             },

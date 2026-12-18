@@ -1537,20 +1537,45 @@ pub fn try_compile(
 
 /// Whether this schedule is pre-encoded into ICB segments.
 ///
+fn max_matmul_m(thunks: &[Thunk]) -> u32 {
+    thunks
+        .iter()
+        .filter_map(|t| match t {
+            Thunk::Sgemm { m, .. } | Thunk::DequantMatMulGguf { m, .. } => Some(*m),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// `RLX_USE_ICB` (`1`/`0`) is an explicit override and always wins, so every
 /// existing script, test and CI job keeps the behaviour it asked for. Unset
 /// means `RLX_METAL_ICB_MODE` (default `auto`): on the M4 family the direct
 /// `MTLDispatchType::Serial` encoder is measured faster than a monolithic
 /// concurrent ICB, so `auto` keeps ICB off there; on the M2 family it is on only
-/// for schedules large enough that per-op host encoding is the bottleneck (the
-/// Inkling-2 verify pass: thousands of thunks).
+/// for schedules large enough that per-op host encoding is the bottleneck (64+
+/// commands: Drafter + Verify, while skipping tiny 6/49-thunk graphs and
+/// large prefill schedules that thrash AGX's ICB cache).
 pub fn should_compile_icb(thunks: &[Thunk]) -> bool {
+    let cmds = thunks.iter().filter(|t| !matches!(t, Thunk::Nop)).count();
+    if let Some(min_c) =
+        rlx_ir::env::var("RLX_METAL_ICB_MIN_CMDS").and_then(|v| v.parse::<usize>().ok())
+        && cmds < min_c
+    {
+        return false;
+    }
+    let max_m = max_matmul_m(thunks);
+    if cmds >= 4000
+        && max_m >= 64
+        && rlx_ir::env::var("RLX_METAL_ICB_SKIP_PREFILL").as_deref() != Some("0")
+    {
+        return false;
+    }
     let use_icb = (!rlx_ir::env::is_unset("RLX_USE_ICB")).then(|| rlx_ir::env::flag("RLX_USE_ICB"));
     let mode = rlx_ir::env::var("RLX_METAL_ICB_MODE");
     let family = crate::device::metal_device()
         .map(|d| crate::occupancy::AppleGpuFamily::from_name(&d.name))
         .unwrap_or(crate::occupancy::AppleGpuFamily::Unknown);
-    let cmds = thunks.iter().filter(|t| !matches!(t, Thunk::Nop)).count();
     let max_cmds = rlx_ir::env::var("RLX_METAL_ICB_MAX_CMDS")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(256);
@@ -1588,7 +1613,7 @@ pub fn icb_mode_decision(
         // exactly the M4 case the monolithic segment loses on.
         "hybrid" => cmds > 0 && cmds <= max_cmds && barriers * 4 <= cmds,
         // `auto`
-        _ => matches!(family, crate::occupancy::AppleGpuFamily::M2) && cmds >= 512,
+        _ => matches!(family, crate::occupancy::AppleGpuFamily::M2) && cmds >= 64,
     }
 }
 
@@ -1866,6 +1891,33 @@ fn encode_icb_commands(
     (cmd_idx, fenced)
 }
 
+fn optimize_icb(dev: &Device, icb: &IndirectCommandBuffer, count: u64) {
+    if count == 0 || rlx_ir::env::var("RLX_METAL_ICB_OPTIMIZE").as_deref() == Some("0") {
+        return;
+    }
+    let tmp_queue;
+    let queue = if let Some(md) = crate::device::metal_device()
+        && md.device.registry_id() == dev.registry_id()
+    {
+        &md.queue
+    } else {
+        tmp_queue = dev.new_command_queue();
+        &tmp_queue
+    };
+    let cb = queue.new_command_buffer();
+    let blit = cb.new_blit_command_encoder();
+    blit.optimize_indirect_command_buffer(
+        icb,
+        NSRange {
+            location: 0,
+            length: count,
+        },
+    );
+    blit.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_segment_with_alt(
     all_thunks: &[Thunk],
@@ -1941,6 +1993,7 @@ fn build_segment_with_alt(
         trace,
     );
     let down_transposes = transposes.into_inner();
+    optimize_icb(dev, &icb, cmd_idx as u64);
     if trace {
         eprintln!(
             "[icb] build_segment done ({fenced}/{cmd_idx} barriers, {} cached transposes)",
@@ -1989,6 +2042,7 @@ fn build_segment_with_alt(
             if trace {
                 eprintln!("[icb] alt_no_splitk done ({alt_fenced}/{alt_cmds} barriers)");
             }
+            optimize_icb(dev, &alt_icb, alt_cmds as u64);
             Some(AltNoSplitkIcb {
                 icb: alt_icb,
                 command_count: alt_cmds as u64,
@@ -3440,12 +3494,12 @@ fn encode_thunk_into_icb(
                 c1.set_kernel_buffer(3, Some(&**w1_buf), 0);
                 c1.concurrent_dispatch_threadgroups(
                     MTLSize {
-                        width: total_n,
+                        width: total_n.div_ceil(4),
                         height: 1,
                         depth: 1,
                     },
                     MTLSize {
-                        width: 128,
+                        width: 256,
                         height: 1,
                         depth: 1,
                     },

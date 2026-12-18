@@ -4203,4 +4203,242 @@ fn wave12c_unwrap_attention_repeat_kv_verify_and_prefill_parity() {
     }
 }
 
+#[test]
+fn wave12d_sgemm_m8_n257_coal_splitk_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _coal = rlx_ir::env::scoped("RLX_METAL_SGEMM_M16_COAL", "1");
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+
+    for &(m, k, n) in &[(2usize, 2048usize, 257usize), (8usize, 2048usize, 257usize)] {
+        // Non-BF16-exact weights (like router gate) keep F32 precision, routing through coalesced split-K.
+        let a: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.011).sin() * 0.5).collect();
+        let b: Vec<f32> = (0..k * n)
+            .map(|i| ((i as f32) * 0.00731).cos() * 0.3 + 1e-4 * ((i % 13) as f32))
+            .collect();
+
+        let mut g = Graph::new(&format!("wave12d_sgemm_coal_{m}_{k}_{n}"));
+        let a_in = g.input("a", Shape::new(&[m, k], DType::F32));
+        let a_act = g.add_node(Op::Activation(Activation::Silu), vec![a_in], Shape::new(&[m, k], DType::F32));
+        let b_p = g.param("b", Shape::new(&[k, n], DType::F32));
+        let y = g.add_node(Op::MatMul, vec![a_act, b_p], Shape::new(&[m, n], DType::F32));
+        g.set_outputs(vec![y]);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param("b", &b);
+        let cpu = c_cpu.run(&[("a", a.as_slice())]).remove(0);
+
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let mut c_metal = Session::new(Device::Metal).compile(g.clone());
+            c_metal.set_param("b", &b);
+            let metal = c_metal.run(&[("a", a.as_slice())]).remove(0);
+            let max_abs = cpu
+                .iter()
+                .zip(&metal)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_abs <= 1e-4,
+                "wave12d_sgemm_coal m={m} k={k} n={n} icb={icb_flag}: max_abs={max_abs}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wave12d_hc_combine_rms_norm_mix_m8_tiled_smem_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+    let (hc, d) = (4usize, 2048usize);
+    let gamma_vals: Vec<f32> = (0..hc * d).map(|i| 0.8 + 0.4 * ((i as f32) * 0.003).sin()).collect();
+    let ones_vals = vec![1.0f32; d];
+    let zeros_vals = vec![0.0f32; d];
+
+    // Test both standard (256+4) and non-multiple-of-4 tail (255+2) so !j_ok barriers are covered.
+    for &(m, n0, n1) in &[(8usize, 256usize, 4usize), (8usize, 255usize, 2usize), (5usize, 255usize, 2usize)] {
+        let wf0: Vec<f32> = (0..n0 * hc * d)
+            .map(|i| (((i * 19 + 3) % 97) as f32 - 48.0) * 0.005)
+            .collect();
+        let wf1: Vec<f32> = (0..n1 * hc * d)
+            .map(|i| (((i * 31 + 7) % 89) as f32 - 44.0) * 0.006)
+            .collect();
+        let w0_bytes = rlx_gguf::quantize(&wf0, rlx_gguf::GgmlType::Q8_0).expect("q8 w0");
+        let w1_bytes = rlx_gguf::quantize(&wf1, rlx_gguf::GgmlType::Q8_0).expect("q8 w1");
+
+        let res_vals: Vec<f32> = (0..m * hc * d).map(|i| ((i as f32) * 0.007).sin() * 0.5).collect();
+        let y_vals: Vec<f32> = (0..m * d).map(|i| ((i as f32) * 0.013).cos() * 0.4).collect();
+        let inj_vals: Vec<f32> = (0..m * hc).map(|i| ((i as f32) * 0.37 - 1.5).sin() * 1.2).collect();
+
+        let mut g = Graph::new(&format!("wave12d_hc_mix_m{m}_n{n0}_{n1}"));
+        let res = g.input("res", Shape::new(&[1, m, hc, d], DType::F32));
+        let y = g.input("y", Shape::new(&[1, m, d], DType::F32));
+        let inj_raw = g.input("inj_raw", Shape::new(&[m, hc], DType::F32));
+        let gamma = g.param("gamma", Shape::new(&[hc * d], DType::F32));
+        let ones = g.param("ones", Shape::new(&[d], DType::F32));
+        let zeros = g.param("zeros", Shape::new(&[d], DType::F32));
+        let w0 = g.param("w0", Shape::new(&[w0_bytes.len()], DType::U8));
+        let w1 = g.param("w1", Shape::new(&[w1_bytes.len()], DType::U8));
+        let inv_hc = g.add_node(Op::Constant { data: 0.25f32.to_le_bytes().to_vec() }, vec![], Shape::new(&[1], DType::F32));
+        let two = g.add_node(Op::Constant { data: 2.0f32.to_le_bytes().to_vec() }, vec![], Shape::new(&[1], DType::F32));
+
+        let inj_s = g.add_node(Op::Binary(BinaryOp::Mul), vec![inj_raw, inv_hc], Shape::new(&[m, hc], DType::F32));
+        let inj_sig = g.add_node(Op::Activation(Activation::Sigmoid), vec![inj_s], Shape::new(&[m, hc], DType::F32));
+        let inj = g.add_node(Op::Binary(BinaryOp::Mul), vec![inj_sig, two], Shape::new(&[m, hc], DType::F32));
+        let w4 = g.add_node(Op::Reshape { new_shape: vec![1, m as i64, hc as i64, 1] }, vec![inj], Shape::new(&[1, m, hc, 1], DType::F32));
+        let y4 = g.add_node(Op::Reshape { new_shape: vec![1, m as i64, 1, d as i64] }, vec![y], Shape::new(&[1, m, 1, d], DType::F32));
+        let placed = g.add_node(Op::Binary(BinaryOp::Mul), vec![y4, w4], Shape::new(&[1, m, hc, d], DType::F32));
+        let comb = g.add_node(Op::Binary(BinaryOp::Add), vec![res, placed], Shape::new(&[1, m, hc, d], DType::F32));
+        let flat = g.add_node(Op::Reshape { new_shape: vec![m as i64, hc as i64, d as i64] }, vec![comb], Shape::new(&[m, hc, d], DType::F32));
+        let normed = g.add_node(Op::RmsNorm { axis: -1, eps: 1e-6 }, vec![flat, ones, zeros], Shape::new(&[m, hc, d], DType::F32));
+        let g2 = g.add_node(Op::Reshape { new_shape: vec![hc as i64, d as i64] }, vec![gamma], Shape::new(&[hc, d], DType::F32));
+        let scaled = g.add_node(Op::Binary(BinaryOp::Mul), vec![normed, g2], Shape::new(&[m, hc, d], DType::F32));
+        let norm_out = g.add_node(Op::Reshape { new_shape: vec![m as i64, (hc * d) as i64] }, vec![scaled], Shape::new(&[m, hc * d], DType::F32));
+        let out0_raw = g.add_node(Op::DequantMatMul { scheme: QuantScheme::GgufQ8_0 }, vec![norm_out, w0], Shape::new(&[m, n0], DType::F32));
+        let out0_s = g.add_node(Op::Binary(BinaryOp::Mul), vec![out0_raw, inv_hc], Shape::new(&[m, n0], DType::F32));
+        let out0 = g.add_node(Op::Activation(Activation::Silu), vec![out0_s], Shape::new(&[m, n0], DType::F32));
+        let out1 = g.add_node(Op::DequantMatMul { scheme: QuantScheme::GgufQ8_0 }, vec![norm_out, w1], Shape::new(&[m, n1], DType::F32));
+        g.set_outputs(vec![comb, norm_out, out0, out1]);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param("gamma", &gamma_vals);
+        c_cpu.set_param("ones", &ones_vals);
+        c_cpu.set_param("zeros", &zeros_vals);
+        c_cpu.set_param_typed("w0", &w0_bytes, DType::U8);
+        c_cpu.set_param_typed("w1", &w1_bytes, DType::U8);
+        let cpu = c_cpu.run(&[("res", &res_vals), ("y", &y_vals), ("inj_raw", &inj_vals)]);
+
+        let mut direct: Option<Vec<Vec<f32>>> = None;
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let mut c_met = Session::new(Device::Metal).compile(g.clone());
+            c_met.set_param("gamma", &gamma_vals);
+            c_met.set_param("ones", &ones_vals);
+            c_met.set_param("zeros", &zeros_vals);
+            c_met.set_param_typed("w0", &w0_bytes, DType::U8);
+            c_met.set_param_typed("w1", &w1_bytes, DType::U8);
+            let met = c_met.run(&[("res", &res_vals), ("y", &y_vals), ("inj_raw", &inj_vals)]);
+            for i in 0..cpu.len() {
+                let peak = cpu[i].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let max_abs = cpu[i].iter().zip(&met[i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                let tol = 2e-4 * (1.0 + peak);
+                assert!(max_abs <= tol, "wave12d_hc_mix m={m} n=({n0},{n1}) icb={icb_flag} out[{i}] max_abs={max_abs} > tol={tol}");
+                if let Some(ref dir) = direct {
+                    let d_abs = dir[i].iter().zip(&met[i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    assert_eq!(d_abs, 0.0, "wave12d_hc_mix icb vs direct out[{i}] d_abs={d_abs}");
+                }
+            }
+            if direct.is_none() {
+                direct = Some(met);
+            }
+        }
+    }
+}
+
+#[test]
+fn wave12d_icb_optimize_and_prefill_filter() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let dev = metal_device().expect("Metal device required");
+    // 1) Real ICB build + optimizeIndirectCommandBuffer execution + parity.
+    let n = 512usize;
+    let a: Vec<f32> = (0..n).map(|i| (i as f32) * 0.002 - 0.5).collect();
+    let b: Vec<f32> = (0..n).map(|i| 1.0 + (i as f32) * 0.001).collect();
+    let mut g = Graph::new("wave12d_icb_opt");
+    let ga = g.input("a", Shape::new(&[1, n], DType::F32));
+    let gb = g.input("b", Shape::new(&[1, n], DType::F32));
+    let gs = g.add_node(Op::Activation(Activation::Silu), vec![ga], Shape::new(&[1, n], DType::F32));
+    let gm = g.add_node(Op::Binary(BinaryOp::Mul), vec![gs, gb], Shape::new(&[1, n], DType::F32));
+    g.set_outputs(vec![gm]);
+    let cpu = Session::new(Device::Cpu).compile(g.clone()).run(&[("a", &a), ("b", &b)]).remove(0);
+    {
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+        let _opt = rlx_ir::env::scoped("RLX_METAL_ICB_OPTIMIZE", "1");
+        let met = Session::new(Device::Metal).compile(g).run(&[("a", &a), ("b", &b)]).remove(0);
+        let max_abs = cpu.iter().zip(&met).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(max_abs <= 1e-5, "wave12d_icb_opt max_abs={max_abs}");
+    }
+
+    // 2) Prefill vs Verify vs Tiny schedule filtering in `should_compile_icb`.
+    let make_mm = |m: u32| Thunk::DequantMatMulGguf {
+        x: 0,
+        w_q: 0,
+        dst: 0,
+        m,
+        k: 2048,
+        n: 2048,
+        scheme: QuantScheme::GgufQ8_0,
+        x_f16: false,
+        dst_f16: false,
+    };
+    let make_grouped_64 = || Thunk::DequantGroupedMatMulGguf {
+        input: 0,
+        w_q: 0,
+        expert_idx: 0,
+        dst: 0,
+        m: 64,
+        k_dim: 512,
+        n: 2048,
+        num_experts: 256,
+        scheme: QuantScheme::GgufQ4K,
+        scale: None,
+    };
+    let dummy_copy = Thunk::Copy {
+        src: 0,
+        dst: 0,
+        len: 1,
+        dt: rlx_metal::thunk::HalfFlag::F32,
+    };
+    let mut prefill_thunks = vec![dummy_copy.clone(); 4200];
+    prefill_thunks[0] = make_mm(512);
+    let mut verify_thunks = vec![dummy_copy.clone(); 3847];
+    verify_thunks[0] = make_mm(8);
+    verify_thunks[1] = make_grouped_64(); // Must NOT trigger prefill skip!
+    let tiny_49 = vec![dummy_copy.clone(); 49];
+    let drafter_236 = vec![dummy_copy; 236];
+
+    {
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+        assert!(!icb::should_compile_icb(&prefill_thunks), "prefill >=4000 & max_m>=64 must skip ICB");
+        assert!(icb::should_compile_icb(&verify_thunks), "verify m=8 (+grouped m=64) must keep ICB");
+        assert!(icb::should_compile_icb(&drafter_236), "drafter 236 must keep ICB");
+        {
+            let _skip0 = rlx_ir::env::scoped("RLX_METAL_ICB_SKIP_PREFILL", "0");
+            assert!(icb::should_compile_icb(&prefill_thunks), "RLX_METAL_ICB_SKIP_PREFILL=0 re-enables prefill ICB");
+        }
+        {
+            let _min = rlx_ir::env::scoped("RLX_METAL_ICB_MIN_CMDS", "64");
+            assert!(!icb::should_compile_icb(&tiny_49), "min_cmds=64 must skip 49-thunk graph");
+            assert!(icb::should_compile_icb(&drafter_236), "min_cmds=64 must keep 236-thunk graph");
+        }
+    }
+    let _ = dev;
+}
+
+
 

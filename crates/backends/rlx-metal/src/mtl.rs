@@ -1086,6 +1086,19 @@ impl BlitCommandEncoderRef {
         }
     }
 
+    /// `optimizeIndirectCommandBuffer:withRange:`.
+    pub fn optimize_indirect_command_buffer(
+        &self,
+        icb: &IndirectCommandBufferRef,
+        range: NSRange,
+    ) {
+        unsafe {
+            let _: () = msg_send![self.as_ptr(),
+                optimizeIndirectCommandBuffer: icb.as_ptr()
+                                    withRange: range];
+        }
+    }
+
     pub fn end_encoding(&self) {
         unsafe {
             let _: () = msg_send![self.as_ptr(), endEncoding];
@@ -1692,6 +1705,7 @@ mod tests {
             "MTLBlitCommandEncoder",
             &[
                 "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
+                "optimizeIndirectCommandBuffer:withRange:",
                 "endEncoding",
             ],
         );
