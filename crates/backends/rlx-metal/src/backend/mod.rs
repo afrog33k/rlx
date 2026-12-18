@@ -489,7 +489,7 @@ impl MetalExecutable {
     /// pack bit-exact BF16 copies into `bf16_shadow_buffer` and rewrite those thunks to
     /// `b_bf16 = true` + `BF16_SHADOW_TAG`, rebuilding ICB segments once per param bind.
     pub(crate) fn ensure_bf16_shadow_weights(&mut self) {
-        if !self.bf16_shadow_dirty || rlx_ir::env::flag("RLX_DISABLE_BF16_SHADOW") {
+        if !self.bf16_shadow_dirty || !rlx_ir::env::flag("RLX_ENABLE_BF16_SHADOW") {
             return;
         }
         self.bf16_shadow_dirty = false;

@@ -7340,11 +7340,10 @@ fn rewrite_gqa_block_attn(g: &mut Graph) -> usize {
         else {
             continue;
         };
-        if !matches!(
-            mask_kind,
-            rlx_ir::op::MaskKind::Custom | rlx_ir::op::MaskKind::Bias
-        ) {
-            continue;
+        match mask_kind {
+            rlx_ir::op::MaskKind::Custom => {}
+            rlx_ir::op::MaskKind::Bias if rlx_ir::env::flag("RLX_METAL_GQA_BLOCK_BIAS") => {}
+            _ => continue,
         }
         if node.inputs.len() != 4 || num_heads == 0 || head_dim == 0 || head_dim > 256 {
             continue;

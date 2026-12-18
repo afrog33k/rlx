@@ -3643,6 +3643,7 @@ fn wave12b_gqa_block_attn_drafter_and_verify_bias_parity() {
 
     // Case 2: Verify MaskKind::Bias + Expand + Concat(axis=2) repeat_kv with split_k > 1
     {
+        let _bias = rlx_ir::env::scoped("RLX_METAL_GQA_BLOCK_BIAS", "1");
         let (b, sq, nh, nkv, hd) = (1usize, 8usize, 16usize, 2usize, 256usize);
         let (past_sk, blk_sk) = (1016usize, 8usize);
         let total = past_sk + blk_sk;
@@ -3734,6 +3735,7 @@ fn wave12b_bf16_shadow_f32w_matmul_parity() {
         return;
     }
 
+    let _shadow = rlx_ir::env::scoped("RLX_ENABLE_BF16_SHADOW", "1");
     let (m, k, n) = (4usize, 512usize, 512usize);
     let x: Vec<f32> = (0..m * k).map(|i| (((i * 19) % 101) as f32 - 50.0) * 0.01).collect();
     // Exact BF16-rounded F32 weights (low 16 mantissa bits all zero).
