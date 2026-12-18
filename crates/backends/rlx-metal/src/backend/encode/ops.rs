@@ -2776,6 +2776,241 @@ pub(crate) fn encode_sdpa_flash_decode_w8a8(
     );
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct SdpaVerifyM8Args {
+    pub q_off: u64,
+    pub k_off: u64,
+    pub v_off: u64,
+    pub m_off: u64,
+    pub o_off: u64,
+    pub ml_off_elems: u64,
+    pub batch: u32,
+    pub seq_q: u32,
+    pub heads: u32,
+    pub kv_heads: u32,
+    pub seq_k: u32,
+    pub q_stride: u32,
+    pub k_stride: u32,
+    pub mask_kind: u32,
+    pub bhsd: u32,
+    pub window: u32,
+    pub n_part: u32,
+    pub kv_f16: u32,
+    pub score_scale: f32,
+    pub attn_softcap: f32,
+}
+
+const _: () = assert!(
+    std::mem::size_of::<SdpaVerifyM8Args>() <= crate::icb::CONSTANTS_BYTES_PER_CMD
+);
+
+#[inline]
+pub(crate) fn sdpa_verify_m8_n_part(kv_seq: u32) -> u32 {
+    (kv_seq / 64).clamp(1, 24)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sdpa_verify_m8_d256_ok(
+    dt: crate::thunk::HalfFlag,
+    kv_f16: bool,
+    batch: u32,
+    seq: u32,
+    kv_seq: u32,
+    heads: u32,
+    kv_heads: u32,
+    head_dim: u32,
+    v_head_dim: u32,
+    mask_kind: u32,
+    q: usize,
+    k_off: usize,
+    v: usize,
+    mask: usize,
+    out: usize,
+) -> bool {
+    if !matches!(dt, crate::thunk::HalfFlag::F32)
+        || !(2..=8).contains(&seq)
+        || batch == 0
+        || kv_seq == 0
+        || heads == 0
+        || head_dim != 256
+        || !(v_head_dim == 0 || v_head_dim == 256)
+        || mask_kind > 3
+        || rlx_ir::env::var("RLX_METAL_SDPA_VERIFY_M8").as_deref() == Some("0")
+    {
+        return false;
+    }
+    let nkv = if kv_heads == 0 { heads } else { kv_heads };
+    if nkv == 0 || !heads.is_multiple_of(nkv) {
+        return false;
+    }
+    let any_tagged = [q, k_off, v, mask, out]
+        .iter()
+        .any(|&o| crate::thunk::is_weight_off(o) || crate::thunk::is_shared_input_off(o));
+    if any_tagged {
+        return false;
+    }
+    let kv_align = if kv_f16 { 8 } else { 16 };
+    if !q.is_multiple_of(16)
+        || !out.is_multiple_of(16)
+        || !k_off.is_multiple_of(kv_align)
+        || !v.is_multiple_of(kv_align)
+    {
+        return false;
+    }
+    let n_part = sdpa_verify_m8_n_part(kv_seq) as usize;
+    let total_elems = (batch as usize)
+        .checked_mul(heads as usize)
+        .and_then(|x| x.checked_mul(n_part))
+        .and_then(|x| x.checked_mul(8 * 258));
+    let Some(elems) = total_elems else {
+        return false;
+    };
+    elems * std::mem::size_of::<f32>() <= crate::kernels::Kernels::SDPA_VERIFY_SCRATCH_BYTES
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_sdpa_verify_m8_args(
+    q: usize,
+    k_off: usize,
+    v: usize,
+    mask: usize,
+    out: usize,
+    batch: u32,
+    seq: u32,
+    heads: u32,
+    kv_heads: u32,
+    head_dim: u32,
+    seq_stride: u32,
+    mask_kind: u32,
+    window: u32,
+    kv_seq: u32,
+    kv_stride: u32,
+    bhsd: u32,
+    score_scale: f32,
+    attn_logit_softcap: f32,
+    kv_f16: bool,
+) -> (SdpaVerifyM8Args, u32) {
+    let _ = head_dim;
+    let nkv = if kv_heads == 0 || !heads.is_multiple_of(kv_heads) {
+        heads
+    } else {
+        kv_heads
+    };
+    let gqa = heads / nkv;
+    let heads_per_tg = if gqa.is_multiple_of(2) { 2 } else { 1 };
+    let n_part = sdpa_verify_m8_n_part(kv_seq);
+    let ml_off_elems = (batch as u64) * (heads as u64) * (n_part as u64) * 8 * 256;
+    let args = SdpaVerifyM8Args {
+        q_off: q as u64,
+        k_off: k_off as u64,
+        v_off: v as u64,
+        m_off: mask as u64,
+        o_off: out as u64,
+        ml_off_elems,
+        batch,
+        seq_q: seq,
+        heads,
+        kv_heads: nkv,
+        seq_k: kv_seq,
+        q_stride: seq_stride,
+        k_stride: kv_stride,
+        mask_kind,
+        bhsd,
+        window,
+        n_part,
+        kv_f16: u32::from(kv_f16),
+        score_scale,
+        attn_softcap: attn_logit_softcap,
+    };
+    (args, heads_per_tg)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_sdpa_verify_m8_d256(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    scratch: &crate::mtl::Buffer,
+    q: usize,
+    k_off: usize,
+    v: usize,
+    mask: usize,
+    out: usize,
+    batch: u32,
+    seq: u32,
+    heads: u32,
+    kv_heads: u32,
+    head_dim: u32,
+    seq_stride: u32,
+    mask_kind: u32,
+    window: u32,
+    kv_seq: u32,
+    kv_stride: u32,
+    bhsd: u32,
+    score_scale: f32,
+    attn_logit_softcap: f32,
+    kv_f16: bool,
+) {
+    let (args, heads_per_tg) = build_sdpa_verify_m8_args(
+        q,
+        k_off,
+        v,
+        mask,
+        out,
+        batch,
+        seq,
+        heads,
+        kv_heads,
+        head_dim,
+        seq_stride,
+        mask_kind,
+        window,
+        kv_seq,
+        kv_stride,
+        bhsd,
+        score_scale,
+        attn_logit_softcap,
+        kv_f16,
+    );
+    let args_sz = std::mem::size_of::<SdpaVerifyM8Args>() as u64;
+    enc.memory_barrier_buffers();
+    enc.set_compute_pipeline_state(&k.sdpa_verify_m8_partial_d256);
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_bytes(1, args_sz, &args as *const SdpaVerifyM8Args as *const _);
+    enc.set_buffer(2, Some(scratch), 0);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: args.n_part as u64,
+            height: (heads / heads_per_tg) as u64,
+            depth: batch as u64,
+        },
+        crate::mtl::MTLSize {
+            width: 128,
+            height: 1,
+            depth: 1,
+        },
+    );
+    enc.memory_barrier_buffers();
+    enc.set_compute_pipeline_state(&k.sdpa_verify_m8_combine_d256);
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_bytes(1, args_sz, &args as *const SdpaVerifyM8Args as *const _);
+    enc.set_buffer(2, Some(scratch), 0);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (batch as u64) * (heads as u64) * (seq as u64),
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+    enc.memory_barrier_buffers();
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_sdpa(
     enc: &crate::mtl::ComputeCommandEncoderRef,

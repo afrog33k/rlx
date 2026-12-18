@@ -438,15 +438,20 @@ kernel void qwen4_hc_collapse_q8_0(
         device const uchar* bp = w_base + row * row_bytes + ulong(blk) * 34ul;
         const float d_scale = q4m_read_f16(bp, 0u);
         device const char* qs = (device const char*)(bp + 2u + grp * 8u);
+        float w_reg[8];
+        #pragma unroll
+        for (uint t = 0u; t < 8u; ++t) {
+            w_reg[t] = d_scale * float(qs[t]);
+        }
 
         for (uint r = 0u; r < m_u; ++r) {
             threadgroup const float* xp = x_sh + r * 256u + blk * 32u + grp * 8u;
             float sub = 0.0f;
             #pragma unroll
             for (uint t = 0u; t < 8u; ++t) {
-                sub = fma(xp[t], float(qs[t]), sub);
+                sub = fma(xp[t], w_reg[t], sub);
             }
-            const float dot = simd_sum(d_scale * sub);
+            const float dot = simd_sum(sub);
             if (lane == 0u) {
                 const float sig = 1.0f / (1.0f + exp(-dot));
                 out_acc[r] += arena[args.xn_off + (ulong(r) * hc_u + h_idx) * d_u + di] * sig;
@@ -492,14 +497,51 @@ kernel void qwen4_hc_collapse_q6_k(
     const ulong row_bytes = 210ul;
     device const uchar* w_base = wbuf + args.w_byte_off;
 
+    const ushort kmask1 = 0x03u, kmask2 = 0x0Cu, kmask3 = 0x30u, kmask4 = 0xC0u;
+    const uint ip    = uint(lane) >> 4u;
+    const uint pos   = (uint(lane) & 15u) * 2u;
+    const uint is    = 8u * ip + (pos >> 4u);
+    const uint y_off = 128u * ip + pos;
+
     float out_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     const float inv_hc = 1.0f / float(hc_u);
 
     for (uint h_idx = 0u; h_idx < hc_u; ++h_idx) {
         const ulong row = ulong(h_idx) * d_u + di;
         device const uchar* xrow = w_base + row * row_bytes;
+        device const uchar* q1 = xrow + 64u * ip + pos;
+        device const uchar* q2 = q1 + 32u;
+        device const uchar* qh = xrow + 128u + 32u * ip + pos;
+        device const char*  sc = (device const char*)(xrow + 192u) + is;
+        const float dall = q4m_read_f16(xrow, 208u);
+        const float s0 = dall * float(sc[0]);
+        const float s1 = dall * float(sc[2]);
+        const float s2 = dall * float(sc[4]);
+        const float s3 = dall * float(sc[6]);
+
+        float w0[2], w1[2], w2[2], w3[2];
+        #pragma unroll
+        for (uint l = 0u; l < 2u; ++l) {
+            const uchar ql1 = q1[l];
+            const uchar ql2 = q2[l];
+            const uchar qhh = qh[l];
+            w0[l] = s0 * float(int((ql1 & 0x0Fu) | ((qhh & kmask1) << 4u)) - 32);
+            w1[l] = s1 * float(int((ql2 & 0x0Fu) | ((qhh & kmask2) << 2u)) - 32);
+            w2[l] = s2 * float(int((ql1 >>   4u) | ((qhh & kmask3) >> 0u)) - 32);
+            w3[l] = s3 * float(int((ql2 >>   4u) | ((qhh & kmask4) >> 2u)) - 32);
+        }
+
         for (uint r = 0u; r < m_u; ++r) {
-            const float dot = simd_sum(q4m_q6k_row_dot_sg(xrow, x_sh + r * 256u, 1u, lane));
+            threadgroup const float* y = x_sh + r * 256u + y_off;
+            float sub = 0.0f;
+            #pragma unroll
+            for (uint l = 0u; l < 2u; ++l) {
+                sub = fma(y[l +  0u], w0[l], sub);
+                sub = fma(y[l + 32u], w1[l], sub);
+                sub = fma(y[l + 64u], w2[l], sub);
+                sub = fma(y[l + 96u], w3[l], sub);
+            }
+            const float dot = simd_sum(sub);
             if (lane == 0u) {
                 const float sig = 1.0f / (1.0f + exp(-dot));
                 out_acc[r] += arena[args.xn_off + (ulong(r) * hc_u + h_idx) * d_u + di] * sig;

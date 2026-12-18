@@ -5180,6 +5180,55 @@ impl MetalExecutable {
                                 *kv_f16,
                             );
                         }
+                    } else if crate::backend::encode::ops::sdpa_verify_m8_d256_ok(
+                        *dt,
+                        *kv_f16,
+                        *batch,
+                        seq,
+                        kv_seq_eff,
+                        *heads,
+                        *kv_heads,
+                        *head_dim,
+                        *v_head_dim,
+                        *mask_kind,
+                        *q,
+                        *kk,
+                        *v,
+                        *mask,
+                        *out,
+                    ) && let Ok(scratch) = k.sdpa_verify_scratch()
+                    {
+                        if rlx_ir::env::flag("RLX_METAL_ATTN_TRACE") {
+                            let n_part = crate::backend::encode::ops::sdpa_verify_m8_n_part(kv_seq_eff);
+                            eprintln!(
+                                "[metal-attn] PATH=verify-m8-d256 seq={seq} kv_seq={kv_seq_eff} n_part={n_part} kv_f16={kv_f16}"
+                            );
+                        }
+                        crate::backend::encode::ops::encode_sdpa_verify_m8_d256(
+                            e!(),
+                            k,
+                            &self.arena.buffer,
+                            scratch,
+                            *q,
+                            *kk,
+                            *v,
+                            *mask,
+                            *out,
+                            *batch,
+                            seq,
+                            *heads,
+                            *kv_heads,
+                            *head_dim,
+                            seq_stride,
+                            *mask_kind,
+                            *window,
+                            kv_seq_eff,
+                            kv_stride,
+                            *bhsd,
+                            *score_scale,
+                            *attn_logit_softcap,
+                            *kv_f16,
+                        );
                     } else {
                         encode_sdpa(
                             e!(),

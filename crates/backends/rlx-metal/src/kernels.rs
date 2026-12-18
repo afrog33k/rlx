@@ -16434,6 +16434,329 @@ const SDPA_PREFILL_FA2_D256: &str = r####"kernel void sdpa_prefill_fa2_d256(
     }
 }"####;
 
+const SDPA_VERIFY_M8_D256: &str = r####"struct SdpaVerifyM8Args {
+    ulong q_off;
+    ulong k_off;
+    ulong v_off;
+    ulong m_off;
+    ulong o_off;
+    ulong ml_off_elems;
+    uint  batch;
+    uint  seq_q;
+    uint  heads;
+    uint  kv_heads;
+    uint  seq_k;
+    uint  q_stride;
+    uint  k_stride;
+    uint  mask_kind;
+    uint  bhsd;
+    uint  window;
+    uint  n_part;
+    uint  kv_f16;
+    float score_scale;
+    float attn_softcap;
+};
+
+kernel void sdpa_verify_m8_partial_d256(
+    device const float*       arena   [[buffer(0)]],
+    constant SdpaVerifyM8Args& args   [[buffer(1)]],
+    device float*             scratch [[buffer(2)]],
+    uint3 tgid                        [[threadgroup_position_in_grid]],
+    uint3 tid3                        [[thread_position_in_threadgroup]],
+    uint  sgid                        [[simdgroup_index_in_threadgroup]],
+    uint  lane                        [[thread_index_in_simdgroup]]
+) {
+    constexpr uint D = 256u;
+    constexpr uint ND_HALF = 16u;
+    constexpr uint BQ = 16u;
+    constexpr uint BK = 16u;
+    constexpr uint NT = 128u;
+    constexpr uint D4 = D / 4u;
+    threadgroup half4 Q_tg4[BQ * D4];           // 8 KiB
+    threadgroup half4 KV_tg4[BK * D4];          // 8 KiB
+    threadgroup float S_tg[4u * 8u * BK];       // 2 KiB: [wr*2 + wd][r*BK + k]
+    threadgroup half  P_tg[BQ * BK];            // 512 B
+    threadgroup float G_tg[2u * 64u];           // 512 B: [wr][diag]
+    threadgroup uint  tile_live;
+
+    uint nkv = (args.kv_heads == 0u) ? args.heads : args.kv_heads;
+    uint gqa = args.heads / nkv;
+    uint heads_per_tg = ((gqa & 1u) == 0u) ? 2u : 1u;
+
+    uint part = tgid.x;
+    uint hi0  = tgid.y * heads_per_tg;
+    uint bi   = tgid.z;
+    if (bi >= args.batch || hi0 >= args.heads || part >= args.n_part) return;
+    if (hi0 + heads_per_tg > args.heads) heads_per_tg = 1u;
+
+    uint tid = tid3.x;
+    uint wr  = sgid >> 1u;
+    uint wd  = sgid & 1u;
+
+    uint k_cap = args.seq_k;
+    if (args.mask_kind == 1u) {
+        uint q_off = args.seq_k - args.seq_q;
+        k_cap = min(k_cap, q_off + args.seq_q);
+    }
+    uint chunk = (k_cap + args.n_part - 1u) / args.n_part;
+    chunk = ((chunk + BK - 1u) / BK) * BK;
+    uint k_start = part * chunk;
+    uint k_end   = min(k_start + chunk, k_cap);
+    if (k_start >= k_end) {
+        if (tid == 0u) {
+            for (uint h = 0u; h < heads_per_tg; ++h) {
+                ulong ml_base = args.ml_off_elems
+                    + (ulong(bi * args.heads + (hi0 + h)) * ulong(args.n_part) + ulong(part)) * 8ul * 2ul;
+                for (uint r = 0u; r < args.seq_q; ++r) {
+                    scratch[ml_base + ulong(r) * 2ul + 0ul] = -1e30f;
+                    scratch[ml_base + ulong(r) * 2ul + 1ul] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    device const float* Q   = (device const float*)((device const char*)arena + args.q_off);
+    device const float* K   = (device const float*)((device const char*)arena + args.k_off);
+    device const float* V   = (device const float*)((device const char*)arena + args.v_off);
+    device const half*  K_h = (device const half*)((device const char*)arena + args.k_off);
+    device const half*  V_h = (device const half*)((device const char*)arena + args.v_off);
+    device const float* M   = (device const float*)((device const char*)arena + args.m_off);
+
+    float scale = (args.score_scale > 0.0f) ? args.score_scale : rsqrt(float(D));
+    float softcap_inv = (args.attn_softcap > 0.0f) ? (1.0f / args.attn_softcap) : 0.0f;
+    uint q_off = args.seq_k - args.seq_q;
+
+    uint q_base0 = qkv_q_offset(bi, hi0, 0u, args.heads, args.seq_q, D, args.q_stride, args.bhsd);
+    uint q_base1 = (heads_per_tg == 2u)
+        ? qkv_q_offset(bi, hi0 + 1u, 0u, args.heads, args.seq_q, D, args.q_stride, args.bhsd)
+        : q_base0;
+    uint q_rs = (args.bhsd != 0u) ? D : (args.heads * D);
+    uint k_base = qkv_kv_offset(bi, hi0, 0u, args.heads, nkv, args.seq_k, D, args.k_stride, args.bhsd);
+    uint v_base = qkv_v_offset(bi, hi0, 0u, args.heads, nkv, args.seq_k, D, args.k_stride, args.bhsd);
+    uint kv_rs = (args.bhsd != 0u) ? D : (nkv * D);
+
+    for (uint i = tid; i < BQ * D4; i += NT) {
+        uint row = i / D4;
+        uint d4  = i % D4;
+        uint h   = row >> 3u;
+        uint qi  = row & 7u;
+        float4 qv = float4(0.0f);
+        if (h < heads_per_tg && qi < args.seq_q) {
+            uint qb = (h == 0u) ? q_base0 : q_base1;
+            qv = *((device const float4*)(Q + qb + qi * q_rs) + d4);
+        }
+        Q_tg4[i] = half4(qv);
+    }
+    for (uint i = tid; i < 2u * 64u; i += NT) G_tg[i] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 of[ND_HALF];
+    for (uint d = 0u; d < ND_HALF; ++d) of[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    float m_r[8];
+    float l_r[8];
+    for (uint r = 0u; r < 8u; ++r) { m_r[r] = -1e30f; l_r[r] = 0.0f; }
+
+    threadgroup half* Q_tg  = (threadgroup half*)Q_tg4;
+    threadgroup half* KV_tg = (threadgroup half*)KV_tg4;
+    uint d_off_half = wd * 128u;
+    threadgroup float* S_w0 = S_tg + (wr * 2u + 0u) * 8u * BK;
+    threadgroup float* S_w1 = S_tg + (wr * 2u + 1u) * 8u * BK;
+    threadgroup float* S_my = S_tg + (wr * 2u + wd) * 8u * BK;
+    threadgroup half*  Psg  = P_tg + wr * 8u * BK;
+    threadgroup float* Gsg  = G_tg + wr * 64u;
+    const bool active = (lane < BK);
+    const bool wr_live = (wr < heads_per_tg);
+    const uint my_hi = hi0 + wr;
+
+    for (uint kt = k_start; kt < k_end; kt += BK) {
+        if (args.mask_kind == 2u || args.mask_kind == 3u) {
+            if (tid == 0u) tile_live = 0u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            bool any_live = false;
+            if (args.mask_kind == 3u) {
+                uint total_chk = heads_per_tg * args.seq_q * BK;
+                for (uint i = tid; i < total_chk; i += NT) {
+                    uint h_rel = i / (args.seq_q * BK);
+                    uint rem   = i % (args.seq_q * BK);
+                    uint qi    = rem / BK;
+                    uint ki    = rem % BK;
+                    uint kpos  = kt + ki;
+                    if (kpos < k_end) {
+                        uint h_abs = hi0 + h_rel;
+                        if (M[((bi * args.heads + h_abs) * args.seq_q + qi) * args.seq_k + kpos] > -1e8f) {
+                            any_live = true;
+                        }
+                    }
+                }
+            } else {
+                for (uint ki = tid; ki < BK; ki += NT) {
+                    uint kpos = kt + ki;
+                    if (kpos < k_end && M[bi * args.k_stride + kpos] >= 0.5f) any_live = true;
+                }
+            }
+            if (any_live) tile_live = 1u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tile_live == 0u) continue;
+        }
+
+        if (args.kv_f16 != 0u) {
+            for (uint i = tid; i < BK * D4; i += NT) {
+                uint ki = i / D4, d4 = i % D4;
+                uint pos = kt + ki;
+                half4 kv = (pos < k_end)
+                    ? *((device const half4*)(K_h + k_base + pos * kv_rs) + d4)
+                    : half4(0.0h);
+                KV_tg4[i] = kv;
+            }
+        } else {
+            for (uint i = tid; i < BK * D4; i += NT) {
+                uint ki = i / D4, d4 = i % D4;
+                uint pos = kt + ki;
+                float4 kv = (pos < k_end)
+                    ? *((device const float4*)(K + k_base + pos * kv_rs) + d4)
+                    : float4(0.0f);
+                KV_tg4[i] = half4(kv);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint n = 0u; n < BK / 8u; ++n) {
+            simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (uint d = 0u; d < ND_HALF; ++d) {
+                simdgroup_half8x8 qa;
+                simdgroup_load(qa, Q_tg + wr * 8u * D + d_off_half + d * 8u, D);
+                simdgroup_half8x8 kb;
+                simdgroup_load(kb, KV_tg + n * 8u * D + d_off_half + d * 8u, D, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc, qa, kb, acc);
+            }
+            simdgroup_store(acc, S_my + n * 8u, BK);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (args.kv_f16 != 0u) {
+            for (uint i = tid; i < BK * D4; i += NT) {
+                uint ki = i / D4, d4 = i % D4;
+                uint pos = kt + ki;
+                half4 vv = (pos < k_end)
+                    ? *((device const half4*)(V_h + v_base + pos * kv_rs) + d4)
+                    : half4(0.0h);
+                KV_tg4[i] = vv;
+            }
+        } else {
+            for (uint i = tid; i < BK * D4; i += NT) {
+                uint ki = i / D4, d4 = i % D4;
+                uint pos = kt + ki;
+                float4 vv = (pos < k_end)
+                    ? *((device const float4*)(V + v_base + pos * kv_rs) + d4)
+                    : float4(0.0f);
+                KV_tg4[i] = half4(vv);
+            }
+        }
+
+        uint kpos = kt + lane;
+        for (uint r = 0u; r < 8u; ++r) {
+            float s = -INFINITY;
+            if (wr_live && active && r < args.seq_q && kpos < k_end) {
+                float raw_dot = S_w0[r * BK + lane] + S_w1[r * BK + lane];
+                s = raw_dot * scale;
+                if (softcap_inv > 0.0f) s = precise::tanh(s * softcap_inv) * args.attn_softcap;
+                if (args.mask_kind == 1u) { if (kpos > q_off + r) s = -INFINITY; }
+                else if (args.mask_kind == 2u) { if (M[bi * args.k_stride + kpos] < 0.5f) s = -INFINITY; }
+                else if (args.mask_kind == 3u) {
+                    float mb = M[((bi * args.heads + my_hi) * args.seq_q + r) * args.seq_k + kpos];
+                    s = (mb <= -1e8f) ? -INFINITY : (s + mb);
+                }
+            }
+            float m_new = max(m_r[r], simd_max(s));
+            float alpha = (m_new > -1e29f && m_r[r] > -1e29f) ? exp(m_r[r] - m_new) : 0.0f;
+            float p = (s > -1e29f) ? exp(s - m_new) : 0.0f;
+            l_r[r] = l_r[r] * alpha + simd_sum(p);
+            m_r[r] = m_new;
+            if (wd == 0u && active) Psg[r * BK + lane] = half(p);
+            if (wd == 0u && lane == 0u) Gsg[r * 9u] = alpha;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 g;
+        simdgroup_load(g, Gsg, 8u);
+        for (uint d = 0u; d < ND_HALF; ++d) {
+            simdgroup_float8x8 t;
+            simdgroup_multiply(t, g, of[d]);
+            of[d] = t;
+        }
+        for (uint kk = 0u; kk < BK / 8u; ++kk) {
+            simdgroup_half8x8 pa;
+            simdgroup_load(pa, Psg + kk * 8u, BK);
+            for (uint d = 0u; d < ND_HALF; ++d) {
+                simdgroup_half8x8 vb;
+                simdgroup_load(vb, KV_tg + kk * 8u * D + d_off_half + d * 8u, D);
+                simdgroup_multiply_accumulate(of[d], pa, vb, of[d]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (wr_live) {
+        ulong o_part_base = (ulong(bi * args.heads + my_hi) * ulong(args.n_part) + ulong(part)) * 8ul * 256ul;
+        device float* o_part = scratch + o_part_base;
+        for (uint d = 0u; d < ND_HALF; ++d) {
+            simdgroup_store(of[d], o_part + d_off_half + d * 8u, 256ul);
+        }
+        if (wd == 0u && lane == 0u) {
+            ulong ml_base = args.ml_off_elems
+                + (ulong(bi * args.heads + my_hi) * ulong(args.n_part) + ulong(part)) * 8ul * 2ul;
+            for (uint r = 0u; r < args.seq_q; ++r) {
+                scratch[ml_base + ulong(r) * 2ul + 0ul] = m_r[r];
+                scratch[ml_base + ulong(r) * 2ul + 1ul] = l_r[r];
+            }
+        }
+    }
+}
+
+kernel void sdpa_verify_m8_combine_d256(
+    device float*              arena   [[buffer(0)]],
+    constant SdpaVerifyM8Args& args    [[buffer(1)]],
+    device const float*        scratch [[buffer(2)]],
+    uint                       tgid    [[threadgroup_position_in_grid]],
+    uint                       tid     [[thread_position_in_threadgroup]]
+) {
+    uint qi = tgid % args.seq_q;
+    uint bh = tgid / args.seq_q;
+    uint hi = bh % args.heads;
+    uint bi = bh / args.heads;
+    if (bi >= args.batch || tid >= 256u) return;
+
+    float m_max = -1e30f;
+    ulong ml_head_base = args.ml_off_elems + ulong(bi * args.heads + hi) * ulong(args.n_part) * 8ul * 2ul;
+    for (uint p = 0u; p < args.n_part; ++p) {
+        ulong ml_idx = ml_head_base + (ulong(p) * 8ul + ulong(qi)) * 2ul;
+        float lp = scratch[ml_idx + 1ul];
+        if (lp > 0.0f) {
+            m_max = max(m_max, scratch[ml_idx + 0ul]);
+        }
+    }
+
+    float l_sum = 0.0f;
+    float o_acc = 0.0f;
+    ulong o_head_base = ulong(bi * args.heads + hi) * ulong(args.n_part) * 8ul * 256ul;
+    for (uint p = 0u; p < args.n_part; ++p) {
+        ulong ml_idx = ml_head_base + (ulong(p) * 8ul + ulong(qi)) * 2ul;
+        float lp = scratch[ml_idx + 1ul];
+        if (lp > 0.0f) {
+            float mp = scratch[ml_idx + 0ul];
+            float w = exp(mp - m_max);
+            l_sum += lp * w;
+            ulong o_idx = o_head_base + (ulong(p) * 8ul + ulong(qi)) * 256ul + ulong(tid);
+            o_acc += scratch[o_idx] * w;
+        }
+    }
+
+    device float* OUT = (device float*)((device char*)arena + args.o_off);
+    uint o_base = qkv_out_offset(bi, hi, qi, args.heads, args.seq_q, 256u, args.q_stride, args.bhsd);
+    OUT[o_base + tid] = (l_sum > 0.0f) ? (o_acc / l_sum) : 0.0f;
+}"####;
+
 /// `sdpa_prefill_fa2_d64` with K and V in separate threadgroup tiles loaded
 /// together, so a 32-key step needs two threadgroup barriers instead of four
 /// (the score scratch is per simdgroup, so the softmax needs only a
@@ -16777,7 +17100,7 @@ pub fn msl_source() -> String {
         .replace(
             "// @@RLX_SDPA_DECODE_M1@@",
             &format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
                 SDPA_PREFILL_HD256,
                 sdpa_decode_m1_variant!("sdpa_decode_m1", "float"),
                 sdpa_decode_m1_variant!("sdpa_decode_m1_f16kv", "half"),
@@ -16840,6 +17163,7 @@ pub fn msl_source() -> String {
                     .replace("__NAME__", "sdpa_prefill_fa2_d64")
                     .replace("__D__", "64"),
                 SDPA_PREFILL_FA2_D256,
+                SDPA_VERIFY_M8_D256,
                 SDPA_PREFILL_FA3_D64_TMPL
                     .replace("__NAME__", "sdpa_prefill_fa3_d64")
                     .replace("__BQ__", "32"),
@@ -17071,6 +17395,8 @@ pub struct Kernels {
     pub sdpa_prefill_fa2_d128: LazyPipeline,
     pub sdpa_prefill_fa2_d64: LazyPipeline,
     pub sdpa_prefill_fa2_d256: LazyPipeline,
+    pub sdpa_verify_m8_partial_d256: LazyPipeline,
+    pub sdpa_verify_m8_combine_d256: LazyPipeline,
     pub sdpa_prefill_fa3_d64: LazyPipeline,
     pub sdpa_prefill_fa3_d64_q64: LazyPipeline,
     pub sdpa_fa_f32: LazyPipeline,
@@ -18210,6 +18536,8 @@ impl Kernels {
             sdpa_prefill_fa2_d128: pipeline("sdpa_prefill_fa2_d128"),
             sdpa_prefill_fa2_d64: pipeline("sdpa_prefill_fa2_d64"),
             sdpa_prefill_fa2_d256: pipeline("sdpa_prefill_fa2_d256"),
+            sdpa_verify_m8_partial_d256: pipeline("sdpa_verify_m8_partial_d256"),
+            sdpa_verify_m8_combine_d256: pipeline("sdpa_verify_m8_combine_d256"),
             sdpa_prefill_fa3_d64: pipeline("sdpa_prefill_fa3_d64"),
             sdpa_prefill_fa3_d64_q64: pipeline("sdpa_prefill_fa3_d64_q64"),
             sdpa_fa_f32: pipeline("sdpa_fa_f32"),
@@ -18663,6 +18991,22 @@ impl Kernels {
             })
             .as_ref()
             .ok_or_else(|| "rlx-metal: no device for q8_split_scratch".to_string())
+    }
+
+    pub(crate) const SDPA_VERIFY_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
+
+    pub(crate) fn sdpa_verify_scratch(&self) -> Result<&'static crate::mtl::Buffer, String> {
+        static SCRATCH: std::sync::OnceLock<Option<crate::mtl::Buffer>> = std::sync::OnceLock::new();
+        SCRATCH
+            .get_or_init(|| {
+                let dev = crate::device::metal_device()?;
+                Some(dev.device.new_buffer(
+                    Self::SDPA_VERIFY_SCRATCH_BYTES as u64,
+                    crate::mtl::MTLResourceOptions::StorageModePrivate,
+                ))
+            })
+            .as_ref()
+            .ok_or_else(|| "rlx-metal: no device for sdpa_verify_scratch".to_string())
     }
 
     pub fn nvfp4_worklist_buffer(&self) -> &Buffer {
