@@ -16,6 +16,15 @@ use std::collections::{HashMap, HashSet};
 
 use super::*;
 
+fn trace_clock_ms(t: std::time::Instant) -> f64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let t0 = *T0.get_or_init(|| t);
+    t.checked_duration_since(t0)
+        .unwrap_or_default()
+        .as_secs_f64()
+        * 1e3
+}
+
 pub(crate) mod ops;
 pub use ops::*;
 
@@ -565,6 +574,9 @@ impl MetalExecutable {
         }
 
         let trace = rlx_ir::env::flag("RLX_METAL_TRACE");
+        let trace_thunks = thunk_range
+            .as_ref()
+            .map_or(self.schedule.thunks.len(), |r| r.len());
         let t_run_start = if trace {
             Some(std::time::Instant::now())
         } else {
@@ -11240,6 +11252,8 @@ impl MetalExecutable {
             if trace {
                 let t_wait_done = std::time::Instant::now();
                 let t_start = t_run_start.unwrap();
+                let t0_ms = trace_clock_ms(t_start);
+                let t1_ms = trace_clock_ms(t_wait_done);
                 let enc_us = t_enc_done.unwrap().duration_since(t_start).as_secs_f64() * 1e6;
                 let commit_us = t_commit_done
                     .unwrap()
@@ -11260,25 +11274,30 @@ impl MetalExecutable {
                 let queue_us = (block_us - gpu_us).max(0.0);
                 let tail_us = (wait_us - block_us).max(0.0);
                 eprintln!(
-                    "[metal-trace] encode={enc_us:.1}µs commit={commit_us:.1}µs \
-wait={wait_us:.1}µs (gpu={gpu_us:.1} queue={queue_us:.1} tail={tail_us:.1})"
+                    "[metal-trace] t0_ms={t0_ms:.3} t1_ms={t1_ms:.3} thunks={trace_thunks} \
+encode={enc_us:.1}µs commit={commit_us:.1}µs wait={wait_us:.1}µs \
+(gpu={gpu_us:.1} queue={queue_us:.1} tail={tail_us:.1})"
                 );
             }
             None
         } else {
             if trace {
+                let t_start = t_run_start.unwrap();
+                let t_c_done = t_commit_done.unwrap();
+                let t0_ms = trace_clock_ms(t_start);
+                let t1_ms = trace_clock_ms(t_c_done);
                 let enc_us = t_enc_done
                     .unwrap()
-                    .duration_since(t_run_start.unwrap())
+                    .duration_since(t_start)
                     .as_secs_f64()
                     * 1e6;
-                let commit_us = t_commit_done
-                    .unwrap()
+                let commit_us = t_c_done
                     .duration_since(t_enc_done.unwrap())
                     .as_secs_f64()
                     * 1e6;
                 eprintln!(
-                    "[metal-trace] encode={enc_us:.1}µs commit={commit_us:.1}µs (wait deferred)"
+                    "[metal-trace] t0_ms={t0_ms:.3} t1_ms={t1_ms:.3} thunks={trace_thunks} \
+encode={enc_us:.1}µs commit={commit_us:.1}µs (wait deferred)"
                 );
             }
             Some(cmd_buf)
@@ -11537,6 +11556,15 @@ mod q8_multi_scan_tests {
     //! the adjacency, disjointness, fence and width rules are pinned without a
     //! graph.
     use super::*;
+
+fn trace_clock_ms(t: std::time::Instant) -> f64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let t0 = *T0.get_or_init(|| t);
+    t.checked_duration_since(t0)
+        .unwrap_or_default()
+        .as_secs_f64()
+        * 1e3
+}
     use rlx_ir::QuantScheme;
 
     fn gemv(x: usize, w: usize, dst: usize, k: u32, n: u32) -> Thunk {
