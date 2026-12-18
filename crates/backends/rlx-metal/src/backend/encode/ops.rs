@@ -9381,7 +9381,7 @@ pub(crate) fn encode_moe_small_grouped_mm(
         rlx_ir::quant::QuantScheme::GgufNVFP4 => (&k.nvfp4_mm_grouped_m8_f16, 32u64),
         rlx_ir::quant::QuantScheme::GgufIQ4XS => {
             if coalesced {
-                (&k.iq4_xs_mm_grouped_m8_sg, 8u64)
+                (&k.iq4_xs_mm_grouped_m8_sg, 16u64)
             } else {
                 (&k.iq4_xs_mm_grouped_m8_f16, 32u64)
             }

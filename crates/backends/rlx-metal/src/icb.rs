@@ -3893,7 +3893,7 @@ fn encode_thunk_into_icb(
                     rlx_ir::quant::QuantScheme::GgufNVFP4 => (kk.nvfp4_mm_grouped_m8_f16.icb(), 32u64),
                     rlx_ir::quant::QuantScheme::GgufIQ4XS => {
                         if coalesced {
-                            (kk.iq4_xs_mm_grouped_m8_sg.icb(), 8u64)
+                            (kk.iq4_xs_mm_grouped_m8_sg.icb(), 16u64)
                         } else {
                             (kk.iq4_xs_mm_grouped_m8_f16.icb(), 32u64)
                         }

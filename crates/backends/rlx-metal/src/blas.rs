@@ -222,8 +222,8 @@ pub(crate) fn small_n_rows_sgemm(m: usize, n: usize) -> bool {
 /// Coalesced small-M (`2..=16`) FP32 SGEMM (`sgemm_f32_m16_coal_off` / `_sk_off`),
 /// default ON (opt-out `RLX_METAL_SGEMM_M16_COAL=0`).
 pub(crate) fn sgemm_m16_coal_ok(m: usize, k: usize, n: usize) -> bool {
-    (2..=16).contains(&m)
-        && n >= 64
+    (9..=16).contains(&m)
+        && (64..=512).contains(&n)
         && k >= 256
         && rlx_ir::env::var("RLX_METAL_SGEMM_M16_COAL").as_deref() != Some("0")
 }

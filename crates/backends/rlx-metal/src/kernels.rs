@@ -12139,7 +12139,8 @@ kernel void gated_delta_net_sg(
     const ulong s_base = state_off + (ulong)((bi * h + hi) * n * n);
     device float* s_mat = arena + s_base;
 
-    threadgroup float tg_red[GDN_SG_NSG][32];
+    threadgroup float tg_sk[GDN_SG_NSG][32];
+    threadgroup float tg_y[GDN_SG_NSG][32];
     float ls[32];
     #pragma unroll
     for (uint j = 0u; j < 32u; ++j) {
@@ -12165,10 +12166,9 @@ kernel void gated_delta_net_sg(
             ls[j] *= a;
             s_k += ls[j] * k_ptr[is];
         }
-        if (ti > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
-        tg_red[ty][tx] = s_k;
+        tg_sk[ty][tx] = s_k;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        s_k = (tg_red[0][tx] + tg_red[1][tx]) + (tg_red[2][tx] + tg_red[3][tx]);
+        s_k = (tg_sk[0][tx] + tg_sk[1][tx]) + (tg_sk[2][tx] + tg_sk[3][tx]);
 
         const float d = (v_ptr[col] - s_k) * beta_t;
 
@@ -12179,12 +12179,11 @@ kernel void gated_delta_net_sg(
             ls[j] += k_ptr[is] * d;
             y += ls[j] * q_ptr[is];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        tg_red[ty][tx] = y;
+        tg_y[ty][tx] = y;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (ty == 0u) {
-            const float yt = (tg_red[0][tx] + tg_red[1][tx]) + (tg_red[2][tx] + tg_red[3][tx]);
+            const float yt = (tg_y[0][tx] + tg_y[1][tx]) + (tg_y[2][tx] + tg_y[3][tx]);
             arena[dst_off + qkv_step + col] = yt * scale;
         }
         if (save_ckpt) {

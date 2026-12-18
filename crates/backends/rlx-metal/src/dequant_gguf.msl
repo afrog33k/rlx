@@ -10508,7 +10508,7 @@ inline float iq4_xs_dequant_lane(
     device const uchar* blk,
     uint ib,
     uint j0,
-    threadgroup const char* lut,
+    float lut_val,
     thread float4& wl,
     thread float4& wh
 ) {
@@ -10519,20 +10519,20 @@ inline float iq4_xs_dequant_lane(
     const float dl = d * float(int(lo | (hi << 4u)) - 32);
     const uint q4 = *(device const uint*)(blk + 8u + 16u * ib + j0);
     wl = float4(
-        float(int(lut[(q4 >>  0u) & 0x0Fu])),
-        float(int(lut[(q4 >>  8u) & 0x0Fu])),
-        float(int(lut[(q4 >> 16u) & 0x0Fu])),
-        float(int(lut[(q4 >> 24u) & 0x0Fu])));
+        simd_shuffle(lut_val, ushort((q4 >>  0u) & 0x0Fu)),
+        simd_shuffle(lut_val, ushort((q4 >>  8u) & 0x0Fu)),
+        simd_shuffle(lut_val, ushort((q4 >> 16u) & 0x0Fu)),
+        simd_shuffle(lut_val, ushort((q4 >> 24u) & 0x0Fu)));
     wh = float4(
-        float(int(lut[(q4 >>  4u) & 0x0Fu])),
-        float(int(lut[(q4 >> 12u) & 0x0Fu])),
-        float(int(lut[(q4 >> 20u) & 0x0Fu])),
-        float(int(lut[(q4 >> 28u) & 0x0Fu])));
+        simd_shuffle(lut_val, ushort((q4 >>  4u) & 0x0Fu)),
+        simd_shuffle(lut_val, ushort((q4 >> 12u) & 0x0Fu)),
+        simd_shuffle(lut_val, ushort((q4 >> 20u) & 0x0Fu)),
+        simd_shuffle(lut_val, ushort((q4 >> 28u) & 0x0Fu)));
     return dl;
 }
 
 // Coalesced superblock-per-simdgroup small-M (<=64) MoE grouped IQ4_XS kernel
-// (4 simdgroups x 2 cols = 8 cols/TG, same 16-buffer ABI and tile32_at layout as *_m8_f16).
+// (4 simdgroups x 4 cols = 16 cols/TG, same 16-buffer ABI and tile32_at layout as *_m8_f16).
 kernel void iq4_xs_mm_grouped_m8_sg(
     device float* arena           [[buffer(0)]],
     constant ulong& x_off         [[buffer(1)]],
@@ -10565,21 +10565,17 @@ kernel void iq4_xs_mm_grouped_m8_sg(
     const uint len    = packed & 0xffu;
     const uint tix    = (uint)sgid * 32u + (uint)slid;
 
-    threadgroup char lut[16];
     threadgroup uint rmap[8];
-    if (tix < 16u) {
-        lut[tix] = (char)kvalues_iq4nl_lut[tix];
-    }
     if (tix < len) {
         rmap[tix] = route[sorted_at + start + tix];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint col_base = (tgid.x * 4u + (uint)sgid) * 2u;
+    const uint col_base = (tgid.x * 4u + (uint)sgid) * 4u;
     if (col_base >= n_dim || len == 0u) return;
 
     device float* dst = (device float*)((device char*)arena + dst_off);
-    const uint nr_act = min(2u, n_dim - col_base);
+    const uint nr_act = min(4u, n_dim - col_base);
     if (expert >= num_experts) {
         if (slid == 0u) {
             for (uint rr = 0u; rr < len; ++rr) {
@@ -10592,6 +10588,7 @@ kernel void iq4_xs_mm_grouped_m8_sg(
         return;
     }
 
+    const float lut_val = float(kvalues_iq4nl_lut[slid & 15u]);
     const float es = (has_scale != 0u) ? scale_buf[(scale_off / 4u) + expert] : 1.0f;
     const uint nblocks = k_dim / DQ_QK_K;
     const ulong row_bytes = (ulong)nblocks * 136u;
@@ -10603,16 +10600,16 @@ kernel void iq4_xs_mm_grouped_m8_sg(
     if (len == 1u) {
         const uint r0 = rmap[0];
         device const float* xb0 = x_base + (ulong)r0 * k_dim;
-        float sumf[2] = {0.f, 0.f};
+        float sumf[4] = {0.f, 0.f, 0.f, 0.f};
         for (uint b = 0u; b < nblocks; ++b) {
             const float4 yl = *(device const float4*)(xb0);
             const float4 yh = *(device const float4*)(xb0 + 16u);
             #pragma unroll
-            for (uint c = 0u; c < 2u; ++c) {
+            for (uint c = 0u; c < 4u; ++c) {
                 if (c >= nr_act) break;
                 device const uchar* blk = w_base + (ulong)c * row_bytes + (ulong)b * 136u;
                 float4 wl, wh;
-                const float dl = iq4_xs_dequant_lane(blk, ib, j0, lut, wl, wh);
+                const float dl = iq4_xs_dequant_lane(blk, ib, j0, lut_val, wl, wh);
                 sumf[c] += dl * (dot(wl, yl) + dot(wh, yh));
             }
             xb0 += DQ_QK_K;
@@ -10630,19 +10627,19 @@ kernel void iq4_xs_mm_grouped_m8_sg(
         const uint r1 = rmap[1];
         device const float* xb0 = x_base + (ulong)r0 * k_dim;
         device const float* xb1 = x_base + (ulong)r1 * k_dim;
-        float sum0[2] = {0.f, 0.f};
-        float sum1[2] = {0.f, 0.f};
+        float sum0[4] = {0.f, 0.f, 0.f, 0.f};
+        float sum1[4] = {0.f, 0.f, 0.f, 0.f};
         for (uint b = 0u; b < nblocks; ++b) {
             const float4 yl0 = *(device const float4*)(xb0);
             const float4 yh0 = *(device const float4*)(xb0 + 16u);
             const float4 yl1 = *(device const float4*)(xb1);
             const float4 yh1 = *(device const float4*)(xb1 + 16u);
             #pragma unroll
-            for (uint c = 0u; c < 2u; ++c) {
+            for (uint c = 0u; c < 4u; ++c) {
                 if (c >= nr_act) break;
                 device const uchar* blk = w_base + (ulong)c * row_bytes + (ulong)b * 136u;
                 float4 wl, wh;
-                const float dl = iq4_xs_dequant_lane(blk, ib, j0, lut, wl, wh);
+                const float dl = iq4_xs_dequant_lane(blk, ib, j0, lut_val, wl, wh);
                 sum0[c] += dl * (dot(wl, yl0) + dot(wh, yh0));
                 sum1[c] += dl * (dot(wl, yl1) + dot(wh, yh1));
             }
@@ -10668,7 +10665,7 @@ kernel void iq4_xs_mm_grouped_m8_sg(
         for (uint b = 0u; b < nblocks; ++b) {
             device const uchar* blk = wcol + (ulong)b * 136u;
             float4 wl, wh;
-            const float dl = iq4_xs_dequant_lane(blk, ib, j0, lut, wl, wh);
+            const float dl = iq4_xs_dequant_lane(blk, ib, j0, lut_val, wl, wh);
             wl *= dl;
             wh *= dl;
             for (uint rr = 0u; rr < len; ++rr) {

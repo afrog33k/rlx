@@ -415,10 +415,12 @@ kernel void qwen4_hc_collapse_q8_0(
     const uint hc_u = args.hc;
     if (m_u == 0u || m_u > 8u || k_u != 256u) return;
 
-    threadgroup float x_sh[8u * 256u];
-    const uint total_x = m_u * k_u;
-    for (uint idx = tpitg.x; idx < total_x; idx += 256u) {
-        x_sh[idx] = arena[args.x_off + idx];
+    threadgroup float4 x_sh4[8u * 64u];
+    threadgroup float* x_sh = (threadgroup float*)x_sh4;
+    const uint total_v4 = (m_u * k_u) >> 2u;
+    for (uint idx4 = tpitg.x; idx4 < total_v4; idx4 += 256u) {
+        const uint base = args.x_off + (idx4 << 2u);
+        x_sh4[idx4] = float4(arena[base], arena[base + 1u], arena[base + 2u], arena[base + 3u]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -437,23 +439,19 @@ kernel void qwen4_hc_collapse_q8_0(
         const ulong row = ulong(h_idx) * d_u + di;
         device const uchar* bp = w_base + row * row_bytes + ulong(blk) * 34ul;
         const float d_scale = q4m_read_f16(bp, 0u);
-        device const char* qs = (device const char*)(bp + 2u + grp * 8u);
-        float w_reg[8];
-        #pragma unroll
-        for (uint t = 0u; t < 8u; ++t) {
-            w_reg[t] = d_scale * float(qs[t]);
-        }
+        const packed_char4 q0 = *(device const packed_char4*)(bp + 2u + grp * 8u);
+        const packed_char4 q1 = *(device const packed_char4*)(bp + 6u + grp * 8u);
+        const float4 w0 = float4(float(q0.x), float(q0.y), float(q0.z), float(q0.w));
+        const float4 w1 = float4(float(q1.x), float(q1.y), float(q1.z), float(q1.w));
 
         for (uint r = 0u; r < m_u; ++r) {
             threadgroup const float* xp = x_sh + r * 256u + blk * 32u + grp * 8u;
-            float sub = 0.0f;
-            #pragma unroll
-            for (uint t = 0u; t < 8u; ++t) {
-                sub = fma(xp[t], w_reg[t], sub);
-            }
-            const float dot = simd_sum(sub);
+            const float4 x0 = *(threadgroup const float4*)(xp);
+            const float4 x1 = *(threadgroup const float4*)(xp + 4u);
+            const float sub = d_scale * (dot(x0, w0) + dot(x1, w1));
+            const float dot_v = simd_sum(sub);
             if (lane == 0u) {
-                const float sig = 1.0f / (1.0f + exp(-dot));
+                const float sig = 1.0f / (1.0f + exp(-dot_v));
                 out_acc[r] += arena[args.xn_off + (ulong(r) * hc_u + h_idx) * d_u + di] * sig;
             }
         }
