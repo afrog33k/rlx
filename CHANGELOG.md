@@ -23,6 +23,8 @@ release, rename `[Unreleased]` to the new version and add a fresh empty
 
 ## [Unreleased]
 
+- **Metal (`rlx-metal`)**: Add 6 KiB 8×8-swizzled simdgroup dense GGUF GEMM kernels (`*_mm_swz64x32_f16`) for `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, and `IQ4_XS` (`m >= 32, n >= 64`, disable with `RLX_METAL_DENSE_SWZ=0`).
+
 ## [0.2.20] — 2026-12-11
 
 ### Added

@@ -8433,6 +8433,34 @@ impl MetalExecutable {
                     // GEMM. Either reads the weight buffer, so such a weight
                     // can be shared across executables.
                     let f32_io = !*x_f16 && !*dst_f16;
+                    let swz64x32_scheme_ok = matches!(
+                        scheme,
+                        rlx_ir::QuantScheme::GgufQ4K
+                            | rlx_ir::QuantScheme::GgufQ5K
+                            | rlx_ir::QuantScheme::GgufQ6K
+                            | rlx_ir::QuantScheme::GgufIQ4XS
+                    ) && !match scheme {
+                        rlx_ir::QuantScheme::GgufQ4K => {
+                            rlx_ir::env::flag("RLX_METAL_Q4K_GEMM_DISABLE")
+                        }
+                        rlx_ir::QuantScheme::GgufQ5K => {
+                            rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE")
+                        }
+                        rlx_ir::QuantScheme::GgufQ6K => {
+                            rlx_ir::env::flag("RLX_METAL_Q6K_GEMM_DISABLE")
+                        }
+                        rlx_ir::QuantScheme::GgufIQ4XS => {
+                            rlx_ir::env::flag("RLX_METAL_IQ4XS_GEMM_DISABLE")
+                        }
+                        _ => true,
+                    };
+                    let use_dense_swz64x32_mm = use_gpu_dequant
+                        && f32_io
+                        && dense_swz64x32()
+                        && m_u >= 32
+                        && n_u >= 64
+                        && k_u.is_multiple_of(256)
+                        && swz64x32_scheme_ok;
                     let bf16_gpu = use_gpu_dequant
                         && f32_io
                         && matches!(scheme, rlx_ir::QuantScheme::GgufBF16);
@@ -8443,6 +8471,7 @@ impl MetalExecutable {
                         || use_fused_ptq1_0_mv
                         || use_fused_fp8b128_mv
                         || decode_gemv
+                        || use_dense_swz64x32_mm
                         || gguf_fused_gemm_taken(*scheme, m_u, k_u));
                     let (w_chain_buf, w_chain) = self.resolve_off(*w_q);
                     let bf16_mm = bf16_gpu
@@ -8945,6 +8974,26 @@ impl MetalExecutable {
                             *x,
                             w_chain,
                             *dst,
+                            k_u,
+                            n_u,
+                        );
+                    } else if use_dense_swz64x32_mm {
+                        let pipe = match scheme {
+                            rlx_ir::QuantScheme::GgufQ4K => &k.q4k_mm_swz64x32_f16,
+                            rlx_ir::QuantScheme::GgufQ5K => &k.q5k_mm_swz64x32_f16,
+                            rlx_ir::QuantScheme::GgufQ6K => &k.q6k_mm_swz64x32_f16,
+                            rlx_ir::QuantScheme::GgufIQ4XS => &k.iq4_xs_mm_swz64x32_f16,
+                            _ => unreachable!(),
+                        };
+                        encode_swz64x32_mm_wb(
+                            e!(),
+                            pipe,
+                            &self.arena.buffer,
+                            w_chain_buf,
+                            *x,
+                            w_chain,
+                            *dst,
+                            m_u,
                             k_u,
                             n_u,
                         );
