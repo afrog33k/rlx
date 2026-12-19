@@ -871,6 +871,128 @@ kernel void qwen4_hc_mix_q8_0_m8(
     }
 }
 
+// 4-column-per-TG Q8_0 multi-projection across m <= 8 rows (hc == 4, d == 2048).
+// Cuts norm_out arena traffic 4x with 0-ULP identical reduction order.
+// Threadgroup memory: 4 * 4 * 8 floats == 512 B. Grid: (ceil((n0 + n1) / 4), 1, 1), threads: (128, 1, 1).
+kernel void qwen4_hc_mix_q8_0_m8_tile4(
+    device float* arena                    [[buffer(0)]],
+    constant Qwen4HcCombineMixArgs& args   [[buffer(1)]],
+    device const uchar* wbuf0              [[buffer(2)]],
+    device const uchar* wbuf1              [[buffer(3)]],
+    uint3 tgpig                            [[threadgroup_position_in_grid]],
+    uint3 tpitg                            [[thread_position_in_threadgroup]],
+    ushort sgid                            [[simdgroup_index_in_threadgroup]],
+    ushort lane                            [[thread_index_in_simdgroup]]
+) {
+    const uint total_n = args.n0 + args.n1;
+    const uint j0 = tgpig.x * 4u;
+    if (j0 >= total_n || args.m == 0u || args.m > 8u) return;
+
+    device const uchar* w_rows[4];
+    ulong out_offs[4];
+    uint cols[4];
+    uint out_strides[4];
+    bool valid[4];
+
+    #pragma unroll
+    for (uint c = 0u; c < 4u; ++c) {
+        const uint j = j0 + c;
+        valid[c] = (j < total_n);
+        if (valid[c]) {
+            device const uchar* wb = wbuf0;
+            ulong w_byte_off = args.w0_byte_off;
+            ulong out_off = args.out0_off;
+            uint col = j;
+            uint out_stride = args.n0;
+            if (j >= args.n0) {
+                wb = wbuf1;
+                w_byte_off = args.w1_byte_off;
+                out_off = args.out1_off;
+                col = j - args.n0;
+                out_stride = args.n1;
+            }
+            w_rows[c] = wb + w_byte_off + ulong(col) * 8704ul;
+            out_offs[c] = out_off;
+            cols[c] = col;
+            out_strides[c] = out_stride;
+        } else {
+            w_rows[c] = nullptr;
+            out_offs[c] = 0ul;
+            cols[c] = 0u;
+            out_strides[c] = 1u;
+        }
+    }
+
+    const uint tid = tpitg.x;
+    const uint sg = uint(sgid);
+    const uint ln = uint(lane);
+    const uint grp = tid & 3u;
+    const uint blk_base = tid >> 2u;
+
+    float acc[4][8];
+    #pragma unroll
+    for (uint c = 0u; c < 4u; ++c) {
+        #pragma unroll
+        for (uint r = 0u; r < 8u; ++r) {
+            acc[c][r] = 0.0f;
+        }
+    }
+
+    for (uint step = 0u; step < 8u; ++step) {
+        const uint blk = step * 32u + blk_base;
+        const ulong blk_byte = ulong(blk) * 34ul;
+        float ds[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float4 w0[4], w1[4];
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            if (valid[c]) {
+                device const uchar* bp = w_rows[c] + blk_byte;
+                ds[c] = q4m_read_f16(bp, 0u);
+                const packed_char4 q0 = *(device const packed_char4*)(bp + 2u + grp * 8u);
+                const packed_char4 q1 = *(device const packed_char4*)(bp + 6u + grp * 8u);
+                w0[c] = float4(float(q0.x), float(q0.y), float(q0.z), float(q0.w));
+                w1[c] = float4(float(q1.x), float(q1.y), float(q1.z), float(q1.w));
+            }
+        }
+        const ulong e_off = ulong(blk) * 32ul + ulong(grp) * 8ul;
+        for (uint r = 0u; r < args.m; ++r) {
+            device const float* xp = arena + args.norm_out_off + ulong(r) * 8192ul + e_off;
+            const float4 x0 = *(device const float4*)(xp);
+            const float4 x1 = *(device const float4*)(xp + 4u);
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                if (valid[c]) {
+                    acc[c][r] = fma(ds[c], dot(x0, w0[c]) + dot(x1, w1[c]), acc[c][r]);
+                }
+            }
+        }
+    }
+
+    threadgroup float red[4][4][8];
+    #pragma unroll
+    for (uint c = 0u; c < 4u; ++c) {
+        if (valid[c]) {
+            for (uint r = 0u; r < args.m; ++r) {
+                const float s = simd_sum(acc[c][r]);
+                if (ln == 0u) {
+                    red[sg][c][r] = s;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (valid[sg] && ln < args.m) {
+        const uint j = j0 + sg;
+        float total = (red[0][sg][ln] + red[1][sg][ln]) + (red[2][sg][ln] + red[3][sg][ln]);
+        if (j < args.n0 && args.silu_scale0 != 0.0f) {
+            const float v = total * args.silu_scale0;
+            total = v / (1.0f + exp(-v));
+        }
+        arena[out_offs[sg] + ulong(ln) * out_strides[sg] + cols[sg]] = total;
+    }
+}
+
 // Fused GDN post-scan RMSNorm(scan, gamma, eps) * SiLU/Sigmoid(z), n == 128.
 // Threadgroup memory: 0 bytes (Apple8-safe, ICB-safe).
 // Grid: (ceil(rows / 4), 1, 1), threads: (128, 1, 1).

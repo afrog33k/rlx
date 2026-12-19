@@ -133,6 +133,7 @@ pub enum Qwen4MetalKernelKind {
     HcCombineRmsNormMixQ8_0,
     HcCombineRmsNormM8,
     HcMixQ8_0M8,
+    HcMixQ8_0M8Tile4,
 }
 
 impl Qwen4MetalKernelKind {
@@ -147,6 +148,7 @@ impl Qwen4MetalKernelKind {
             Self::HcCombineRmsNormMixQ8_0 => "qwen4_hc_combine_rms_norm_mix_q8_0",
             Self::HcCombineRmsNormM8 => "qwen4_hc_combine_rms_norm_m8",
             Self::HcMixQ8_0M8 => "qwen4_hc_mix_q8_0_m8",
+            Self::HcMixQ8_0M8Tile4 => "qwen4_hc_mix_q8_0_m8_tile4",
         }
     }
 
@@ -169,6 +171,8 @@ impl Qwen4MetalKernelKind {
             Self::HcCombineRmsNormM8 => 16 * 4,
             // 4 * 8 floats = 128 bytes
             Self::HcMixQ8_0M8 => 4 * QWEN4_HC_COMBINE_MAX_M * 4,
+            // 4 * 4 * 8 floats = 512 bytes
+            Self::HcMixQ8_0M8Tile4 => 4 * 4 * QWEN4_HC_COMBINE_MAX_M * 4,
         }
     }
 

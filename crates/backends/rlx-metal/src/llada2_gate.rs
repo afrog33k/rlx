@@ -3,9 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // RLX — LLaDA2 group-limited gate on Metal (raw GPU + ICB, CPU host fallback).
 
-use crate::mtl::{
-    CompileOptions, ComputePipelineDescriptor, ComputePipelineState, MTLSize,
-};
+use crate::mtl::{CompileOptions, ComputePipelineDescriptor, ComputePipelineState, MTLSize};
 use crate::op_registry::{
     MetalGpuDispatch, MetalGpuKernel, MetalIcbDispatch, MetalKernel, register_metal_gpu_kernel,
     register_metal_kernel,
@@ -28,7 +26,24 @@ struct Llada2GateParams {
     top_k: u32,
     routed_scaling: f32,
     apply_softmax: u32,
-    _pad: u32,
+    spec_budget: u32,
+}
+
+fn resolve_spec_budget(rows: u32, a: &ParsedGateAttrs) -> u32 {
+    if a.n_group != 1 || a.topk_group != 1 || a.num_experts > 256 || rows <= 1 || rows > 8 {
+        return 0;
+    }
+    let raw = match rlx_ir::env::var("RLX_MOE_SPEC_BUDGET") {
+        Some(v) => v,
+        None => return 0,
+    };
+    let Ok(b) = raw.trim().parse::<u32>() else {
+        return 0;
+    };
+    if b == 0 || b >= a.num_experts {
+        return 0;
+    }
+    b.max(a.top_k).min(a.num_experts)
 }
 
 #[derive(Clone, Copy)]
@@ -104,7 +119,7 @@ struct Llada2GateParams {
     uint top_k;
     float routed_scaling;
     uint apply_softmax;
-    uint _pad;
+    uint spec_budget;
 };
 
 kernel void llada2_group_limited_gate(
@@ -301,11 +316,220 @@ kernel void llada2_group_limited_gate(
         }
     }
 }
+
+kernel void llada2_group_limited_gate_spec(
+    device const char* sig_buf      [[buffer(0)]],
+    device const char* route_buf    [[buffer(1)]],
+    device char*       out_buf      [[buffer(2)]],
+    constant Llada2GateParams& p    [[buffer(3)]],
+    ushort sgid                     [[simdgroup_index_in_threadgroup]],
+    ushort tid                      [[thread_index_in_simdgroup]]
+) {
+    const uint rows = min(p.rows, 8u);
+    const uint num_experts = min(p.num_experts, 256u);
+    const uint top_k = min(p.top_k, 64u);
+    const uint row_idx = uint(sgid);
+
+    threadgroup float s_probs[8][256];
+    threadgroup float s_agg[256];
+    threadgroup uchar s_keep[256];
+    threadgroup uint  tg_picked[8][64];
+    threadgroup float tg_picked_sig[8][64];
+
+    const uint n_slots = (tid < num_experts) ? ((num_experts - tid + 31u) / 32u) : 0u;
+    float rv[8];
+
+    if (row_idx < rows) {
+        device const float* sig_ptr = (device const float*)(sig_buf + p.sig_off) + ulong(row_idx) * num_experts;
+        device const float* route_ptr = (device const float*)(route_buf + p.route_off) + ulong(row_idx) * num_experts;
+        if (p.apply_softmax != 0u) {
+            float lmax = as_type<float>(0xff800000u);
+            for (uint s = 0u; s < n_slots; ++s) {
+                uint e = tid + 32u * s;
+                float x = sig_ptr[e];
+                rv[s] = x;
+                lmax = max(lmax, x);
+            }
+            float gmax = simd_max(lmax);
+            float lsum = 0.0f;
+            for (uint s = 0u; s < n_slots; ++s) {
+                float ex = exp(rv[s] - gmax);
+                rv[s] = ex;
+                lsum += ex;
+            }
+            float inv_sum = 1.0f / simd_sum(lsum);
+            for (uint s = 0u; s < n_slots; ++s) {
+                uint e = tid + 32u * s;
+                float pr = rv[s] * inv_sum;
+                rv[s] = pr;
+                s_probs[row_idx][e] = pr;
+            }
+        } else {
+            for (uint s = 0u; s < n_slots; ++s) {
+                uint e = tid + 32u * s;
+                float pr = route_ptr[e];
+                rv[s] = pr;
+                s_probs[row_idx][e] = pr;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint g_t = uint(sgid) * 32u + uint(tid);
+    if (g_t < num_experts) {
+        float agg = 0.0f;
+        for (uint r = 0u; r < rows; ++r) {
+            agg += s_probs[r][g_t];
+        }
+        s_agg[g_t] = agg;
+        s_keep[g_t] = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (row_idx == 0u) {
+        // Keep row 0's unconstrained top_k exact so position 0 never drifts from AR.
+        float r0v[8];
+        for (uint s = 0u; s < n_slots; ++s) {
+            r0v[s] = s_probs[0][tid + 32u * s];
+        }
+        uint kept = 0u;
+        for (uint ki = 0u; ki < top_k; ++ki) {
+            float bv = as_type<float>(0xff800000u);
+            uint bi = 0xFFFFFFFFu;
+            for (uint s = 0u; s < n_slots; ++s) {
+                float v = r0v[s];
+                uint e = tid + 32u * s;
+                if (bi == 0xFFFFFFFFu || v > bv || (v == bv && e < bi)) {
+                    bv = v;
+                    bi = e;
+                }
+            }
+            #pragma unroll
+            for (ushort sh = 16u; sh > 0u; sh >>= 1u) {
+                float v2 = simd_shuffle_down(bv, sh);
+                uint i2 = simd_shuffle_down(bi, sh);
+                if (i2 != 0xFFFFFFFFu && (bi == 0xFFFFFFFFu || v2 > bv || (v2 == bv && i2 < bi))) {
+                    bv = v2;
+                    bi = i2;
+                }
+            }
+            uint best_i = simd_broadcast(bi, 0u);
+            if (best_i < num_experts) {
+                if (tid == 0u) {
+                    s_keep[best_i] = 1u;
+                    kept += 1u;
+                }
+                for (uint s = 0u; s < n_slots; ++s) {
+                    if (tid + 32u * s == best_i) {
+                        r0v[s] = as_type<float>(0xff800000u);
+                    }
+                }
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        uint budget = min(p.spec_budget, num_experts);
+        uint rem = (budget > top_k) ? (budget - top_k) : 0u;
+        float av[8];
+        for (uint s = 0u; s < n_slots; ++s) {
+            uint e = tid + 32u * s;
+            av[s] = (s_keep[e] == 0u) ? s_agg[e] : as_type<float>(0xff800000u);
+        }
+        for (uint bi_step = 0u; bi_step < rem; ++bi_step) {
+            float bv = as_type<float>(0xff800000u);
+            uint bi = 0xFFFFFFFFu;
+            for (uint s = 0u; s < n_slots; ++s) {
+                float v = av[s];
+                uint e = tid + 32u * s;
+                if (bi == 0xFFFFFFFFu || v > bv || (v == bv && e < bi)) {
+                    bv = v;
+                    bi = e;
+                }
+            }
+            #pragma unroll
+            for (ushort sh = 16u; sh > 0u; sh >>= 1u) {
+                float v2 = simd_shuffle_down(bv, sh);
+                uint i2 = simd_shuffle_down(bi, sh);
+                if (i2 != 0xFFFFFFFFu && (bi == 0xFFFFFFFFu || v2 > bv || (v2 == bv && i2 < bi))) {
+                    bv = v2;
+                    bi = i2;
+                }
+            }
+            uint best_i = simd_broadcast(bi, 0u);
+            if (best_i < num_experts) {
+                if (tid == 0u) {
+                    s_keep[best_i] = 1u;
+                }
+                for (uint s = 0u; s < n_slots; ++s) {
+                    if (tid + 32u * s == best_i) {
+                        av[s] = as_type<float>(0xff800000u);
+                    }
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (row_idx < rows) {
+        device const float* sig_ptr = (device const float*)(sig_buf + p.sig_off) + ulong(row_idx) * num_experts;
+        device float* out_ptr = (device float*)(out_buf + p.out_off) + ulong(row_idx) * (top_k * 2u);
+        for (uint s = 0u; s < n_slots; ++s) {
+            uint e = tid + 32u * s;
+            if (s_keep[e] == 0u) {
+                rv[s] = as_type<float>(0xff800000u);
+            }
+        }
+        for (uint ki = 0u; ki < top_k; ++ki) {
+            float bv = as_type<float>(0xff800000u);
+            uint bi = 0xFFFFFFFFu;
+            for (uint s = 0u; s < n_slots; ++s) {
+                float v = rv[s];
+                uint e = tid + 32u * s;
+                if (bi == 0xFFFFFFFFu || v > bv || (v == bv && e < bi)) {
+                    bv = v;
+                    bi = e;
+                }
+            }
+            #pragma unroll
+            for (ushort sh = 16u; sh > 0u; sh >>= 1u) {
+                float v2 = simd_shuffle_down(bv, sh);
+                uint i2 = simd_shuffle_down(bi, sh);
+                if (i2 != 0xFFFFFFFFu && (bi == 0xFFFFFFFFu || v2 > bv || (v2 == bv && i2 < bi))) {
+                    bv = v2;
+                    bi = i2;
+                }
+            }
+            float best_v = simd_broadcast(bv, 0u);
+            uint best_i = simd_broadcast(bi, 0u);
+            if (best_i < num_experts) {
+                if (tid == 0u) {
+                    tg_picked[row_idx][ki] = best_i;
+                    tg_picked_sig[row_idx][ki] = (p.apply_softmax != 0u) ? best_v : sig_ptr[best_i];
+                }
+                for (uint s = 0u; s < n_slots; ++s) {
+                    if (tid + 32u * s == best_i) {
+                        rv[s] = as_type<float>(0xff800000u);
+                    }
+                }
+            }
+        }
+        if (tid == 0u) {
+            float sum = 0.0f;
+            for (uint ki = 0u; ki < top_k; ++ki) sum += tg_picked_sig[row_idx][ki];
+            float norm = (top_k > 1u) ? (1.0f / (sum + 1e-20f)) : 1.0f;
+            for (uint ki = 0u; ki < top_k; ++ki) {
+                out_ptr[ki] = float(tg_picked[row_idx][ki]);
+                out_ptr[top_k + ki] = tg_picked_sig[row_idx][ki] * norm * p.routed_scaling;
+            }
+        }
+    }
+}
 "#;
 
 struct GatePipes {
     direct: ComputePipelineState,
     icb: ComputePipelineState,
+    spec_direct: ComputePipelineState,
+    spec_icb: ComputePipelineState,
 }
 
 static GATE_PIPES: OnceLock<Result<GatePipes, String>> = OnceLock::new();
@@ -334,7 +558,27 @@ fn gate_pipes() -> Result<&'static GatePipes, String> {
                 .device
                 .new_compute_pipeline_state(&desc)
                 .map_err(|e| format!("llada2_gate icb pipeline: {e:?}"))?;
-            Ok(GatePipes { direct, icb })
+
+            let spec_func = lib
+                .get_function("llada2_group_limited_gate_spec", None)
+                .map_err(|e| format!("llada2_gate get_function(spec): {e:?}"))?;
+            let spec_direct = dev
+                .device
+                .new_compute_pipeline_state_with_function(&spec_func)
+                .map_err(|e| format!("llada2_gate spec pipeline: {e:?}"))?;
+            let spec_desc = ComputePipelineDescriptor::new();
+            spec_desc.set_support_indirect_command_buffers(true);
+            spec_desc.set_compute_function(Some(&spec_func));
+            let spec_icb = dev
+                .device
+                .new_compute_pipeline_state(&spec_desc)
+                .map_err(|e| format!("llada2_gate spec icb pipeline: {e:?}"))?;
+            Ok(GatePipes {
+                direct,
+                icb,
+                spec_direct,
+                spec_icb,
+            })
         })
         .as_ref()
         .map_err(Clone::clone)
@@ -384,7 +628,13 @@ impl MetalGpuKernel for Llada2GateMetalGpu {
         if rows == 0 {
             return Ok(());
         }
-        let p = &gate_pipes()?.direct;
+        let spec_budget = resolve_spec_budget(rows, &a);
+        let pipes = gate_pipes()?;
+        let p = if spec_budget > 0 {
+            &pipes.spec_direct
+        } else {
+            &pipes.direct
+        };
         let (sig_buf, sig_off) = d.resolve_off(d.inputs[0].0);
         let (route_buf, route_off) = d.resolve_off(d.inputs[1].0);
         let (out_buf, out_off) = d.resolve_off(d.output.0);
@@ -399,7 +649,7 @@ impl MetalGpuKernel for Llada2GateMetalGpu {
             top_k: a.top_k,
             routed_scaling: a.routed_scaling,
             apply_softmax: u32::from(a.apply_softmax),
-            _pad: 0,
+            spec_budget,
         };
         d.encoder.set_compute_pipeline_state(p);
         d.encoder.set_buffer(0, Some(sig_buf), 0);
@@ -410,14 +660,19 @@ impl MetalGpuKernel for Llada2GateMetalGpu {
             std::mem::size_of::<Llada2GateParams>() as u64,
             &params as *const Llada2GateParams as *const _,
         );
+        let (grid_w, tg_w) = if spec_budget > 0 {
+            (1u64, 256u64)
+        } else {
+            (rows as u64, 32u64)
+        };
         d.encoder.dispatch_thread_groups(
             MTLSize {
-                width: rows as u64,
+                width: grid_w,
                 height: 1,
                 depth: 1,
             },
             MTLSize {
-                width: 32,
+                width: tg_w,
                 height: 1,
                 depth: 1,
             },
@@ -445,7 +700,13 @@ impl MetalGpuKernel for Llada2GateMetalGpu {
         if rows == 0 {
             return Ok(false);
         }
-        let p = &gate_pipes()?.icb;
+        let spec_budget = resolve_spec_budget(rows, &a);
+        let pipes = gate_pipes()?;
+        let p = if spec_budget > 0 {
+            &pipes.spec_icb
+        } else {
+            &pipes.icb
+        };
         let (sig_buf, sig_off) = d.resolve_off(d.inputs[0].0);
         let (route_buf, route_off) = d.resolve_off(d.inputs[1].0);
         let (out_buf, out_off) = d.resolve_off(d.output.0);
@@ -460,7 +721,7 @@ impl MetalGpuKernel for Llada2GateMetalGpu {
             top_k: a.top_k,
             routed_scaling: a.routed_scaling,
             apply_softmax: u32::from(a.apply_softmax),
-            _pad: 0,
+            spec_budget,
         };
         assert!(std::mem::size_of::<Llada2GateParams>() <= crate::icb::CONSTANTS_BYTES_PER_CMD);
         unsafe {
@@ -473,14 +734,19 @@ impl MetalGpuKernel for Llada2GateMetalGpu {
         d.cmd.set_kernel_buffer(2, Some(out_buf), 0);
         d.cmd
             .set_kernel_buffer(3, Some(d.constants), d.cb_off as u64);
+        let (grid_w, tg_w) = if spec_budget > 0 {
+            (1u64, 256u64)
+        } else {
+            (rows as u64, 32u64)
+        };
         d.cmd.concurrent_dispatch_threadgroups(
             MTLSize {
-                width: rows as u64,
+                width: grid_w,
                 height: 1,
                 depth: 1,
             },
             MTLSize {
-                width: 32,
+                width: tg_w,
                 height: 1,
                 depth: 1,
             },
@@ -532,7 +798,11 @@ impl MetalKernel for Llada2GateMetal {
                     *d *= inv;
                 }
             }
-            let base_attrs = if attrs.len() >= 20 { &attrs[..20] } else { attrs };
+            let base_attrs = if attrs.len() >= 20 {
+                &attrs[..20]
+            } else {
+                attrs
+            };
             return rlx_cpu::llada2_gate::execute_gate_f32(&soft, &soft, out, base_attrs);
         }
         rlx_cpu::llada2_gate::execute_gate_f32(sig, route, out, attrs)

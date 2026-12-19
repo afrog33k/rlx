@@ -98,6 +98,7 @@ pub struct IcbKernels {
     pub qwen4_hc_combine_rms_norm_mix_q8_0: ComputePipelineState,
     pub qwen4_hc_combine_rms_norm_m8: ComputePipelineState,
     pub qwen4_hc_mix_q8_0_m8: ComputePipelineState,
+    pub qwen4_hc_mix_q8_0_m8_tile4: ComputePipelineState,
     pub sdpa_verify_m8_partial_d256: ComputePipelineState,
     pub sdpa_verify_m8_combine_d256: ComputePipelineState,
 }
@@ -146,6 +147,7 @@ impl IcbKernels {
             qwen4_hc_combine_rms_norm_mix_q8_0: make("qwen4_hc_combine_rms_norm_mix_q8_0"),
             qwen4_hc_combine_rms_norm_m8: make("qwen4_hc_combine_rms_norm_m8"),
             qwen4_hc_mix_q8_0_m8: make("qwen4_hc_mix_q8_0_m8"),
+            qwen4_hc_mix_q8_0_m8_tile4: make("qwen4_hc_mix_q8_0_m8_tile4"),
             sdpa_verify_m8_partial_d256: make("sdpa_verify_m8_partial_d256"),
             sdpa_verify_m8_combine_d256: make("sdpa_verify_m8_combine_d256"),
         }
@@ -3874,14 +3876,19 @@ fn encode_thunk_into_icb(
 
                 let c1 = icb.indirect_compute_command_at_index((cmd_idx + 1) as u64);
                 c1.set_barrier();
-                c1.set_compute_pipeline_state(&k.qwen4_hc_mix_q8_0_m8);
+                let (mix_pipe, mix_grid_w) = if total_n >= 64 {
+                    (&k.qwen4_hc_mix_q8_0_m8_tile4, total_n.div_ceil(4))
+                } else {
+                    (&k.qwen4_hc_mix_q8_0_m8, total_n)
+                };
+                c1.set_compute_pipeline_state(mix_pipe);
                 c1.set_kernel_buffer(0, Some(&**arena), 0);
                 c1.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
                 c1.set_kernel_buffer(2, Some(&**w0_buf), 0);
                 c1.set_kernel_buffer(3, Some(&**w1_buf), 0);
                 c1.concurrent_dispatch_threadgroups(
                     MTLSize {
-                        width: total_n,
+                        width: mix_grid_w,
                         height: 1,
                         depth: 1,
                     },
