@@ -4038,42 +4038,25 @@ fn encode_thunk_into_icb(
                             resources.borrow_mut().push(scr);
                             return;
                         }
-                        if steel && crate::backend::encode::ops::dense_swz64x32() && *m >= 32 && *n >= 64
-                        {
-                            (
-                                kk.q8_0_mm_swz64x32_f16.icb(),
-                                MTLSize {
-                                    width: (*m as u64).div_ceil(32),
-                                    height: (*n as u64).div_ceil(64),
-                                    depth: 1,
-                                },
-                                MTLSize {
-                                    width: 128,
-                                    height: 1,
-                                    depth: 1,
-                                },
-                            )
-                        } else {
-                            (
-                                if steel {
-                                    kk.q8_0_mm_steel_f16.icb()
-                                } else if f16 {
-                                    kk.q8_0_mm_f16_sg.icb()
-                                } else {
-                                    kk.q8_0_mm_f32_sg.icb()
-                                },
-                                MTLSize {
-                                    width: (*m as u64).div_ceil(64),
-                                    height: (*n as u64).div_ceil(64),
-                                    depth: 1,
-                                },
-                                MTLSize {
-                                    width: if steel { 128 } else { 256 },
-                                    height: 1,
-                                    depth: 1,
-                                },
-                            )
-                        }
+                        (
+                            if steel {
+                                kk.q8_0_mm_steel_f16.icb()
+                            } else if f16 {
+                                kk.q8_0_mm_f16_sg.icb()
+                            } else {
+                                kk.q8_0_mm_f32_sg.icb()
+                            },
+                            MTLSize {
+                                width: (*m as u64).div_ceil(64),
+                                height: (*n as u64).div_ceil(64),
+                                depth: 1,
+                            },
+                            MTLSize {
+                                width: if steel { 128 } else { 256 },
+                                height: 1,
+                                depth: 1,
+                            },
+                        )
                     }
                     Q::GgufQ8_0 if *m <= 8 && m8_mma && *n >= 16384 => (
                         kk.q8_0_mm_f16_m8.icb(),
@@ -4266,58 +4249,33 @@ fn encode_thunk_into_icb(
                             },
                         )
                     }
-                    Q::GgufQ4K | Q::GgufQ5K | Q::GgufQ6K | Q::GgufIQ4XS => {
-                        if steel && crate::backend::encode::ops::dense_swz64x32() && *m >= 32 && *n >= 64
-                        {
-                            let pipe = match scheme {
-                                Q::GgufQ4K => kk.q4k_mm_swz64x32_f16.icb(),
-                                Q::GgufQ5K => kk.q5k_mm_swz64x32_f16.icb(),
-                                Q::GgufQ6K => kk.q6k_mm_swz64x32_f16.icb(),
-                                _ => kk.iq4_xs_mm_swz64x32_f16.icb(),
-                            };
-                            (
-                                pipe,
-                                MTLSize {
-                                    width: (*m as u64).div_ceil(32),
-                                    height: (*n as u64).div_ceil(64),
-                                    depth: 1,
-                                },
-                                MTLSize {
-                                    width: 128,
-                                    height: 1,
-                                    depth: 1,
-                                },
-                            )
+                    Q::GgufQ4K | Q::GgufQ5K | Q::GgufQ6K | Q::GgufIQ4XS => (
+                        if steel {
+                            match scheme {
+                                Q::GgufQ4K => kk.q4k_mm_steel_f16.icb(),
+                                Q::GgufQ5K => kk.q5k_mm_steel_f16.icb(),
+                                Q::GgufQ6K => kk.q6k_mm_steel_f16.icb(),
+                                _ => kk.iq4_xs_mm_steel_f16.icb(),
+                            }
                         } else {
-                            (
-                                if steel {
-                                    match scheme {
-                                        Q::GgufQ4K => kk.q4k_mm_steel_f16.icb(),
-                                        Q::GgufQ5K => kk.q5k_mm_steel_f16.icb(),
-                                        Q::GgufQ6K => kk.q6k_mm_steel_f16.icb(),
-                                        _ => kk.iq4_xs_mm_steel_f16.icb(),
-                                    }
-                                } else {
-                                    match scheme {
-                                        Q::GgufQ4K => kk.q4k_mm_f32_sg.icb(),
-                                        Q::GgufQ5K => kk.q5k_mm_f32_sg.icb(),
-                                        Q::GgufQ6K => kk.q6k_mm_f32_sg.icb(),
-                                        _ => kk.iq4_xs_mm_f32_sg.icb(),
-                                    }
-                                },
-                                MTLSize {
-                                    width: (*m as u64).div_ceil(64),
-                                    height: (*n as u64).div_ceil(64),
-                                    depth: 1,
-                                },
-                                MTLSize {
-                                    width: if steel { 128 } else { 256 },
-                                    height: 1,
-                                    depth: 1,
-                                },
-                            )
-                        }
-                    }
+                            match scheme {
+                                Q::GgufQ4K => kk.q4k_mm_f32_sg.icb(),
+                                Q::GgufQ5K => kk.q5k_mm_f32_sg.icb(),
+                                Q::GgufQ6K => kk.q6k_mm_f32_sg.icb(),
+                                _ => kk.iq4_xs_mm_f32_sg.icb(),
+                            }
+                        },
+                        MTLSize {
+                            width: (*m as u64).div_ceil(64),
+                            height: (*n as u64).div_ceil(64),
+                            depth: 1,
+                        },
+                        MTLSize {
+                            width: if steel { 128 } else { 256 },
+                            height: 1,
+                            depth: 1,
+                        },
+                    ),
                     Q::GgufBF16 => (
                         kk.bf16_mm_f32_sg.icb(),
                         MTLSize {
