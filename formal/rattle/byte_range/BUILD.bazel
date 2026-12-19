@@ -1,0 +1,6 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "rlx_byte_range",
+    deps = ["@rattle//library/std"],
+)

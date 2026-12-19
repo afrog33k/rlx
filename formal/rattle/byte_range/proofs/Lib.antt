@@ -1,0 +1,19 @@
+from Prim.Native.Nat use zero, suc
+from RattleGenerated.Prelude use ℕ, ⊤, ⊥, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌, ◌×◌
+from std.Path use refl, sym
+from specs.Lib use fits_u64, overlaps_spec, is_byte_at
+
+pub lemma overlaps_sym :
+    (off1 len1 off2 len2 : ℕ) →
+    overlaps_spec off1 len1 off2 len2 →
+    overlaps_spec off2 len2 off1 len1
+overlaps_sym _ _ _ _ (l1 , l2 , c1 , c2) = (l2 , l1 , c2 , c1)
+
+pub lemma zero_len_not_pos : (0 < 0) → ⊥
+zero_len_not_pos ()
+
+pub lemma zero_left_no_overlap :
+    (off1 off2 len2 : ℕ) →
+    overlaps_spec off1 0 off2 len2 →
+    ⊥
+zero_left_no_overlap _ _ _ (l1 , _ , _ , _) = zero_len_not_pos l1

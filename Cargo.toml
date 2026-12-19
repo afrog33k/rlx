@@ -310,6 +310,7 @@ rlxsl = { path = "crates/tooling/rlxsl", version = "0.2.20" }
 
 [workspace.lints.rust]
 unused = { level = "warn" }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
