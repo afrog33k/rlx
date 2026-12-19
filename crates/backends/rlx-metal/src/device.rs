@@ -142,6 +142,62 @@ pub fn drain_command_queue() {
 #[cfg(not(all(target_vendor = "apple", not(target_os = "watchos"))))]
 pub fn drain_command_queue() {}
 
+#[cfg(all(target_vendor = "apple", not(target_os = "watchos")))]
+static KEEPWARM_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+#[cfg(all(target_vendor = "apple", not(target_os = "watchos")))]
+static LAST_QUEUE_ACTIVITY_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(all(target_vendor = "apple", not(target_os = "watchos")))]
+static KEEPWARM_STARTED: OnceLock<()> = OnceLock::new();
+
+/// Record Metal command queue activity and, when `RLX_METAL_KEEPWARM_MS` > 0,
+/// launch the background idle keep-warm ping once.
+#[cfg(all(target_vendor = "apple", not(target_os = "watchos")))]
+pub(crate) fn touch_queue_activity() {
+    use std::sync::atomic::Ordering;
+    let epoch = KEEPWARM_EPOCH.get_or_init(std::time::Instant::now);
+    let now_ms = epoch.elapsed().as_millis() as u64;
+    LAST_QUEUE_ACTIVITY_MS.store(now_ms, Ordering::Relaxed);
+    KEEPWARM_STARTED.get_or_init(|| {
+        let interval_ms = rlx_ir::env::var("RLX_METAL_KEEPWARM_MS")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        if interval_ms == 0 {
+            return;
+        }
+        let step_ms = interval_ms.clamp(25, 5000);
+        let _ = std::thread::Builder::new()
+            .name("rlx-metal-keepwarm".to_string())
+            .spawn(move || {
+                let Some(dev) = metal_device() else {
+                    return;
+                };
+                let src = dev.alloc_shared(4);
+                let dst = dev.alloc_shared(4);
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(step_ms));
+                    let elapsed = epoch.elapsed().as_millis() as u64;
+                    let last = LAST_QUEUE_ACTIVITY_MS.load(Ordering::Relaxed);
+                    if elapsed.saturating_sub(last) >= step_ms {
+                        crate::mtl::autoreleasepool(|| {
+                            let cb = dev.queue.new_command_buffer();
+                            let blit = cb.new_blit_command_encoder();
+                            blit.copy_from_buffer(&src, 0, &dst, 0, 4);
+                            blit.end_encoding();
+                            cb.commit();
+                            cb.wait_until_completed();
+                        });
+                        let done_ms = epoch.elapsed().as_millis() as u64;
+                        LAST_QUEUE_ACTIVITY_MS.store(done_ms, Ordering::Relaxed);
+                    }
+                }
+            });
+    });
+}
+
+#[cfg(not(all(target_vendor = "apple", not(target_os = "watchos"))))]
+pub(crate) fn touch_queue_activity() {}
+
 /// True if a Metal device is available on this system.
 pub fn has_metal_device() -> bool {
     metal_device().is_some()

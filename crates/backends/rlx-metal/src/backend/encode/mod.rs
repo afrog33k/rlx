@@ -662,6 +662,7 @@ impl MetalExecutable {
                 eprintln!("[metal-trace-sync] thunks={trace_thunks} at_thunk=? name=deferred_host");
             }
             cmd_buf.commit();
+        crate::device::touch_queue_activity();
             cmd_buf.wait_until_completed();
             let arena_ptr = self.arena.buffer.contents() as *mut u8;
             for op in deferred.drain(..) {
@@ -1436,6 +1437,7 @@ impl MetalExecutable {
                 }
                 trace_sync!(Some($at));
                 cmd_buf.commit();
+        crate::device::touch_queue_activity();
                 cmd_buf.wait_until_completed();
                 check_cmd_buf_status(&cmd_buf, "sync_gpu");
                 cmd_buf = dev.queue.new_command_buffer().to_owned();
@@ -1769,6 +1771,7 @@ impl MetalExecutable {
                     end_msl!();
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
+        crate::device::touch_queue_activity();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     rlx_cpu::thunk::exec_cast_generic(
@@ -1789,6 +1792,7 @@ impl MetalExecutable {
                     end_msl!();
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
+        crate::device::touch_queue_activity();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     let s = unsafe {
@@ -2467,6 +2471,7 @@ impl MetalExecutable {
                         }
                         trace_sync!(Some(idx));
                         cmd_buf.commit();
+        crate::device::touch_queue_activity();
                         cmd_buf.wait_until_completed();
                         cmd_buf = dev.queue.new_command_buffer().to_owned();
                         crate::mps_gelu::encode_gelu_approx_out(
@@ -2516,6 +2521,7 @@ impl MetalExecutable {
                         }
                         trace_sync!(Some(idx));
                         cmd_buf.commit();
+        crate::device::touch_queue_activity();
                         cmd_buf.wait_until_completed();
                         cmd_buf = dev.queue.new_command_buffer().to_owned();
                         crate::mps_gelu::encode_gelu_approx_out(
@@ -4198,6 +4204,7 @@ impl MetalExecutable {
                         end_msl!();
                         trace_sync!(Some(idx));
                         cmd_buf.commit();
+        crate::device::touch_queue_activity();
                         cmd_buf.wait_until_completed();
                         cmd_buf = dev.queue.new_command_buffer().to_owned();
                         let bhsd = *bhsd != 0;
@@ -5721,6 +5728,7 @@ impl MetalExecutable {
                         end_msl!();
                         trace_sync!(Some(idx));
                         cmd_buf.commit();
+        crate::device::touch_queue_activity();
                         cmd_buf.wait_until_completed();
                         let arena_ptr = self.arena.buffer.contents() as *mut u8;
                         let elem = match dt {
@@ -6506,6 +6514,7 @@ impl MetalExecutable {
                             end_msl!();
                             trace_sync!(Some(idx));
                             cmd_buf.commit();
+        crate::device::touch_queue_activity();
                             cmd_buf.wait_until_completed();
                             cmd_buf = dev.queue.new_command_buffer().to_owned();
                             let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -6546,6 +6555,7 @@ impl MetalExecutable {
                         end_msl!();
                         trace_sync!(Some(idx));
                         cmd_buf.commit();
+        crate::device::touch_queue_activity();
                         cmd_buf.wait_until_completed();
 
                         let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -6621,6 +6631,7 @@ impl MetalExecutable {
                     end_msl!();
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
+        crate::device::touch_queue_activity();
                     cmd_buf.wait_until_completed();
 
                     let arena_ptr = self.arena.buffer.contents() as *const u8;
@@ -6678,6 +6689,7 @@ impl MetalExecutable {
                     end_msl!();
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
+        crate::device::touch_queue_activity();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -6775,6 +6787,7 @@ impl MetalExecutable {
                     end_msl!();
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
+        crate::device::touch_queue_activity();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -6842,6 +6855,7 @@ impl MetalExecutable {
                     end_msl!();
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
+        crate::device::touch_queue_activity();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -6895,6 +6909,7 @@ impl MetalExecutable {
                     end_msl!();
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
+        crate::device::touch_queue_activity();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -6957,6 +6972,7 @@ impl MetalExecutable {
                     end_msl!();
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
+        crate::device::touch_queue_activity();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -7025,6 +7041,7 @@ impl MetalExecutable {
                         end_msl!();
                         trace_sync!(Some(idx));
                         cmd_buf.commit();
+        crate::device::touch_queue_activity();
                         cmd_buf.wait_until_completed();
                         let arena_ptr = self.arena.buffer.contents() as *mut u8;
                         unsafe {
@@ -7081,6 +7098,7 @@ impl MetalExecutable {
                     end_msl!();
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
+        crate::device::touch_queue_activity();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -7163,6 +7181,7 @@ impl MetalExecutable {
                     end_msl!();
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
+        crate::device::touch_queue_activity();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -7174,6 +7193,7 @@ impl MetalExecutable {
                     end_msl!();
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
+        crate::device::touch_queue_activity();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -7221,6 +7241,7 @@ impl MetalExecutable {
                     end_msl!();
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
+        crate::device::touch_queue_activity();
                     cmd_buf.wait_until_completed();
                     check_cmd_buf_status(&cmd_buf, "CpuIndexing (scatter/gather host read)");
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
@@ -7242,6 +7263,7 @@ impl MetalExecutable {
                     end_msl!();
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
+        crate::device::touch_queue_activity();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -7272,6 +7294,7 @@ impl MetalExecutable {
                     end_msl!();
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
+        crate::device::touch_queue_activity();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -7359,6 +7382,7 @@ impl MetalExecutable {
                             end_msl!();
                             trace_sync!(Some(idx));
                             cmd_buf.commit();
+        crate::device::touch_queue_activity();
                             cmd_buf.wait_until_completed();
                             let arena_ptr = self.arena.buffer.contents() as *mut u8;
                             unsafe {
@@ -7426,6 +7450,7 @@ impl MetalExecutable {
                             end_msl!();
                             trace_sync!(Some(idx));
                             cmd_buf.commit();
+        crate::device::touch_queue_activity();
                             cmd_buf.wait_until_completed();
                             let arena_ptr = self.arena.buffer.contents() as *mut u8;
                             unsafe {
@@ -7466,6 +7491,7 @@ impl MetalExecutable {
                     end_msl!();
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
+        crate::device::touch_queue_activity();
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -11562,6 +11588,7 @@ impl MetalExecutable {
             None
         };
         cmd_buf.commit();
+        crate::device::touch_queue_activity();
         let t_commit_done = if trace {
             Some(std::time::Instant::now())
         } else {
