@@ -11102,29 +11102,7 @@ pub(crate) fn encode_qwen4_hc_combine_rms_norm_mix(
             },
         );
 
-        if total_n >= 64 {
-            enc.set_compute_pipeline_state(&k.qwen4_hc_mix_q8_0_m8_tile4);
-            enc.set_buffer(0, Some(arena), 0);
-            enc.set_bytes(
-                1,
-                std::mem::size_of::<crate::qwen4_prep::Qwen4HcCombineMixArgs>() as u64,
-                args as *const _ as *const _,
-            );
-            enc.set_buffer(2, Some(wbuf0), 0);
-            enc.set_buffer(3, Some(wbuf1), 0);
-            enc.dispatch_thread_groups(
-                crate::mtl::MTLSize {
-                    width: total_n.div_ceil(4),
-                    height: 1,
-                    depth: 1,
-                },
-                crate::mtl::MTLSize {
-                    width: 128,
-                    height: 1,
-                    depth: 1,
-                },
-            );
-        } else if total_n > 0 {
+        if total_n > 0 {
             enc.set_compute_pipeline_state(&k.qwen4_hc_mix_q8_0_m8);
             enc.set_buffer(0, Some(arena), 0);
             enc.set_bytes(
