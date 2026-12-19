@@ -352,6 +352,45 @@ impl Arena {
         }
     }
 
+    /// Copy `n` elements from `src` in `src_arena` (starting at element
+    /// `src_elem`) into `dst` in `self` (starting at `dst_elem`), bounded by both
+    /// node element counts and scaled by the element dtype width.
+    pub fn copy_node_f32_range_from(
+        &self,
+        dst: NodeId,
+        dst_elem: usize,
+        src_arena: &Arena,
+        src: NodeId,
+        src_elem: usize,
+        n: usize,
+    ) {
+        let dst_cap = *self.element_counts.get(&dst).unwrap_or(&0);
+        let src_cap = *src_arena.element_counts.get(&src).unwrap_or(&0);
+        if n == 0
+            || dst_elem.checked_add(n).is_none_or(|e| e > dst_cap)
+            || src_elem.checked_add(n).is_none_or(|e| e > src_cap)
+        {
+            return;
+        }
+        let elem_bytes = self.dtype(dst).size_bytes().max(1);
+        debug_assert_eq!(
+            self.dtype(dst),
+            src_arena.dtype(src),
+            "copy_node_f32_range_from: src/dst dtype mismatch"
+        );
+        let dst_off = self.byte_offset(dst);
+        let src_off = src_arena.byte_offset(src);
+        unsafe {
+            let src_base = src_arena.buffer.contents() as *const u8;
+            let dst_base = self.buffer.contents() as *mut u8;
+            let src_p = src_base.add(src_off + src_elem * elem_bytes);
+            let dst_p = dst_base.add(dst_off + dst_elem * elem_bytes);
+            if !std::ptr::eq(src_p, dst_p) {
+                std::ptr::copy(src_p, dst_p, n * elem_bytes);
+            }
+        }
+    }
+
     /// Copy the first `elems` floats from `src` into `dst` (KV prefix after active-extent).
     pub fn copy_node_f32_prefix(&self, dst: NodeId, src: NodeId, elems: usize) {
         if elems == 0 {

@@ -614,9 +614,8 @@ impl MetalExecutable {
                 SrcKind::Weight => self.weight_buffer.as_ref().expect("wb").contents() as *const u8,
                 SrcKind::Arena => self.arena.buffer.contents() as *const u8,
             };
-            let src_slice = unsafe {
-                std::slice::from_raw_parts(base_ptr.add(src_raw) as *const u32, elems)
-            };
+            let src_slice =
+                unsafe { std::slice::from_raw_parts(base_ptr.add(src_raw) as *const u32, elems) };
             let values_ok = if use_f16_mma {
                 src_slice.iter().all(|&bits| {
                     if (bits & 0xFFFF) != 0 {
@@ -670,9 +669,8 @@ impl MetalExecutable {
                 SrcKind::Weight => self.weight_buffer.as_ref().expect("wb").contents() as *const u8,
                 SrcKind::Arena => self.arena.buffer.contents() as *const u8,
             };
-            let src = unsafe {
-                std::slice::from_raw_parts(base_ptr.add(src_raw) as *const u32, elems)
-            };
+            let src =
+                unsafe { std::slice::from_raw_parts(base_ptr.add(src_raw) as *const u32, elems) };
             let dst = unsafe {
                 std::slice::from_raw_parts_mut(dst_base.add(shadow_off) as *mut u16, elems)
             };
@@ -689,8 +687,9 @@ impl MetalExecutable {
 
         self.bf16_shadow_originals.clear();
         for (ti, orig_b, shadow_off) in matches {
-            if let crate::thunk::Thunk::Sgemm { b, b_f16, b_bf16, .. } =
-                &mut self.schedule.thunks[ti]
+            if let crate::thunk::Thunk::Sgemm {
+                b, b_f16, b_bf16, ..
+            } = &mut self.schedule.thunks[ti]
             {
                 *b = crate::thunk::BF16_SHADOW_TAG | shadow_off;
                 if use_f16_mma {
@@ -1384,6 +1383,65 @@ impl MetalExecutable {
         true
     }
 
+    /// Pre-allocate and zero-bind a resident GPU input handle in unified memory.
+    pub fn prepare_resident_gpu_handle(&mut self, name: &str) -> bool {
+        self.bind_gpu_handle_zeroed(name)
+    }
+
+    /// Copy slices of `src`'s outputs directly into resident GPU input handles
+    /// of `self` in unified memory. Each item is `(dst_name, dst_elem, src_out_idx, src_elem, elem_len)`.
+    pub fn copy_outputs_to_handles_from(
+        &mut self,
+        src: &Self,
+        items: &[(&str, usize, usize, usize, usize)],
+    ) -> bool {
+        let mut plan: Vec<(NodeId, usize, NodeId, usize, usize, &str)> =
+            Vec::with_capacity(items.len());
+        for &(dst_name, dst_elem, src_out_idx, src_elem, elem_len) in items {
+            let Some(&dst_id) = self.input_ids.get(dst_name) else {
+                return false;
+            };
+            let Some(&src_id) = src.graph.outputs.get(src_out_idx) else {
+                return false;
+            };
+            if !self.arena.has_buffer(dst_id) || !src.arena.has_buffer(src_id) {
+                return false;
+            }
+            if elem_len > 0 {
+                if self.arena.dtype(dst_id) != src.arena.dtype(src_id) {
+                    return false;
+                }
+                let src_cap = *src.arena.element_counts.get(&src_id).unwrap_or(&0);
+                let dst_cap = *self.arena.element_counts.get(&dst_id).unwrap_or(&0);
+                if src_elem
+                    .checked_add(elem_len)
+                    .is_none_or(|e| e > src_cap)
+                    || dst_elem
+                        .checked_add(elem_len)
+                        .is_none_or(|e| e > dst_cap)
+                {
+                    return false;
+                }
+            }
+            plan.push((dst_id, dst_elem, src_id, src_elem, elem_len, dst_name));
+        }
+        for (dst_id, dst_elem, src_id, src_elem, elem_len, dst_name) in plan {
+            if elem_len > 0 {
+                self.arena.copy_node_f32_range_from(
+                    dst_id,
+                    dst_elem,
+                    &src.arena,
+                    src_id,
+                    src_elem,
+                    elem_len,
+                );
+            }
+            self.gpu_handle_resident.insert(dst_name.to_string());
+            self.gpu_handles.insert(dst_name.to_string(), Vec::new());
+        }
+        true
+    }
+
     /// Share `other`'s external weight buffer instead of allocating + uploading
     /// our own — one GPU copy of the (large, read-only) packed weights backs
     /// both executables. Only valid when the weight-slot layout matches EXACTLY
@@ -1691,13 +1749,7 @@ impl MetalExecutable {
     }
 
     /// Immediate contiguous range feed (`src_row..+rows` -> `dst_row..+rows`).
-    pub fn feed_kv_range(
-        &mut self,
-        src_row: usize,
-        dst_row: usize,
-        rows: usize,
-        row_elems: usize,
-    ) {
+    pub fn feed_kv_range(&mut self, src_row: usize, dst_row: usize, rows: usize, row_elems: usize) {
         self.sync_pending_copies();
         if rows == 0 || row_elems == 0 {
             return;
@@ -1859,7 +1911,8 @@ impl MetalExecutable {
         if dst_elem + elems > dst_cap || src_elem + elems > src_cap {
             return false;
         }
-        self.pending_copies.push((in_id, dst_elem, out_id, src_elem, elems));
+        self.pending_copies
+            .push((in_id, dst_elem, out_id, src_elem, elems));
         mark_handle_resident(
             &mut self.gpu_handles,
             &mut self.gpu_handle_resident,
@@ -1910,7 +1963,11 @@ impl MetalExecutable {
             self.arena
                 .copy_node_f32_range(in_id, dst_elem, out_id, src_elem, elems);
         }
-        mark_handle_resident(&mut self.gpu_handles, &mut self.gpu_handle_resident, handle_name);
+        mark_handle_resident(
+            &mut self.gpu_handles,
+            &mut self.gpu_handle_resident,
+            handle_name,
+        );
         true
     }
 
@@ -1954,7 +2011,11 @@ impl MetalExecutable {
                     std::ptr::copy(src_p, dst, elems);
                 }
             }
-            mark_handle_resident(&mut self.gpu_handles, &mut self.gpu_handle_resident, handle_name);
+            mark_handle_resident(
+                &mut self.gpu_handles,
+                &mut self.gpu_handle_resident,
+                handle_name,
+            );
             return true;
         }
         if !self.arena.has_buffer(id) {
@@ -1972,7 +2033,11 @@ impl MetalExecutable {
                 std::ptr::copy(src_p, dst, elems);
             }
         }
-        mark_handle_resident(&mut self.gpu_handles, &mut self.gpu_handle_resident, handle_name);
+        mark_handle_resident(
+            &mut self.gpu_handles,
+            &mut self.gpu_handle_resident,
+            handle_name,
+        );
         true
     }
 
@@ -2012,13 +2077,16 @@ impl MetalExecutable {
         let need = (total_items * 24) as u64;
         let desc = match self.copy_desc.take() {
             Some(b) if b.length() >= need => b,
-            _ => dev
-                .device
-                .new_buffer(need.max(24 * 256), crate::mtl::MTLResourceOptions::StorageModeShared),
+            _ => dev.device.new_buffer(
+                need.max(24 * 256),
+                crate::mtl::MTLResourceOptions::StorageModeShared,
+            ),
         };
         unsafe {
             let base = desc.contents() as *mut u8;
-            for (i, &(dst, src, elems)) in local_copies.iter().chain(shared_copies.iter()).enumerate() {
+            for (i, &(dst, src, elems)) in
+                local_copies.iter().chain(shared_copies.iter()).enumerate()
+            {
                 let at = base.add(i * 24);
                 std::ptr::write_unaligned(at as *mut u64, dst);
                 std::ptr::write_unaligned(at.add(8) as *mut u64, src);
@@ -2036,8 +2104,16 @@ impl MetalExecutable {
             enc.set_buffer(1, Some(&desc), 0);
             enc.set_bytes(2, 4, &count as *const u32 as *const std::ffi::c_void);
             enc.dispatch_thread_groups(
-                crate::mtl::MTLSize { width: local_copies.len() as u64, height: 1, depth: 1 },
-                crate::mtl::MTLSize { width: 256, height: 1, depth: 1 },
+                crate::mtl::MTLSize {
+                    width: local_copies.len() as u64,
+                    height: 1,
+                    depth: 1,
+                },
+                crate::mtl::MTLSize {
+                    width: 256,
+                    height: 1,
+                    depth: 1,
+                },
             );
         }
         if !shared_copies.is_empty() {
@@ -2053,8 +2129,16 @@ impl MetalExecutable {
             enc.set_buffer(2, Some(&desc), desc_off);
             enc.set_bytes(3, 4, &count as *const u32 as *const std::ffi::c_void);
             enc.dispatch_thread_groups(
-                crate::mtl::MTLSize { width: shared_copies.len() as u64, height: 1, depth: 1 },
-                crate::mtl::MTLSize { width: 256, height: 1, depth: 1 },
+                crate::mtl::MTLSize {
+                    width: shared_copies.len() as u64,
+                    height: 1,
+                    depth: 1,
+                },
+                crate::mtl::MTLSize {
+                    width: 256,
+                    height: 1,
+                    depth: 1,
+                },
             );
         }
         enc.end_encoding();

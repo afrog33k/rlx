@@ -6637,6 +6637,35 @@ pub fn prefill_mps_min_n() -> usize {
         .unwrap_or(512)
 }
 
+/// Shared eligibility predicate for `MPSMatrixMultiplication` F16 prefill matmul
+/// (used by both the direct encoder and ICB segment splitter).
+pub(crate) fn dequant_prefers_prefill_mps(
+    m: usize,
+    k: usize,
+    n: usize,
+    scheme: rlx_ir::QuantScheme,
+    x_f16: bool,
+    dst_f16: bool,
+) -> bool {
+    !crate::runtime_config().dequant_gpu_disable
+        && !x_f16
+        && !dst_f16
+        && m >= 64
+        && n >= prefill_mps_min_n()
+        && (m as u64) * (k as u64) * (n as u64) >= prefill_mps_min_macs()
+        && m * k <= crate::kernels::Kernels::MPS_F16_X_BYTES / 2
+        && crate::mps_blas::mps_supports_matmul()
+        && rlx_ir::env::var("RLX_METAL_PREFILL_MPS_F16").as_deref() != Some("0")
+        && match scheme {
+            rlx_ir::QuantScheme::GgufQ8_0 => k.is_multiple_of(32),
+            rlx_ir::QuantScheme::GgufQ4K
+            | rlx_ir::QuantScheme::GgufQ5K
+            | rlx_ir::QuantScheme::GgufQ6K
+            | rlx_ir::QuantScheme::GgufIQ4XS => k.is_multiple_of(256),
+            _ => false,
+        }
+}
+
 /// [`encode_q8_0_mm_steel_f16_wb`] for an NVFP4 weight.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_nvfp4_mm_steel_f16_wb(
@@ -10682,6 +10711,38 @@ struct GdnChunk32Args {
     use_carry: u32,
 }
 
+/// Shared eligibility predicate for chunk-32 WY-parallel GDN prefill.
+pub(crate) fn gdn_prefers_chunk32(
+    batch: u32,
+    seq: u32,
+    heads: u32,
+    state_size: u32,
+    gate_per_channel: bool,
+    save_checkpoints: bool,
+) -> bool {
+    if !(state_size == 128
+        && seq >= 32
+        && !gate_per_channel
+        && !save_checkpoints
+        && !rlx_ir::env::flag("RLX_METAL_GDN_SG_DISABLE")
+        && !rlx_ir::env::flag("RLX_METAL_GDN_CHUNK_DISABLE")
+        && batch > 0
+        && heads > 0)
+    {
+        return false;
+    }
+    let num_chunks = seq.div_ceil(32) as usize;
+    let bh = (batch as usize) * (heads as usize);
+    let align64_f32 = |n: usize| -> usize { n.div_ceil(64) * 64 };
+    let w_scr_off = 0usize;
+    let u_scr_off = w_scr_off + align64_f32(bh * seq as usize * 128);
+    let m_scr_off = u_scr_off + align64_f32(bh * seq as usize * 128);
+    let g_scr_off = m_scr_off + align64_f32(bh * num_chunks * 1024);
+    let total_bytes = (g_scr_off + align64_f32(bh * seq as usize)) * 4;
+    total_bytes <= crate::kernels::Kernels::GDN_CHUNK_SCRATCH_BYTES
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_gated_delta_net(
     enc: &crate::mtl::ComputeCommandEncoderRef,
     k: &crate::kernels::Kernels,
@@ -10703,14 +10764,8 @@ pub(crate) fn encode_gated_delta_net(
 ) {
     // ulong float indices — Fara arenas put GDN scratch past 16 GiB.
     let f32_idx = |byte_off: usize| -> u64 { (byte_off / 4) as u64 };
-    if state_size == 128
-        && seq >= 32
-        && !gate_per_channel
-        && !save_checkpoints
-        && !rlx_ir::env::flag("RLX_METAL_GDN_SG_DISABLE")
-        && !rlx_ir::env::flag("RLX_METAL_GDN_CHUNK_DISABLE")
-        && batch > 0
-        && heads > 0
+    if gdn_prefers_chunk32(batch, seq, heads, state_size, gate_per_channel, save_checkpoints)
+        && let Ok(scr) = k.gdn_chunk_scratch()
     {
         let num_chunks = seq.div_ceil(32) as usize;
         let bh = (batch as usize) * (heads as usize);
@@ -10719,11 +10774,7 @@ pub(crate) fn encode_gated_delta_net(
         let u_scr_off = w_scr_off + align64_f32(bh * seq as usize * 128);
         let m_scr_off = u_scr_off + align64_f32(bh * seq as usize * 128);
         let g_scr_off = m_scr_off + align64_f32(bh * num_chunks * 1024);
-        let total_bytes = (g_scr_off + align64_f32(bh * seq as usize)) * 4;
-        if total_bytes <= crate::kernels::Kernels::GDN_CHUNK_SCRATCH_BYTES
-            && let Ok(scr) = k.gdn_chunk_scratch()
-        {
-            let args = GdnChunk32Args {
+        let args = GdnChunk32Args {
                 q_off: f32_idx(q),
                 k_off: f32_idx(k_off),
                 v_off: f32_idx(v),
@@ -10775,7 +10826,6 @@ pub(crate) fn encode_gated_delta_net(
                 },
             );
             return;
-        }
     }
     // Simdgroup GDN (n==128) is the default: the column-private kernel launches
     // only b*h threads (~48 for Qwen3.6-27B) and left ~99% of the GPU idle —
@@ -10854,7 +10904,7 @@ pub(crate) fn encode_qwen4_gdn_lazy_fused3(
         std::mem::size_of::<crate::qwen4_prep::Qwen4GdnFused3Args>() as u64,
         args as *const _ as *const _,
     );
-    let tiles_per_head = if args.seq <= 4 { 2u64 } else { 1u64 };
+    let tiles_per_head = if args.seq <= 8 { 2u64 } else { 1u64 };
     enc.dispatch_thread_groups(
         crate::mtl::MTLSize {
             width: args.nv as u64 * tiles_per_head,

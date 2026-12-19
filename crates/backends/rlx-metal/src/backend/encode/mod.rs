@@ -8890,24 +8890,14 @@ impl MetalExecutable {
                         && k_u.is_multiple_of(32)
                         && !rlx_ir::env::flag("RLX_METAL_Q8_NARROW_DISABLE");
                     let use_nvfp4_mm_steel = use_nvfp4_mm_sg && steel;
-                    let use_prefill_mps_f16 = use_gpu_dequant
-                        && !*x_f16
-                        && !*dst_f16
-                        && m_u >= 64
-                        && n_u >= crate::backend::encode::ops::prefill_mps_min_n()
-                        && (m_u as u64) * (k_u as u64) * (n_u as u64)
-                            >= crate::backend::encode::ops::prefill_mps_min_macs()
-                        && m_u * k_u <= crate::kernels::Kernels::MPS_F16_X_BYTES / 2
-                        && crate::mps_blas::mps_supports_matmul()
-                        && rlx_ir::env::var("RLX_METAL_PREFILL_MPS_F16").as_deref() != Some("0")
-                        && match scheme {
-                            rlx_ir::QuantScheme::GgufQ8_0 => k_u.is_multiple_of(32),
-                            rlx_ir::QuantScheme::GgufQ4K
-                            | rlx_ir::QuantScheme::GgufQ5K
-                            | rlx_ir::QuantScheme::GgufQ6K
-                            | rlx_ir::QuantScheme::GgufIQ4XS => k_u.is_multiple_of(256),
-                            _ => false,
-                        };
+                    let use_prefill_mps_f16 = crate::backend::encode::ops::dequant_prefers_prefill_mps(
+                        m_u,
+                        k_u,
+                        n_u,
+                        *scheme,
+                        *x_f16,
+                        *dst_f16,
+                    );
                     let use_fused_q5k_mm_xs = use_gpu_dequant
                         && m_u > 1
                         && m_u <= q4k_gemm_max_m
