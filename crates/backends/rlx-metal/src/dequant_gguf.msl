@@ -10383,7 +10383,7 @@ kernel void KNAME( \
 ) { \
     if (m_dim == 0u || n_dim == 0u) return; \
     threadgroup half  Ah[8u * 136u]; \
-    threadgroup half  Bh[4u * 32u * 16u]; \
+    threadgroup half  Bh[4u * 8u * 40u]; \
     threadgroup float Cs[4u * 64u]; \
     const uint col0 = tgid.x * 8u; \
     const uint tix  = (uint)sgid * 32u + (uint)slid; \
@@ -10398,7 +10398,7 @@ kernel void KNAME( \
     const bool col_ok = (col0 + c_in) < n_dim; \
     device const uchar* wcol_base = wbuf + w_off \
                                   + (ulong)min(col0 + c_in, n_dim - 1u) * nblocks * (BLK_BYTES); \
-    threadgroup half* Bh_sg = Bh + (uint)sgid * 32u * 16u; \
+    threadgroup half* Bh_sg = Bh + (uint)sgid * 8u * 40u; \
     simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
     for (uint hh = 0u; hh < nhalf; ++hh) { \
         const uint k0 = hh * 128u; \
@@ -10415,21 +10415,13 @@ kernel void KNAME( \
         const uint sb = (hh & 1u) * 4u + (uint)sgid; \
         float4 lo = float4(0.0f), hi = float4(0.0f); \
         if (col_ok) DEQUANT_FN(wcol_base + (ulong)blk_idx * (BLK_BYTES), sb, kq, lo, hi); \
-        const half4 hlo = half4(lo); \
-        const half4 hhi = half4(hi); \
-        Bh_sg[(kq + 0u) * 16u + c_in] = hlo.x; \
-        Bh_sg[(kq + 1u) * 16u + c_in] = hlo.y; \
-        Bh_sg[(kq + 2u) * 16u + c_in] = hlo.z; \
-        Bh_sg[(kq + 3u) * 16u + c_in] = hlo.w; \
-        Bh_sg[(kq + 4u) * 16u + c_in] = hhi.x; \
-        Bh_sg[(kq + 5u) * 16u + c_in] = hhi.y; \
-        Bh_sg[(kq + 6u) * 16u + c_in] = hhi.z; \
-        Bh_sg[(kq + 7u) * 16u + c_in] = hhi.w; \
+        *(threadgroup half4*)(Bh_sg + c_in * 40u + kq + 0u) = half4(lo); \
+        *(threadgroup half4*)(Bh_sg + c_in * 40u + kq + 4u) = half4(hi); \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
         for (uint ks = 0u; ks < 32u; ks += 8u) { \
             simdgroup_half8x8 a, w; \
             simdgroup_load(a, Ah + (uint)sgid * 32u + ks, 136u); \
-            simdgroup_load(w, Bh_sg + ks * 16u, 16u); \
+            simdgroup_load(w, Bh_sg + ks, 40u, ulong2(0, 0), true); \
             simdgroup_multiply_accumulate(acc, a, w, acc); \
         } \
     } \
@@ -10469,9 +10461,9 @@ kernel void KNAME( \
     ushort slid [[thread_index_in_simdgroup]] \
 ) { \
     if (m_dim == 0u || n_dim == 0u) return; \
-    const uint PAD_B = 34u; \
+    const uint PAD_B = 40u; \
     threadgroup half As[8u * 40u]; \
-    threadgroup half Bs[32u * 34u]; \
+    threadgroup half Bs[32u * 40u]; \
     const uint col0 = tgid.x * 32u; \
     const uint tix  = (uint)sgid * 32u + (uint)slid; \
     const uint lane = tix >> 2u; \
@@ -10500,21 +10492,13 @@ kernel void KNAME( \
         const ulong boff = (ulong)blk_idx * (BLK_BYTES); \
         float4 lo = float4(0.0f), hi = float4(0.0f); \
         if (col_ok) DEQUANT_FN(wcol + boff, sb, kq, lo, hi); \
-        const half4 hlo = half4(lo); \
-        const half4 hhi = half4(hi); \
-        Bs[(kq + 0u) * PAD_B + lane] = hlo.x; \
-        Bs[(kq + 1u) * PAD_B + lane] = hlo.y; \
-        Bs[(kq + 2u) * PAD_B + lane] = hlo.z; \
-        Bs[(kq + 3u) * PAD_B + lane] = hlo.w; \
-        Bs[(kq + 4u) * PAD_B + lane] = hhi.x; \
-        Bs[(kq + 5u) * PAD_B + lane] = hhi.y; \
-        Bs[(kq + 6u) * PAD_B + lane] = hhi.z; \
-        Bs[(kq + 7u) * PAD_B + lane] = hhi.w; \
+        *(threadgroup half4*)(Bs + lane * PAD_B + kq + 0u) = half4(lo); \
+        *(threadgroup half4*)(Bs + lane * PAD_B + kq + 4u) = half4(hi); \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
         for (uint ks = 0u; ks < 32u; ks += 8u) { \
             simdgroup_half8x8 a, w; \
             simdgroup_load(a, As + ks, 40u); \
-            simdgroup_load(w, Bs + ks * PAD_B + (uint)sgid * 8u, PAD_B); \
+            simdgroup_load(w, Bs + (uint)sgid * 8u * PAD_B + ks, PAD_B, ulong2(0, 0), true); \
             simdgroup_multiply_accumulate(acc, a, w, acc); \
         } \
     } \

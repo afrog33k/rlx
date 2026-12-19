@@ -692,15 +692,23 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
             save_checkpoints,
             f16,
             ..
-        } => (!crate::backend::encode::ops::gdn_prefers_chunk32(
-            *batch,
-            *seq,
-            *heads,
-            *state_size,
-            *gate_per_channel,
-            *save_checkpoints,
-        ) && crate::qwen4_prep::gdn_supports_icb(*state_size as usize, *f16))
-        .then_some(1),
+        } => {
+            let prefers_c32 = crate::backend::encode::ops::gdn_prefers_chunk32(
+                *batch,
+                *seq,
+                *heads,
+                *state_size,
+                *gate_per_channel,
+                *save_checkpoints,
+            );
+            if !*f16 && prefers_c32 {
+                crate::kernels::kernels().gdn_chunk_scratch().is_ok().then_some(2)
+            } else if !prefers_c32 {
+                crate::qwen4_prep::gdn_supports_icb(*state_size as usize, *f16).then_some(1)
+            } else {
+                None
+            }
+        }
         Thunk::Qwen4GdnLazyFused3 { args } => ((args.seq as usize)
             <= crate::qwen4_prep::QWEN4_GDN_FUSED3_MAX_SEQ
             && crate::qwen4_prep::Qwen4MetalKernelKind::GdnLazyFused3.is_apple8_safe())
@@ -717,7 +725,7 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
             scheme_id,
             ..
         } => (weight_ok(w_q)
-            && (*m as usize) <= crate::qwen4_prep::QWEN4_HC_COLLAPSE_MAX_M
+            && (*m as usize) <= crate::qwen4_prep::QWEN4_HC_COLLAPSE_PREFILL_MAX_M
             && (*k as usize) == crate::qwen4_prep::QWEN4_HC_COLLAPSE_K
             && matches!(*scheme_id, 2 | 20)
             && crate::qwen4_prep::Qwen4MetalKernelKind::HcCollapseQ8_0.is_apple8_safe())
@@ -946,7 +954,25 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                 *num_experts as usize,
             ))
         .then_some(2),
-        Thunk::MoeGateUpSwiGluSteelGguf { .. } => None,
+        Thunk::MoeGateUpSwiGluSteelGguf {
+            w_gate,
+            w_up,
+            m,
+            k_dim,
+            n,
+            num_experts,
+            scheme,
+            ..
+        } => (crate::thunk::is_weight_off(*w_gate) == crate::thunk::is_weight_off(*w_up)
+            && matches!(scheme, rlx_ir::quant::QuantScheme::GgufIQ4XS)
+            && crate::backend::encode::ops::moe_steel_grouped_ok(
+                *scheme,
+                *m as usize,
+                *k_dim as usize,
+                *n as usize,
+                *num_experts as usize,
+            ))
+        .then_some(3),
         Thunk::MoeW13SwiGluGguf {
             m,
             k_dim,
@@ -968,17 +994,15 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
             n,
             num_experts,
             skip_plan,
-            bm16,
             scheme,
             ..
-        } => (!*bm16
-            && crate::backend::encode::ops::moe_steel_grouped_ok(
-                *scheme,
-                *m as usize,
-                *k_dim as usize,
-                *n as usize,
-                *num_experts as usize,
-            ))
+        } => crate::backend::encode::ops::moe_steel_grouped_ok(
+            *scheme,
+            *m as usize,
+            *k_dim as usize,
+            *n as usize,
+            *num_experts as usize,
+        )
         .then_some(if *skip_plan { 1 } else { 3 }),
         // One-row GEMM through the `_off` kernels: `A`/`C` are arena operands,
         // `B` (the weights) has its own buffer slot and may be weight-tagged.
@@ -2530,7 +2554,7 @@ pub fn q8_sk_count(m: u32, k: u32, n: u32, scheme: rlx_ir::quant::QuantScheme) -
         && n > 0
     {
         let tiles = m.div_ceil(64) * n.div_ceil(64);
-        if tiles <= 48 {
+        if tiles <= 64 {
             let max_g = ((k / 32) / 4).max(1);
             let max_scr = 1_048_576u32 / (m * n).max(1);
             return 128u32.div_ceil(tiles).min(max_g).min(max_scr).clamp(1, 8);
@@ -3576,6 +3600,73 @@ fn encode_thunk_into_icb(
             save_checkpoints,
             ..
         } => {
+            if crate::backend::encode::ops::gdn_prefers_chunk32(
+                *batch,
+                *seq,
+                *heads,
+                *state_size,
+                *gate_per_channel,
+                *save_checkpoints,
+            ) && let Ok(scr) = crate::kernels::kernels().gdn_chunk_scratch()
+            {
+                let kk = crate::kernels::kernels();
+                let (args, num_chunks) = crate::backend::encode::ops::gdn_chunk32_args(
+                    *q,
+                    *k_off,
+                    *v,
+                    *g,
+                    *beta,
+                    *state,
+                    *dst,
+                    *batch,
+                    *seq,
+                    *heads,
+                    *carry_state,
+                );
+                unsafe {
+                    let p = constants_buf.contents() as *mut u8;
+                    std::ptr::write(
+                        p.add(cb_off) as *mut crate::backend::encode::ops::GdnChunk32Args,
+                        args,
+                    );
+                }
+                cmd.set_compute_pipeline_state(kk.gated_delta_net_chunk32_prep.icb());
+                cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                cmd.set_kernel_buffer(1, Some(scr), 0);
+                cmd.set_kernel_buffer(2, Some(&**constants_buf), cb_off as u64);
+                cmd.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: num_chunks as u64,
+                        height: *heads as u64,
+                        depth: *batch as u64,
+                    },
+                    MTLSize {
+                        width: 32,
+                        height: 4,
+                        depth: 1,
+                    },
+                );
+                let c1 = icb.indirect_compute_command_at_index((cmd_idx + 1) as u64);
+                c1.set_barrier();
+                c1.set_compute_pipeline_state(kk.gated_delta_net_chunk32_recur.icb());
+                c1.set_kernel_buffer(0, Some(&**arena), 0);
+                c1.set_kernel_buffer(1, Some(scr), 0);
+                c1.set_kernel_buffer(2, Some(&**constants_buf), cb_off as u64);
+                c1.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: 8,
+                        height: *heads as u64,
+                        depth: *batch as u64,
+                    },
+                    MTLSize {
+                        width: 32,
+                        height: 2,
+                        depth: 1,
+                    },
+                );
+                resources.borrow_mut().push(scr);
+                return;
+            }
             let f32_idx = |byte_off: usize| -> u64 { (byte_off / 4) as u64 };
             write_u64s(&[
                 f32_idx(*q),
@@ -3710,7 +3801,7 @@ fn encode_thunk_into_icb(
                 (
                     MTLSize {
                         width: (*d as u64).div_ceil(32),
-                        height: (*m as u64).div_ceil(32),
+                        height: (*m as u64).div_ceil(64),
                         depth: 1,
                     },
                     MTLSize {
@@ -3781,6 +3872,7 @@ fn encode_thunk_into_icb(
                     },
                 );
 
+                let mix_tiles = (args.n0 as u64).div_ceil(8) + (args.n1 as u64).div_ceil(8);
                 let c1 = icb.indirect_compute_command_at_index((cmd_idx + 1) as u64);
                 c1.set_barrier();
                 c1.set_compute_pipeline_state(&k.qwen4_hc_mix_q8_0_m8);
@@ -3790,7 +3882,7 @@ fn encode_thunk_into_icb(
                 c1.set_kernel_buffer(3, Some(&**w1_buf), 0);
                 c1.concurrent_dispatch_threadgroups(
                     MTLSize {
-                        width: total_n,
+                        width: mix_tiles,
                         height: 1,
                         depth: 1,
                     },
@@ -5164,6 +5256,141 @@ fn encode_thunk_into_icb(
             );
             resources.borrow_mut().push(route);
         }
+        Thunk::MoeGateUpSwiGluSteelGguf {
+            input,
+            w_gate,
+            w_up,
+            expert_idx,
+            dst,
+            m,
+            k_dim,
+            n,
+            num_experts,
+            direct_topk,
+            dst_f16,
+            scheme,
+        } => {
+            let kk = crate::kernels::kernels();
+            let (pipe, use_bm16, tile_m) =
+                crate::backend::encode::ops::moe_gate_up_swiglu_steel_pipe(kk);
+            let (w_buf, w_gate_raw) = icb_resolve_off(*w_gate, arena, weight_buffer);
+            let (_, w_up_raw) = icb_resolve_off(*w_up, arena, weight_buffer);
+            let block = scheme.gguf_block_size() as u64;
+            let bytes = scheme.gguf_block_bytes() as u64;
+            let slab = (*k_dim as u64 * *n as u64 / block) * bytes;
+            let route = crate::backend::encode::ops::moe_route_buffer()
+                .expect("grouped MoE gate+up steel: route buffer");
+            let ([counts_at, offsets_at, cursors_at, sorted_at], _) =
+                crate::backend::encode::ops::moe_route_layout();
+            let tile_at = crate::backend::encode::ops::moe_route_tile32_at();
+            let put =
+                |c: &crate::mtl::IndirectComputeCommandRef, off: usize, i: u64, bytes8: &[u8]| {
+                    unsafe {
+                        let base = constants_buf.contents() as *mut u8;
+                        std::ptr::copy_nonoverlapping(
+                            bytes8.as_ptr(),
+                            base.add(off + i as usize * 8),
+                            bytes8.len(),
+                        );
+                    }
+                    c.set_kernel_buffer(i, Some(&**constants_buf), (off + i as usize * 8) as u64);
+                };
+            let u32b = |v: u32| v.to_ne_bytes();
+            let u64b = |v: u64| v.to_ne_bytes();
+            let count_pipe = if use_bm16 {
+                kk.moe_route_count_bm16_u32.icb()
+            } else {
+                kk.moe_route_count_u32.icb()
+            };
+            let (c0, o0) = (
+                icb.indirect_compute_command_at_index(cmd_idx as u64),
+                cb_off,
+            );
+            c0.set_compute_pipeline_state(count_pipe);
+            c0.set_kernel_buffer(0, Some(&**arena), 0);
+            c0.set_kernel_buffer(1, Some(route), 0);
+            put(c0, o0, 2, &u64b(*expert_idx as u64));
+            put(c0, o0, 3, &u32b(*m));
+            put(c0, o0, 4, &u32b(*num_experts));
+            put(c0, o0, 5, &u32b(counts_at));
+            put(c0, o0, 6, &u32b(offsets_at));
+            put(c0, o0, 7, &u32b(cursors_at));
+            put(c0, o0, 8, &u32b(tile_at));
+            c0.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 256,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            let (c1, o1) = (
+                icb.indirect_compute_command_at_index((cmd_idx + 1) as u64),
+                cb_off + CONSTANTS_BYTES_PER_CMD,
+            );
+            c1.set_barrier();
+            c1.set_compute_pipeline_state(kk.moe_route_scatter_u32.icb());
+            c1.set_kernel_buffer(0, Some(&**arena), 0);
+            c1.set_kernel_buffer(1, Some(route), 0);
+            put(c1, o1, 2, &u64b(*expert_idx as u64));
+            put(c1, o1, 3, &u32b(*m));
+            put(c1, o1, 4, &u32b(*num_experts));
+            put(c1, o1, 5, &u32b(offsets_at));
+            put(c1, o1, 6, &u32b(cursors_at));
+            put(c1, o1, 7, &u32b(sorted_at));
+            c1.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: (*m as u64).div_ceil(256),
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 256,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            let (c2, o2) = (
+                icb.indirect_compute_command_at_index((cmd_idx + 2) as u64),
+                cb_off + 2 * CONSTANTS_BYTES_PER_CMD,
+            );
+            c2.set_barrier();
+            c2.set_compute_pipeline_state(pipe.icb());
+            c2.set_kernel_buffer(0, Some(&**arena), 0);
+            put(c2, o2, 1, &u64b(*input as u64));
+            put(c2, o2, 2, &u64b(w_gate_raw as u64));
+            put(c2, o2, 3, &u64b(w_up_raw as u64));
+            put(c2, o2, 4, &u64b(*dst as u64));
+            put(c2, o2, 5, &u32b(*m));
+            put(c2, o2, 6, &u32b(*k_dim));
+            put(c2, o2, 7, &u32b(*n));
+            put(c2, o2, 8, &u64b(slab));
+            put(c2, o2, 9, &u32b(*num_experts));
+            c2.set_kernel_buffer(10, Some(&**w_buf), 0);
+            c2.set_kernel_buffer(11, Some(route), 0);
+            put(c2, o2, 12, &u32b(tile_at));
+            put(c2, o2, 13, &u32b(offsets_at));
+            put(c2, o2, 14, &u32b(sorted_at));
+            put(c2, o2, 15, &u32b(*direct_topk));
+            put(c2, o2, 16, &u32b(u32::from(*dst_f16)));
+            c2.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: (*n as u64).div_ceil(32),
+                    height: (*m as u64).div_ceil(tile_m) + *num_experts as u64 + 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            resources.borrow_mut().push(route);
+        }
         Thunk::MoeW13SwiGluGguf {
             input,
             w_q,
@@ -5324,11 +5551,13 @@ fn encode_thunk_into_icb(
             direct_topk,
             x_is_f16,
             skip_plan,
-            bm16: _,
+            bm16,
             scheme,
             scale,
         } => {
             let kk = crate::kernels::kernels();
+            let (pipe, use_bm16, tile_m, tile_n) =
+                crate::backend::encode::ops::moe_steel_grouped_pipe(kk, *scheme, *bm16);
             let (w_buf, w_raw) = icb_resolve_off(*w_q, arena, weight_buffer);
             let (s_buf, s_off) = match scale {
                 Some(off) => icb_resolve_off(*off, arena, weight_buffer),
@@ -5355,6 +5584,11 @@ fn encode_thunk_into_icb(
                 };
             let u32b = |v: u32| v.to_ne_bytes();
             let u64b = |v: u64| v.to_ne_bytes();
+            let count_pipe = if use_bm16 {
+                kk.moe_route_count_bm16_u32.icb()
+            } else {
+                kk.moe_route_count_u32.icb()
+            };
             let (cg, og) = if *skip_plan {
                 (cmd, cb_off)
             } else {
@@ -5362,7 +5596,7 @@ fn encode_thunk_into_icb(
                     icb.indirect_compute_command_at_index(cmd_idx as u64),
                     cb_off,
                 );
-                c0.set_compute_pipeline_state(kk.moe_route_count_u32.icb());
+                c0.set_compute_pipeline_state(count_pipe);
                 c0.set_kernel_buffer(0, Some(&**arena), 0);
                 c0.set_kernel_buffer(1, Some(route), 0);
                 put(c0, o0, 2, &u64b(*expert_idx as u64));
@@ -5422,13 +5656,7 @@ fn encode_thunk_into_icb(
                 c2.set_barrier();
                 (c2, o2)
             };
-            let pipe = match scheme {
-                rlx_ir::quant::QuantScheme::GgufQ8_0 => kk.q8_0_mm_grouped_steel_f16.icb(),
-                rlx_ir::quant::QuantScheme::GgufIQ4XS => kk.iq4_xs_mm_grouped_steel_f16.icb(),
-                rlx_ir::quant::QuantScheme::GgufQ4K => kk.q4k_mm_grouped_steel_f16.icb(),
-                _ => kk.nvfp4_mm_grouped_steel_f16.icb(),
-            };
-            cg.set_compute_pipeline_state(pipe);
+            cg.set_compute_pipeline_state(pipe.icb());
             cg.set_kernel_buffer(0, Some(&**arena), 0);
             put(cg, og, 1, &u64b(*input as u64));
             put(cg, og, 2, &u64b(w_raw as u64));
@@ -5456,8 +5684,8 @@ fn encode_thunk_into_icb(
             put(cg, og, 19, &u32b(u32::from(*x_is_f16)));
             cg.concurrent_dispatch_threadgroups(
                 MTLSize {
-                    width: (*n as u64).div_ceil(64),
-                    height: (*m as u64).div_ceil(32) + *num_experts as u64 + 1,
+                    width: (*n as u64).div_ceil(tile_n),
+                    height: (*m as u64).div_ceil(tile_m) + *num_experts as u64 + 1,
                     depth: 1,
                 },
                 MTLSize {

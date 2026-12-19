@@ -214,7 +214,7 @@ pub(crate) fn small_n_gemv(m: usize, n: usize) -> bool {
 }
 
 pub(crate) fn small_n_rows_sgemm(m: usize, n: usize) -> bool {
-    (1..=8).contains(&m)
+    m == 1
         && (64..=512).contains(&n)
         && rlx_ir::env::var("RLX_METAL_GEMV_SMALL_N").as_deref() != Some("0")
 }
@@ -222,7 +222,7 @@ pub(crate) fn small_n_rows_sgemm(m: usize, n: usize) -> bool {
 /// Coalesced small-M (`2..=16`) FP32 SGEMM (`sgemm_f32_m16_coal_off` / `_sk_off`),
 /// default ON (opt-out `RLX_METAL_SGEMM_M16_COAL=0`).
 pub(crate) fn sgemm_m16_coal_ok(m: usize, k: usize, n: usize) -> bool {
-    (9..=16).contains(&m)
+    (2..=16).contains(&m)
         && (64..=512).contains(&n)
         && k >= 256
         && rlx_ir::env::var("RLX_METAL_SGEMM_M16_COAL").as_deref() != Some("0")
@@ -284,7 +284,11 @@ pub fn metal_sgemm_bufs(
                     height: sk as u64,
                     depth: 1,
                 },
-                MTLSize { width: 32, height: 8, depth: 1 },
+                MTLSize {
+                    width: 32,
+                    height: 8,
+                    depth: 1,
+                },
             );
             enc.memory_barrier_buffers();
             enc.set_compute_pipeline_state(&kk.q8_0_sk_reduce);
@@ -295,8 +299,16 @@ pub fn metal_sgemm_bufs(
             enc.set_bytes(4, 4, &n_u as *const _ as *const _);
             enc.set_bytes(5, 4, &sk as *const _ as *const _);
             enc.dispatch_threads(
-                MTLSize { width: n as u64, height: m as u64, depth: 1 },
-                MTLSize { width: 256u64.min(n as u64).max(1), height: 1, depth: 1 },
+                MTLSize {
+                    width: n as u64,
+                    height: m as u64,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 256u64.min(n as u64).max(1),
+                    height: 1,
+                    depth: 1,
+                },
             );
             enc.memory_barrier_buffers();
             return;
@@ -316,7 +328,11 @@ pub fn metal_sgemm_bufs(
                 height: 1,
                 depth: 1,
             },
-            MTLSize { width: 32, height: 8, depth: 1 },
+            MTLSize {
+                width: 32,
+                height: 8,
+                depth: 1,
+            },
         );
         return;
     }
@@ -518,7 +534,8 @@ pub(crate) fn metal_sgemm_steel_off_bufs(
     let k_u = k as u32;
     let n_u = n as u32;
     let _ = c;
-    let use_f16 = crate::backend::encode::ops::f16_mma() && crate::backend::encode::ops::steel_gemm();
+    let use_f16 =
+        crate::backend::encode::ops::f16_mma() && crate::backend::encode::ops::steel_gemm();
     let use_16 = use_f16 && (m.div_ceil(32) * n.div_ceil(32) < 128);
     enc.set_compute_pipeline_state(if use_16 {
         &kk.sgemm_steel_f16_16x16_off

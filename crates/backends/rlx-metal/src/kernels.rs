@@ -17058,22 +17058,23 @@ const SDPA_PREFILL_FA2_D256: &str = r####"kernel void sdpa_prefill_fa2_d256(
 ) {
     constexpr uint D = 256u;
     constexpr uint ND_QUARTER = 8u;
-    constexpr uint BQ = 8u;
+    constexpr uint BQ = 16u;
     constexpr uint BK = 16u;
-    constexpr uint NT = 128u;
+    constexpr uint NT = 256u;
     constexpr uint D4 = D / 4u;
     constexpr uint PAD_D = 256u;
     constexpr uint PAD_P = 16u;
     constexpr float LOG2E = 1.4426950408889634f;
-    threadgroup float S_tg[4u * 8u * BK];       // 2,048 B
-    threadgroup float M_tg[BQ * BK];            //   512 B
-    threadgroup uint  live_sg[4];               //    16 B
-    threadgroup half  Q_tg[BQ * PAD_D];         // 4,096 B
-    threadgroup half  KV_tg[BK * PAD_D];        // 8,192 B (also O_sh[BQ * D] = 8,192 B)
-    threadgroup half  P_tg[BQ * PAD_P];         //   256 B (14.77 KiB total -> zero spill)
+    threadgroup float S_tg[8u * 8u * BK];       // 4,096 B
+    threadgroup float M_tg[BQ * BK];            // 1,024 B
+    threadgroup uint  live_sg[8];               //    32 B
+    threadgroup half  Q_tg[BQ * PAD_D];         // 8,192 B
+    threadgroup half  KV_tg[BK * PAD_D];        // 8,192 B (also O_sh[8 * D] per wr half = 8,192 B)
+    threadgroup half  P_tg[BQ * PAD_P];         //   512 B (~21.53 KiB total)
 
     uint tid = tid3.x;
-    uint wd = sgid;
+    uint wr = sgid >> 2u;
+    uint wd = sgid & 3u;
     uint q_start = tgid.x * BQ;
     uint hi = tgid.y;
     uint bi = tgid.z;
@@ -17123,7 +17124,9 @@ const SDPA_PREFILL_FA2_D256: &str = r####"kernel void sdpa_prefill_fa2_d256(
     uint q0_abs = q_off + q_start;
     uint swa_lo = (mask_kind == 4u && q0_abs > window) ? (q0_abs - window) : 0u;
     uint d_off_half = wd * 64u;
-    threadgroup float* S_my = S_tg + wd * 8u * BK;
+    uint q_wr_off = wr * 8u;
+    uint wr_sg_base = wr * 4u * 8u * BK;
+    threadgroup float* S_my = S_tg + sgid * 8u * BK;
 
     for (uint kt = 0; kt < kt_end; kt += BK) {
         if (mask_kind == 4u && (q_start >= seq_q || kt + BK <= swa_lo)) continue;
@@ -17139,7 +17142,8 @@ const SDPA_PREFILL_FA2_D256: &str = r####"kernel void sdpa_prefill_fa2_d256(
             bool sg_live = simd_any(mv > -1e8f);
             if (lane == 0u) live_sg[sgid] = sg_live ? 1u : 0u;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if ((live_sg[0] | live_sg[1] | live_sg[2] | live_sg[3]) == 0u) continue;
+            if ((live_sg[0] | live_sg[1] | live_sg[2] | live_sg[3]
+               | live_sg[4] | live_sg[5] | live_sg[6] | live_sg[7]) == 0u) continue;
         } else if (mask_kind == 2u) {
             bool live = (sgid == 0u && active && (kt + lane) < seq_k)
                 ? (M[bi * k_stride + kt + lane] >= 0.5f)
@@ -17163,7 +17167,7 @@ const SDPA_PREFILL_FA2_D256: &str = r####"kernel void sdpa_prefill_fa2_d256(
         simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         for (uint d = 0; d < ND_QUARTER; ++d) {
             simdgroup_half8x8 qa, kb0, kb1;
-            simdgroup_load(qa,  Q_tg  + d_off_half + d * 8u, PAD_D);
+            simdgroup_load(qa,  Q_tg  + q_wr_off * PAD_D + d_off_half + d * 8u, PAD_D);
             simdgroup_load(kb0, KV_tg + 0u * 8u * PAD_D + d_off_half + d * 8u, PAD_D, ulong2(0, 0), true);
             simdgroup_load(kb1, KV_tg + 1u * 8u * PAD_D + d_off_half + d * 8u, PAD_D, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(acc0, qa, kb0, acc0);
@@ -17184,11 +17188,15 @@ const SDPA_PREFILL_FA2_D256: &str = r####"kernel void sdpa_prefill_fa2_d256(
         float my_alpha = 1.0f;
         uint kpos = kt + lane;
         for (uint r = 0; r < 8u; ++r) {
-            uint qpos = q_start + r;
+            uint qrow_tile = q_wr_off + r;
+            uint qpos = q_start + qrow_tile;
             float s = -INFINITY;
             if (active && qpos < seq_q && kpos < seq_k) {
                 uint idx = r * BK + lane;
-                float raw_dot = S_tg[idx] + S_tg[128u + idx] + S_tg[256u + idx] + S_tg[384u + idx];
+                float raw_dot = S_tg[wr_sg_base + idx]
+                              + S_tg[wr_sg_base + 128u + idx]
+                              + S_tg[wr_sg_base + 256u + idx]
+                              + S_tg[wr_sg_base + 384u + idx];
                 if (softcap_inv > 0.0f) {
                     s = precise::tanh(raw_dot * scale * softcap_inv) * softcap_log2;
                 } else {
@@ -17197,7 +17205,7 @@ const SDPA_PREFILL_FA2_D256: &str = r####"kernel void sdpa_prefill_fa2_d256(
                 if (mask_kind == 1u) { if (kpos > q_off + qpos) s = -INFINITY; }
                 else if (mask_kind == 2u) { if (M[bi * k_stride + kpos] < 0.5f) s = -INFINITY; }
                 else if (mask_kind == 3u) {
-                    float mb = M_tg[idx];
+                    float mb = M_tg[qrow_tile * BK + lane];
                     s = (mb <= -1e8f) ? -INFINITY : (s + mb * LOG2E);
                 }
                 else if (mask_kind == 4u) {
@@ -17212,7 +17220,7 @@ const SDPA_PREFILL_FA2_D256: &str = r####"kernel void sdpa_prefill_fa2_d256(
             l_r[r] = l_r[r] * alpha + simd_sum(p);
             m_r[r] = m_new;
             if (r == uint(fm)) my_alpha = alpha;
-            if (wd == 0u && active) P_tg[r * PAD_P + lane] = half(p);
+            if (wd == 0u && active) P_tg[qrow_tile * PAD_P + lane] = half(p);
         }
         for (uint d = 0; d < ND_QUARTER; ++d) {
             of[d].thread_elements()[0] *= my_alpha;
@@ -17221,7 +17229,7 @@ const SDPA_PREFILL_FA2_D256: &str = r####"kernel void sdpa_prefill_fa2_d256(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint kk = 0; kk < BK / 8u; ++kk) {
             simdgroup_half8x8 pa;
-            simdgroup_load(pa, P_tg + kk * 8u, PAD_P);
+            simdgroup_load(pa, P_tg + q_wr_off * PAD_P + kk * 8u, PAD_P);
             for (uint d = 0; d < ND_QUARTER; ++d) {
                 simdgroup_half8x8 vb;
                 simdgroup_load(vb, KV_tg + kk * 8u * PAD_D + d_off_half + d * 8u, PAD_D);
@@ -17233,19 +17241,24 @@ const SDPA_PREFILL_FA2_D256: &str = r####"kernel void sdpa_prefill_fa2_d256(
 
     float my_inv_l = (l_r[uint(fm)] > 0.0f) ? (1.0f / l_r[uint(fm)]) : 0.0f;
     threadgroup float* O_sh = (threadgroup float*)KV_tg;
-    for (uint d = 0; d < ND_QUARTER; ++d) {
-        of[d].thread_elements()[0] *= my_inv_l;
-        of[d].thread_elements()[1] *= my_inv_l;
-        simdgroup_store(of[d], O_sh + wd * 64u + d * 8u, D);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float4* O_sh4 = (threadgroup float4*)O_sh;
-    for (uint i = tid; i < BQ * D4; i += NT) {
-        uint qi = i / D4, d4 = i % D4;
-        uint pos = q_start + qi;
-        if (pos < seq_q) {
-            *((device float4*)(OUT + o_base + pos * o_rs) + d4) = O_sh4[i];
+    for (uint w = 0u; w < 2u; ++w) {
+        if (wr == w) {
+            for (uint d = 0; d < ND_QUARTER; ++d) {
+                of[d].thread_elements()[0] *= my_inv_l;
+                of[d].thread_elements()[1] *= my_inv_l;
+                simdgroup_store(of[d], O_sh + d_off_half + d * 8u, D);
+            }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 8u * D4; i += NT) {
+            uint qi = i / D4, d4 = i % D4;
+            uint pos = q_start + w * 8u + qi;
+            if (pos < seq_q) {
+                *((device float4*)(OUT + o_base + pos * o_rs) + d4) = O_sh4[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }"####;
 
@@ -18786,10 +18799,8 @@ pub struct Kernels {
     pub gaussian_splat_pack_grads: LazyPipeline,
     /// Macro-generated scalar activation kernels (Floor/Ceil/Sign/Softplus/Elu):
     /// `Activation → (f32_pipeline, f16_pipeline)`. See `scalar_activation_kernels!`.
-    pub scalar_acts: std::collections::HashMap<
-        rlx_ir::op::Activation,
-        (LazyPipeline, LazyPipeline),
-    >,
+    pub scalar_acts:
+        std::collections::HashMap<rlx_ir::op::Activation, (LazyPipeline, LazyPipeline)>,
 }
 
 unsafe impl Send for Kernels {}
@@ -19027,7 +19038,8 @@ kernel void round_to_format(device const float* x    [[buffer(0)]],
 "#;
 
 #[cfg(has_aot_dequant_metallib)]
-static AOT_DEQUANT_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dequant_gguf.metallib"));
+static AOT_DEQUANT_METALLIB: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/dequant_gguf.metallib"));
 
 enum LazyPipelineKind {
     /// Compiled on first deref from `aot_lib` (if the function exists in the AOT
@@ -19199,10 +19211,8 @@ impl Kernels {
             eprintln!("[msl-dump] wrote {} bytes of MSL source to {path}", s.len());
         }
         #[cfg(has_aot_dequant_metallib)]
-        let aot_dequant_lib: Option<Library> = dev
-            .device
-            .new_library_with_data(AOT_DEQUANT_METALLIB)
-            .ok();
+        let aot_dequant_lib: Option<Library> =
+            dev.device.new_library_with_data(AOT_DEQUANT_METALLIB).ok();
         #[cfg(not(has_aot_dequant_metallib))]
         let aot_dequant_lib: Option<Library> = None;
 
@@ -19740,7 +19750,9 @@ impl Kernels {
             iq4_xs_mm_grouped_m8_f16: pipeline("iq4_xs_mm_grouped_m8_f16"),
             q4k_mm_grouped_m8_f16: pipeline("q4k_mm_grouped_m8_f16"),
             iq4_xs_mm_grouped_m8_sg: pipeline("iq4_xs_mm_grouped_m8_sg"),
-            iq4_xs_mm_grouped_gate_up_swiglu_m8_sg: pipeline("iq4_xs_mm_grouped_gate_up_swiglu_m8_sg"),
+            iq4_xs_mm_grouped_gate_up_swiglu_m8_sg: pipeline(
+                "iq4_xs_mm_grouped_gate_up_swiglu_m8_sg",
+            ),
             q4k_mm_grouped_m8_sg: pipeline("q4k_mm_grouped_m8_sg"),
             q8_0_mm_grouped_f32_sg: pipeline("q8_0_mm_grouped_f32_sg"),
             nvfp4_mm_grouped_f32_sg: pipeline("nvfp4_mm_grouped_f32_sg"),
@@ -19754,16 +19766,28 @@ impl Kernels {
             nvfp4_w13_swiglu_grouped_steel_f16: pipeline("nvfp4_w13_swiglu_grouped_steel_f16"),
             iq4_xs_mm_grouped_steel_bm16_f16: pipeline("iq4_xs_mm_grouped_steel_bm16_f16"),
             q4k_mm_grouped_steel_bm16_f16: pipeline("q4k_mm_grouped_steel_bm16_f16"),
-            iq4_xs_gate_up_swiglu_grouped_steel_bm16_f16: pipeline("iq4_xs_gate_up_swiglu_grouped_steel_bm16_f16"),
-            iq4_xs_mm_grouped_steel_bm32_bk64_f16: pipeline("iq4_xs_mm_grouped_steel_bm32_bk64_f16"),
+            iq4_xs_gate_up_swiglu_grouped_steel_bm16_f16: pipeline(
+                "iq4_xs_gate_up_swiglu_grouped_steel_bm16_f16",
+            ),
+            iq4_xs_mm_grouped_steel_bm32_bk64_f16: pipeline(
+                "iq4_xs_mm_grouped_steel_bm32_bk64_f16",
+            ),
             q4k_mm_grouped_steel_bm32_bk64_f16: pipeline("q4k_mm_grouped_steel_bm32_bk64_f16"),
-            iq4_xs_gate_up_swiglu_grouped_steel_bm32_f16: pipeline("iq4_xs_gate_up_swiglu_grouped_steel_bm32_f16"),
-            iq4_xs_mm_grouped_steel_bm16_bk32_f16: pipeline("iq4_xs_mm_grouped_steel_bm16_bk32_f16"),
+            iq4_xs_gate_up_swiglu_grouped_steel_bm32_f16: pipeline(
+                "iq4_xs_gate_up_swiglu_grouped_steel_bm32_f16",
+            ),
+            iq4_xs_mm_grouped_steel_bm16_bk32_f16: pipeline(
+                "iq4_xs_mm_grouped_steel_bm16_bk32_f16",
+            ),
             q4k_mm_grouped_steel_bm16_bk32_f16: pipeline("q4k_mm_grouped_steel_bm16_bk32_f16"),
-            iq4_xs_gate_up_swiglu_grouped_steel_bm16_bk32_f16: pipeline("iq4_xs_gate_up_swiglu_grouped_steel_bm16_bk32_f16"),
+            iq4_xs_gate_up_swiglu_grouped_steel_bm16_bk32_f16: pipeline(
+                "iq4_xs_gate_up_swiglu_grouped_steel_bm16_bk32_f16",
+            ),
             iq4_xs_mm_grouped_swz64x32_f16: pipeline("iq4_xs_mm_grouped_swz64x32_f16"),
             q4k_mm_grouped_swz64x32_f16: pipeline("q4k_mm_grouped_swz64x32_f16"),
-            iq4_xs_gate_up_swiglu_grouped_swz64x32_f16: pipeline("iq4_xs_gate_up_swiglu_grouped_swz64x32_f16"),
+            iq4_xs_gate_up_swiglu_grouped_swz64x32_f16: pipeline(
+                "iq4_xs_gate_up_swiglu_grouped_swz64x32_f16",
+            ),
             q8_0_mm_swz64x32_f16: pipeline("q8_0_mm_swz64x32_f16"),
             q4k_mm_swz64x32_f16: pipeline("q4k_mm_swz64x32_f16"),
             q5k_mm_swz64x32_f16: pipeline("q5k_mm_swz64x32_f16"),
@@ -19885,7 +19909,8 @@ impl Kernels {
     /// The routed-NVFP4 worklist table (`hdr` at 0, items at
     /// [`NVFP4_WORKLIST_ITEMS`]). One buffer for the process.
     pub(crate) fn q8_split_scratch(&self) -> Result<&'static crate::mtl::Buffer, String> {
-        static SCRATCH: std::sync::OnceLock<Option<crate::mtl::Buffer>> = std::sync::OnceLock::new();
+        static SCRATCH: std::sync::OnceLock<Option<crate::mtl::Buffer>> =
+            std::sync::OnceLock::new();
         SCRATCH
             .get_or_init(|| {
                 let dev = crate::device::metal_device()?;
@@ -19903,7 +19928,8 @@ impl Kernels {
     pub(crate) const GDN_CHUNK_SCRATCH_BYTES: usize = 24 * 1024 * 1024;
 
     pub(crate) fn gdn_chunk_scratch(&self) -> Result<&'static crate::mtl::Buffer, String> {
-        static SCRATCH: std::sync::OnceLock<Option<crate::mtl::Buffer>> = std::sync::OnceLock::new();
+        static SCRATCH: std::sync::OnceLock<Option<crate::mtl::Buffer>> =
+            std::sync::OnceLock::new();
         SCRATCH
             .get_or_init(|| {
                 let dev = crate::device::metal_device()?;
@@ -19917,7 +19943,8 @@ impl Kernels {
     }
 
     pub(crate) fn mps_f16_scratch(&self) -> Result<&'static crate::mtl::Buffer, String> {
-        static SCRATCH: std::sync::OnceLock<Option<crate::mtl::Buffer>> = std::sync::OnceLock::new();
+        static SCRATCH: std::sync::OnceLock<Option<crate::mtl::Buffer>> =
+            std::sync::OnceLock::new();
         SCRATCH
             .get_or_init(|| {
                 let dev = crate::device::metal_device()?;
@@ -19933,7 +19960,8 @@ impl Kernels {
     pub(crate) const SDPA_VERIFY_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
 
     pub(crate) fn sdpa_verify_scratch(&self) -> Result<&'static crate::mtl::Buffer, String> {
-        static SCRATCH: std::sync::OnceLock<Option<crate::mtl::Buffer>> = std::sync::OnceLock::new();
+        static SCRATCH: std::sync::OnceLock<Option<crate::mtl::Buffer>> =
+            std::sync::OnceLock::new();
         SCRATCH
             .get_or_init(|| {
                 let dev = crate::device::metal_device()?;

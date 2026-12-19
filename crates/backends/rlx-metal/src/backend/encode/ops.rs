@@ -3472,15 +3472,15 @@ pub(crate) fn encode_sdpa(
             enc.dispatch_thread_groups(grid, tg);
         } else if use_prefill_fa2 {
             // 32 query rows (4 simdgroups x 8) per threadgroup; FA3 at 64
-            // rows uses 8 simdgroups; head_dim=256 uses 8 query rows (4-way d split, 128 threads).
+            // rows uses 8 simdgroups; head_dim=256 uses 16 query rows (2x4 warps, 256 threads).
             if head_dim == 256 {
                 let grid = crate::mtl::MTLSize {
-                    width: seq.div_ceil(8) as u64,
+                    width: seq.div_ceil(16) as u64,
                     height: heads as u64,
                     depth: batch as u64,
                 };
                 let tg = crate::mtl::MTLSize {
-                    width: 128,
+                    width: 256,
                     height: 1,
                     depth: 1,
                 };
@@ -6655,7 +6655,7 @@ pub(crate) fn dequant_prefers_prefill_mps(
         && (m as u64) * (k as u64) * (n as u64) >= prefill_mps_min_macs()
         && m * k <= crate::kernels::Kernels::MPS_F16_X_BYTES / 2
         && crate::mps_blas::mps_supports_matmul()
-        && rlx_ir::env::var("RLX_METAL_PREFILL_MPS_F16").as_deref() != Some("0")
+        && rlx_ir::env::var("RLX_METAL_PREFILL_MPS_F16").as_deref() == Some("1")
         && match scheme {
             rlx_ir::QuantScheme::GgufQ8_0 => k.is_multiple_of(32),
             rlx_ir::QuantScheme::GgufQ4K
@@ -10286,6 +10286,57 @@ pub(crate) fn encode_moe_w13_swiglu_steel(
     );
 }
 
+pub(crate) fn moe_gate_up_swiglu_steel_pipe(
+    k: &crate::kernels::Kernels,
+) -> (&crate::kernels::LazyPipeline, bool, u64) {
+    let use_bm16 = moe_prefill_bm16();
+    let use_swz = !use_bm16 && moe_swz64x32();
+    let pipe = if use_bm16 && moe_grouped_bk32() {
+        &k.iq4_xs_gate_up_swiglu_grouped_steel_bm16_bk32_f16
+    } else if use_bm16 {
+        &k.iq4_xs_gate_up_swiglu_grouped_steel_bm16_f16
+    } else if use_swz {
+        &k.iq4_xs_gate_up_swiglu_grouped_swz64x32_f16
+    } else {
+        &k.iq4_xs_gate_up_swiglu_grouped_steel_bm32_f16
+    };
+    let tile_m = if use_bm16 { 16u64 } else { 32u64 };
+    (pipe, use_bm16, tile_m)
+}
+
+pub(crate) fn moe_steel_grouped_pipe(
+    k: &crate::kernels::Kernels,
+    scheme: rlx_ir::quant::QuantScheme,
+    bm16: bool,
+) -> (&crate::kernels::LazyPipeline, bool, u64, u64) {
+    use rlx_ir::quant::QuantScheme as Q;
+    let use_bm16 = bm16 && matches!(scheme, Q::GgufIQ4XS | Q::GgufQ4K) && moe_prefill_bm16();
+    let use_bm16_bk32 = use_bm16 && moe_grouped_bk32();
+    let use_swz = !use_bm16 && matches!(scheme, Q::GgufIQ4XS | Q::GgufQ4K) && moe_swz64x32();
+    let use_bm32_bk64 = !use_bm16
+        && !use_swz
+        && matches!(scheme, Q::GgufIQ4XS | Q::GgufQ4K)
+        && moe_coalesced_bk64();
+    let pipe = match (scheme, use_bm16, use_bm16_bk32, use_swz, use_bm32_bk64) {
+        (Q::GgufQ8_0, _, _, _, _) => &k.q8_0_mm_grouped_steel_f16,
+        (Q::GgufNVFP4, _, _, _, _) => &k.nvfp4_mm_grouped_steel_f16,
+        (Q::GgufIQ4XS, true, true, _, _) => &k.iq4_xs_mm_grouped_steel_bm16_bk32_f16,
+        (Q::GgufIQ4XS, true, false, _, _) => &k.iq4_xs_mm_grouped_steel_bm16_f16,
+        (Q::GgufIQ4XS, false, _, true, _) => &k.iq4_xs_mm_grouped_swz64x32_f16,
+        (Q::GgufIQ4XS, false, _, false, true) => &k.iq4_xs_mm_grouped_steel_bm32_bk64_f16,
+        (Q::GgufIQ4XS, false, _, false, false) => &k.iq4_xs_mm_grouped_steel_f16,
+        (Q::GgufQ4K, true, true, _, _) => &k.q4k_mm_grouped_steel_bm16_bk32_f16,
+        (Q::GgufQ4K, true, false, _, _) => &k.q4k_mm_grouped_steel_bm16_f16,
+        (Q::GgufQ4K, false, _, true, _) => &k.q4k_mm_grouped_swz64x32_f16,
+        (Q::GgufQ4K, false, _, false, true) => &k.q4k_mm_grouped_steel_bm32_bk64_f16,
+        (Q::GgufQ4K, false, _, false, false) => &k.q4k_mm_grouped_steel_f16,
+        _ => unreachable!("grouped MoE steel scheme guard"),
+    };
+    let tile_m = if use_bm16 { 16u64 } else { 32u64 };
+    let tile_n = if use_bm16_bk32 { 32u64 } else { 64u64 };
+    (pipe, use_bm16, tile_m, tile_n)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_moe_gate_up_swiglu_steel(
     enc: &crate::mtl::ComputeCommandEncoderRef,
@@ -10309,8 +10360,7 @@ pub(crate) fn encode_moe_gate_up_swiglu_steel(
         matches!(scheme, rlx_ir::quant::QuantScheme::GgufIQ4XS),
         "encode_moe_gate_up_swiglu_steel supports IQ4_XS only"
     );
-    let use_bm16 = moe_prefill_bm16();
-    let use_swz = !use_bm16 && moe_swz64x32();
+    let (pipe, use_bm16, tile_m) = moe_gate_up_swiglu_steel_pipe(k);
     let route = moe_route_buffer().expect("grouped MoE gate+up steel: route buffer");
     let ([_, offsets_at, _, sorted_at], _) = moe_route_layout();
     let tile_at = moe_route_tile32_at();
@@ -10318,15 +10368,6 @@ pub(crate) fn encode_moe_gate_up_swiglu_steel(
     let block_elems = scheme.gguf_block_size() as usize;
     let block_bytes = scheme.gguf_block_bytes() as usize;
     let slab = ((k_dim * n) / block_elems * block_bytes) as u64;
-    let pipe = if use_bm16 && moe_grouped_bk32() {
-        &k.iq4_xs_gate_up_swiglu_grouped_steel_bm16_bk32_f16
-    } else if use_bm16 {
-        &k.iq4_xs_gate_up_swiglu_grouped_steel_bm16_f16
-    } else if use_swz {
-        &k.iq4_xs_gate_up_swiglu_grouped_swz64x32_f16
-    } else {
-        &k.iq4_xs_gate_up_swiglu_grouped_steel_bm32_f16
-    };
     let set32 = |i: u64, v: usize| {
         enc.set_bytes(i, 4, &(v as u32) as *const u32 as *const std::ffi::c_void)
     };
@@ -10349,7 +10390,6 @@ pub(crate) fn encode_moe_gate_up_swiglu_steel(
     set32(14, sorted_at as usize);
     set32(15, direct_topk);
     set32(16, usize::from(dst_is_f16));
-    let tile_m = if use_bm16 { 16u64 } else { 32u64 };
     let max_tiles = (m as u64).div_ceil(tile_m) + num_experts as u64 + 1;
     enc.dispatch_thread_groups(
         crate::mtl::MTLSize {
@@ -10386,14 +10426,7 @@ pub(crate) fn encode_moe_grouped_steel(
     scheme: rlx_ir::quant::QuantScheme,
     scale: Option<(&crate::mtl::Buffer, usize)>,
 ) {
-    use rlx_ir::quant::QuantScheme as Q;
-    let use_bm16 = bm16 && matches!(scheme, Q::GgufIQ4XS | Q::GgufQ4K) && moe_prefill_bm16();
-    let use_bm16_bk32 = use_bm16 && moe_grouped_bk32();
-    let use_swz = !use_bm16 && matches!(scheme, Q::GgufIQ4XS | Q::GgufQ4K) && moe_swz64x32();
-    let use_bm32_bk64 = !use_bm16
-        && !use_swz
-        && matches!(scheme, Q::GgufIQ4XS | Q::GgufQ4K)
-        && moe_coalesced_bk64();
+    let (pipe, use_bm16, tile_m, tile_n) = moe_steel_grouped_pipe(k, scheme, bm16);
     let route = moe_route_buffer().expect("grouped MoE steel: route buffer");
     let ([_, offsets_at, cursors_at, sorted_at], _) = moe_route_layout();
     let tile32_at = moe_route_tile32_at();
@@ -10404,21 +10437,6 @@ pub(crate) fn encode_moe_grouped_steel(
     let block_bytes = scheme.gguf_block_bytes() as usize;
     let slab = ((k_dim * n) / block_elems * block_bytes) as u64;
     let (s_buf, s_off) = scale.unwrap_or((buffer, 0));
-    let pipe = match (scheme, use_bm16, use_bm16_bk32, use_swz, use_bm32_bk64) {
-        (Q::GgufQ8_0, _, _, _, _) => &k.q8_0_mm_grouped_steel_f16,
-        (Q::GgufNVFP4, _, _, _, _) => &k.nvfp4_mm_grouped_steel_f16,
-        (Q::GgufIQ4XS, true, true, _, _) => &k.iq4_xs_mm_grouped_steel_bm16_bk32_f16,
-        (Q::GgufIQ4XS, true, false, _, _) => &k.iq4_xs_mm_grouped_steel_bm16_f16,
-        (Q::GgufIQ4XS, false, _, true, _) => &k.iq4_xs_mm_grouped_swz64x32_f16,
-        (Q::GgufIQ4XS, false, _, false, true) => &k.iq4_xs_mm_grouped_steel_bm32_bk64_f16,
-        (Q::GgufIQ4XS, false, _, false, false) => &k.iq4_xs_mm_grouped_steel_f16,
-        (Q::GgufQ4K, true, true, _, _) => &k.q4k_mm_grouped_steel_bm16_bk32_f16,
-        (Q::GgufQ4K, true, false, _, _) => &k.q4k_mm_grouped_steel_bm16_f16,
-        (Q::GgufQ4K, false, _, true, _) => &k.q4k_mm_grouped_swz64x32_f16,
-        (Q::GgufQ4K, false, _, false, true) => &k.q4k_mm_grouped_steel_bm32_bk64_f16,
-        (Q::GgufQ4K, false, _, false, false) => &k.q4k_mm_grouped_steel_f16,
-        _ => unreachable!("grouped MoE steel scheme guard"),
-    };
     let set32 = |i: u64, v: usize| {
         enc.set_bytes(i, 4, &(v as u32) as *const u32 as *const std::ffi::c_void)
     };
@@ -10444,8 +10462,6 @@ pub(crate) fn encode_moe_grouped_steel(
     set32(17, sorted_at as usize);
     set32(18, direct_topk);
     set32(19, usize::from(x_is_f16));
-    let tile_m = if use_bm16 { 16u64 } else { 32u64 };
-    let tile_n = if use_bm16_bk32 { 32u64 } else { 64u64 };
     let max_tiles = (m as u64).div_ceil(tile_m) + num_experts as u64 + 1;
     enc.dispatch_thread_groups(
         crate::mtl::MTLSize {
@@ -10693,22 +10709,67 @@ pub(crate) fn gdn_ephemeral_state_bytes(graph: &Graph) -> usize {
 }
 
 #[repr(C)]
-struct GdnChunk32Args {
-    q_off: u64,
-    k_off: u64,
-    v_off: u64,
-    g_off: u64,
-    beta_off: u64,
-    state_off: u64,
-    dst_off: u64,
-    w_scr_off: u64,
-    u_scr_off: u64,
-    m_scr_off: u64,
-    g_scr_off: u64,
+#[derive(Clone, Copy)]
+pub(crate) struct GdnChunk32Args {
+    pub q_off: u64,
+    pub k_off: u64,
+    pub v_off: u64,
+    pub g_off: u64,
+    pub beta_off: u64,
+    pub state_off: u64,
+    pub dst_off: u64,
+    pub w_scr_off: u64,
+    pub u_scr_off: u64,
+    pub m_scr_off: u64,
+    pub g_scr_off: u64,
+    pub batch: u32,
+    pub seq: u32,
+    pub heads: u32,
+    pub use_carry: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gdn_chunk32_args(
+    q: usize,
+    k_off: usize,
+    v: usize,
+    g: usize,
+    beta: usize,
+    state: usize,
+    dst: usize,
     batch: u32,
     seq: u32,
     heads: u32,
-    use_carry: u32,
+    use_carry: bool,
+) -> (GdnChunk32Args, usize) {
+    let f32_idx = |byte_off: usize| -> u64 { (byte_off / 4) as u64 };
+    let num_chunks = seq.div_ceil(32) as usize;
+    let bh = (batch as usize) * (heads as usize);
+    let align64_f32 = |n: usize| -> usize { n.div_ceil(64) * 64 };
+    let w_scr_off = 0usize;
+    let u_scr_off = w_scr_off + align64_f32(bh * seq as usize * 128);
+    let m_scr_off = u_scr_off + align64_f32(bh * seq as usize * 128);
+    let g_scr_off = m_scr_off + align64_f32(bh * num_chunks * 1024);
+    (
+        GdnChunk32Args {
+            q_off: f32_idx(q),
+            k_off: f32_idx(k_off),
+            v_off: f32_idx(v),
+            g_off: f32_idx(g),
+            beta_off: f32_idx(beta),
+            state_off: f32_idx(state),
+            dst_off: f32_idx(dst),
+            w_scr_off: w_scr_off as u64,
+            u_scr_off: u_scr_off as u64,
+            m_scr_off: m_scr_off as u64,
+            g_scr_off: g_scr_off as u64,
+            batch,
+            seq,
+            heads,
+            use_carry: u32::from(use_carry),
+        },
+        num_chunks,
+    )
 }
 
 /// Shared eligibility predicate for chunk-32 WY-parallel GDN prefill.
@@ -10767,31 +10828,20 @@ pub(crate) fn encode_gated_delta_net(
     if gdn_prefers_chunk32(batch, seq, heads, state_size, gate_per_channel, save_checkpoints)
         && let Ok(scr) = k.gdn_chunk_scratch()
     {
-        let num_chunks = seq.div_ceil(32) as usize;
-        let bh = (batch as usize) * (heads as usize);
-        let align64_f32 = |n: usize| -> usize { n.div_ceil(64) * 64 };
-        let w_scr_off = 0usize;
-        let u_scr_off = w_scr_off + align64_f32(bh * seq as usize * 128);
-        let m_scr_off = u_scr_off + align64_f32(bh * seq as usize * 128);
-        let g_scr_off = m_scr_off + align64_f32(bh * num_chunks * 1024);
-        let args = GdnChunk32Args {
-                q_off: f32_idx(q),
-                k_off: f32_idx(k_off),
-                v_off: f32_idx(v),
-                g_off: f32_idx(g),
-                beta_off: f32_idx(beta),
-                state_off: f32_idx(state),
-                dst_off: f32_idx(dst),
-                w_scr_off: w_scr_off as u64,
-                u_scr_off: u_scr_off as u64,
-                m_scr_off: m_scr_off as u64,
-                g_scr_off: g_scr_off as u64,
-                batch,
-                seq,
-                heads,
-                use_carry: u32::from(use_carry),
-            };
-            let args_len = std::mem::size_of::<GdnChunk32Args>() as u64;
+        let (args, num_chunks) = gdn_chunk32_args(
+            q,
+            k_off,
+            v,
+            g,
+            beta,
+            state,
+            dst,
+            batch,
+            seq,
+            heads,
+            use_carry,
+        );
+        let args_len = std::mem::size_of::<GdnChunk32Args>() as u64;
             enc.set_compute_pipeline_state(&k.gated_delta_net_chunk32_prep);
             enc.set_buffer(0, Some(buffer), 0);
             enc.set_buffer(1, Some(scr), 0);
@@ -10974,7 +11024,7 @@ pub(crate) fn encode_qwen4_hc_collapse(
         (
             crate::mtl::MTLSize {
                 width: (args.d as u64).div_ceil(32),
-                height: (args.m as u64).div_ceil(32),
+                height: (args.m as u64).div_ceil(64),
                 depth: 1,
             },
             crate::mtl::MTLSize {
@@ -11052,7 +11102,8 @@ pub(crate) fn encode_qwen4_hc_combine_rms_norm_mix(
             },
         );
 
-        if total_n > 0 {
+        let mix_tiles = (args.n0 as u64).div_ceil(8) + (args.n1 as u64).div_ceil(8);
+        if mix_tiles > 0 {
             enc.set_compute_pipeline_state(&k.qwen4_hc_mix_q8_0_m8);
             enc.set_buffer(0, Some(arena), 0);
             enc.set_bytes(
@@ -11064,7 +11115,7 @@ pub(crate) fn encode_qwen4_hc_combine_rms_norm_mix(
             enc.set_buffer(3, Some(wbuf1), 0);
             enc.dispatch_thread_groups(
                 crate::mtl::MTLSize {
-                    width: total_n,
+                    width: mix_tiles,
                     height: 1,
                     depth: 1,
                 },
