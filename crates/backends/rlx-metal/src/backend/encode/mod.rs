@@ -647,207 +647,220 @@ impl MetalExecutable {
         #[allow(unused_assignments)]
         let mut thunks_dispatched = 0usize;
 
-        let flush_deferred_host =
-            |cmd_buf: &mut crate::mtl::CommandBuffer,
-             enc: &mut Option<crate::mtl::ComputeCommandEncoder>,
-             deferred: &mut Vec<DeferredHostOp>,
-             trace_cbs: &mut u32| {
-                if deferred.is_empty() {
-                    return;
-                }
-                if let Some(active) = enc.take() {
-                    active.end_encoding();
-                }
-                if trace {
-                    *trace_cbs += 1;
-                    eprintln!(
-                        "[metal-trace-sync] thunks={trace_thunks} at_thunk=? name=deferred_host"
-                    );
-                }
-                cmd_buf.commit();
-                cmd_buf.wait_until_completed();
-                let arena_ptr = self.arena.buffer.contents() as *mut u8;
-                for op in deferred.drain(..) {
-                    match op {
-                        DeferredHostOp::GatedDeltaNet {
-                            q,
-                            k_off,
-                            v,
-                            g,
-                            beta,
-                            state_byte,
-                            dst,
-                            batch,
-                            seq,
-                            heads,
-                            state_size,
-                            f16,
-                            gate_per_channel,
-                            carry_state,
-                            save_checkpoints,
-                        } => unsafe {
-                            if f16 {
-                                rlx_cpu::thunk::execute_gated_delta_net_f16(
-                                    q,
-                                    k_off,
-                                    v,
-                                    g,
-                                    beta,
-                                    state_byte,
-                                    dst,
-                                    batch as usize,
-                                    seq as usize,
-                                    heads as usize,
-                                    state_size as usize,
-                                    arena_ptr,
-                                );
-                            } else {
-                                rlx_cpu::thunk::execute_gated_delta_net_f32_with_ckpt(
-                                    q,
-                                    k_off,
-                                    v,
-                                    g,
-                                    beta,
-                                    state_byte,
-                                    dst,
-                                    batch as usize,
-                                    seq as usize,
-                                    heads as usize,
-                                    state_size as usize,
-                                    gate_per_channel,
-                                    carry_state,
-                                    save_checkpoints,
-                                    arena_ptr,
-                                );
-                            }
-                        },
-                        DeferredHostOp::SelectiveScan {
+        let flush_deferred_host = |cmd_buf: &mut crate::mtl::CommandBuffer,
+                                   enc: &mut Option<crate::mtl::ComputeCommandEncoder>,
+                                   deferred: &mut Vec<DeferredHostOp>,
+                                   trace_cbs: &mut u32| {
+            if deferred.is_empty() {
+                return;
+            }
+            if let Some(active) = enc.take() {
+                active.end_encoding();
+            }
+            if trace {
+                *trace_cbs += 1;
+                eprintln!("[metal-trace-sync] thunks={trace_thunks} at_thunk=? name=deferred_host");
+            }
+            cmd_buf.commit();
+            cmd_buf.wait_until_completed();
+            let arena_ptr = self.arena.buffer.contents() as *mut u8;
+            for op in deferred.drain(..) {
+                match op {
+                    DeferredHostOp::GatedDeltaNet {
+                        q,
+                        k_off,
+                        v,
+                        g,
+                        beta,
+                        state_byte,
+                        dst,
+                        batch,
+                        seq,
+                        heads,
+                        state_size,
+                        f16,
+                        gate_per_channel,
+                        carry_state,
+                        save_checkpoints,
+                    } => unsafe {
+                        if f16 {
+                            rlx_cpu::thunk::execute_gated_delta_net_f16(
+                                q,
+                                k_off,
+                                v,
+                                g,
+                                beta,
+                                state_byte,
+                                dst,
+                                batch as usize,
+                                seq as usize,
+                                heads as usize,
+                                state_size as usize,
+                                arena_ptr,
+                            );
+                        } else {
+                            rlx_cpu::thunk::execute_gated_delta_net_f32_with_ckpt(
+                                q,
+                                k_off,
+                                v,
+                                g,
+                                beta,
+                                state_byte,
+                                dst,
+                                batch as usize,
+                                seq as usize,
+                                heads as usize,
+                                state_size as usize,
+                                gate_per_channel,
+                                carry_state,
+                                save_checkpoints,
+                                arena_ptr,
+                            );
+                        }
+                    },
+                    DeferredHostOp::SelectiveScan {
+                        x,
+                        delta,
+                        a,
+                        b,
+                        c,
+                        dst,
+                        batch,
+                        seq,
+                        hidden,
+                        state_size,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_selective_scan_f32(
                             x,
                             delta,
                             a,
                             b,
                             c,
                             dst,
-                            batch,
-                            seq,
-                            hidden,
-                            state_size,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_selective_scan_f32(
-                                x,
-                                delta,
-                                a,
-                                b,
-                                c,
-                                dst,
-                                batch as usize,
-                                seq as usize,
-                                hidden as usize,
-                                state_size as usize,
-                                arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::Sample {
+                            batch as usize,
+                            seq as usize,
+                            hidden as usize,
+                            state_size as usize,
+                            arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::Sample {
+                        logits,
+                        dst,
+                        batch,
+                        vocab,
+                        top_k,
+                        top_p,
+                        temperature,
+                        seed,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_sample_f32(
                             logits,
                             dst,
-                            batch,
-                            vocab,
-                            top_k,
+                            batch as usize,
+                            vocab as usize,
+                            top_k as usize,
                             top_p,
                             temperature,
                             seed,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_sample_f32(
-                                logits,
-                                dst,
-                                batch as usize,
-                                vocab as usize,
-                                top_k as usize,
-                                top_p,
-                                temperature,
-                                seed,
-                                arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::Reverse {
+                            arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::Reverse {
+                        src,
+                        dst,
+                        dims,
+                        rev_mask,
+                        elem_bytes,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_reverse(
                             src,
                             dst,
-                            dims,
-                            rev_mask,
-                            elem_bytes,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_reverse(
-                                src,
-                                dst,
-                                &dims,
-                                &rev_mask,
-                                elem_bytes as usize,
-                                arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::Pad {
+                            &dims,
+                            &rev_mask,
+                            elem_bytes as usize,
+                            arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::Pad {
+                        src,
+                        dst,
+                        in_dims,
+                        before,
+                        after,
+                        mode,
+                        fill,
+                        elem_bytes,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_pad(
                             src,
                             dst,
-                            in_dims,
-                            before,
-                            after,
+                            &in_dims,
+                            &before,
+                            &after,
                             mode,
-                            fill,
-                            elem_bytes,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_pad(
-                                src,
-                                dst,
-                                &in_dims,
-                                &before,
-                                &after,
-                                mode,
-                                &fill,
-                                elem_bytes as usize,
-                                arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::Slice {
+                            &fill,
+                            elem_bytes as usize,
+                            arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::Slice {
+                        src,
+                        dst,
+                        in_dims,
+                        axis,
+                        start,
+                        len,
+                        step,
+                        elem_bytes,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_slice(
                             src,
                             dst,
-                            in_dims,
-                            axis,
-                            start,
-                            len,
+                            &in_dims,
+                            axis as usize,
+                            start as usize,
+                            len as usize,
                             step,
-                            elem_bytes,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_slice(
-                                src,
-                                dst,
-                                &in_dims,
-                                axis as usize,
-                                start as usize,
-                                len as usize,
-                                step,
-                                elem_bytes as usize,
-                                arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::ArgReduce {
+                            elem_bytes as usize,
+                            arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::ArgReduce {
+                        src,
+                        dst,
+                        outer,
+                        reduced,
+                        inner,
+                        is_max,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_argreduce_f32(
                             src,
                             dst,
-                            outer,
-                            reduced,
-                            inner,
+                            outer as usize,
+                            reduced as usize,
+                            inner as usize,
                             is_max,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_argreduce_f32(
-                                src,
-                                dst,
-                                outer as usize,
-                                reduced as usize,
-                                inner as usize,
-                                is_max,
-                                arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::Lstm {
+                            arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::Lstm {
+                        x,
+                        w_ih,
+                        w_hh,
+                        bias,
+                        h0,
+                        c0,
+                        dst,
+                        batch,
+                        seq,
+                        input_size,
+                        hidden,
+                        num_layers,
+                        bidirectional,
+                        carry,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_lstm_f32(
                             x,
                             w_ih,
                             w_hh,
@@ -855,33 +868,33 @@ impl MetalExecutable {
                             h0,
                             c0,
                             dst,
-                            batch,
-                            seq,
-                            input_size,
-                            hidden,
-                            num_layers,
+                            batch as usize,
+                            seq as usize,
+                            input_size as usize,
+                            hidden as usize,
+                            num_layers as usize,
                             bidirectional,
                             carry,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_lstm_f32(
-                                x,
-                                w_ih,
-                                w_hh,
-                                bias,
-                                h0,
-                                c0,
-                                dst,
-                                batch as usize,
-                                seq as usize,
-                                input_size as usize,
-                                hidden as usize,
-                                num_layers as usize,
-                                bidirectional,
-                                carry,
-                                arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::Gru {
+                            arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::Gru {
+                        x,
+                        w_ih,
+                        w_hh,
+                        b_ih,
+                        b_hh,
+                        h0,
+                        dst,
+                        batch,
+                        seq,
+                        input_size,
+                        hidden,
+                        num_layers,
+                        bidirectional,
+                        carry,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_gru_f32(
                             x,
                             w_ih,
                             w_hh,
@@ -889,108 +902,104 @@ impl MetalExecutable {
                             b_hh,
                             h0,
                             dst,
-                            batch,
-                            seq,
-                            input_size,
-                            hidden,
-                            num_layers,
+                            batch as usize,
+                            seq as usize,
+                            input_size as usize,
+                            hidden as usize,
+                            num_layers as usize,
                             bidirectional,
                             carry,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_gru_f32(
-                                x,
-                                w_ih,
-                                w_hh,
-                                b_ih,
-                                b_hh,
-                                h0,
-                                dst,
-                                batch as usize,
-                                seq as usize,
-                                input_size as usize,
-                                hidden as usize,
-                                num_layers as usize,
-                                bidirectional,
-                                carry,
-                                arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::Rnn {
+                            arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::Rnn {
+                        x,
+                        w_ih,
+                        w_hh,
+                        bias,
+                        h0,
+                        dst,
+                        batch,
+                        seq,
+                        input_size,
+                        hidden,
+                        num_layers,
+                        bidirectional,
+                        carry,
+                        relu,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_rnn_f32(
                             x,
                             w_ih,
                             w_hh,
                             bias,
                             h0,
                             dst,
-                            batch,
-                            seq,
-                            input_size,
-                            hidden,
-                            num_layers,
+                            batch as usize,
+                            seq as usize,
+                            input_size as usize,
+                            hidden as usize,
+                            num_layers as usize,
                             bidirectional,
                             carry,
                             relu,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_rnn_f32(
-                                x,
-                                w_ih,
-                                w_hh,
-                                bias,
-                                h0,
-                                dst,
-                                batch as usize,
-                                seq as usize,
-                                input_size as usize,
-                                hidden as usize,
-                                num_layers as usize,
-                                bidirectional,
-                                carry,
-                                relu,
-                                arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::Mamba2 {
+                            arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::Mamba2 {
+                        x,
+                        dt,
+                        a,
+                        b,
+                        c,
+                        dst,
+                        batch,
+                        seq,
+                        heads,
+                        head_dim,
+                        state_size,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_mamba2_f32(
                             x,
                             dt,
                             a,
                             b,
                             c,
                             dst,
-                            batch,
-                            seq,
-                            heads,
-                            head_dim,
-                            state_size,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_mamba2_f32(
-                                x,
-                                dt,
-                                a,
-                                b,
-                                c,
-                                dst,
-                                batch as usize,
-                                seq as usize,
-                                heads as usize,
-                                head_dim as usize,
-                                state_size as usize,
-                                arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::DequantMatMulGguf {
-                            x,
-                            w_q,
-                            dst,
-                            m,
-                            k,
-                            n,
-                            scheme,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_dequant_matmul_gguf_f32(
-                                x, w_q, dst, m, k, n, scheme, arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::DequantGroupedMatMulGguf {
+                            batch as usize,
+                            seq as usize,
+                            heads as usize,
+                            head_dim as usize,
+                            state_size as usize,
+                            arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::DequantMatMulGguf {
+                        x,
+                        w_q,
+                        dst,
+                        m,
+                        k,
+                        n,
+                        scheme,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_dequant_matmul_gguf_f32(
+                            x, w_q, dst, m, k, n, scheme, arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::DequantGroupedMatMulGguf {
+                        input,
+                        w_q,
+                        expert_idx,
+                        dst,
+                        m,
+                        k,
+                        n,
+                        num_experts,
+                        scheme,
+                        scale,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_dequant_grouped_matmul_gguf_f32(
                             input,
                             w_q,
                             expert_idx,
@@ -1000,41 +1009,44 @@ impl MetalExecutable {
                             n,
                             num_experts,
                             scheme,
-                            scale,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_dequant_grouped_matmul_gguf_f32(
-                                input,
-                                w_q,
-                                expert_idx,
-                                dst,
-                                m,
-                                k,
-                                n,
-                                num_experts,
-                                scheme,
-                                arena_ptr,
-                            );
-                            // The per-expert outer scale, on the host: the same
-                            // single f32 multiply per element the decomposed
-                            // graph's `Mul` did.
-                            if let Some(s_off) = scale {
-                                let idx = arena_ptr.add(expert_idx) as *const f32;
-                                let sc = arena_ptr.add(s_off) as *const f32;
-                                let out = arena_ptr.add(dst) as *mut f32;
-                                for i in 0..m {
-                                    let e = *idx.add(i) as usize;
-                                    if e >= num_experts {
-                                        continue;
-                                    }
-                                    let k = *sc.add(e);
-                                    for j in 0..n {
-                                        let at = i * n + j;
-                                        *out.add(at) = *out.add(at) * k;
-                                    }
+                            arena_ptr,
+                        );
+                        // The per-expert outer scale, on the host: the same
+                        // single f32 multiply per element the decomposed
+                        // graph's `Mul` did.
+                        if let Some(s_off) = scale {
+                            let idx = arena_ptr.add(expert_idx) as *const f32;
+                            let sc = arena_ptr.add(s_off) as *const f32;
+                            let out = arena_ptr.add(dst) as *mut f32;
+                            for i in 0..m {
+                                let e = *idx.add(i) as usize;
+                                if e >= num_experts {
+                                    continue;
+                                }
+                                let k = *sc.add(e);
+                                for j in 0..n {
+                                    let at = i * n + j;
+                                    *out.add(at) = *out.add(at) * k;
                                 }
                             }
-                        },
-                        DeferredHostOp::DequantGroupedMatMulMlx {
+                        }
+                    },
+                    DeferredHostOp::DequantGroupedMatMulMlx {
+                        input,
+                        w_q,
+                        scale,
+                        zp,
+                        expert_idx,
+                        dst,
+                        m,
+                        k,
+                        n,
+                        num_experts,
+                        slab_bytes,
+                        scheme,
+                        scale_bf16,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_dequant_grouped_matmul_mlx_f32(
                             input,
                             w_q,
                             scale,
@@ -1048,25 +1060,22 @@ impl MetalExecutable {
                             slab_bytes,
                             scheme,
                             scale_bf16,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_dequant_grouped_matmul_mlx_f32(
-                                input,
-                                w_q,
-                                scale,
-                                zp,
-                                expert_idx,
-                                dst,
-                                m,
-                                k,
-                                n,
-                                num_experts,
-                                slab_bytes,
-                                scheme,
-                                scale_bf16,
-                                arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::DequantMatMulInt8 {
+                            arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::DequantMatMulInt8 {
+                        x,
+                        w_q,
+                        scale,
+                        zp,
+                        dst,
+                        m,
+                        k,
+                        n,
+                        block_size,
+                        is_asymmetric,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_dequant_matmul_int8_f32(
                             x,
                             w_q,
                             scale,
@@ -1077,22 +1086,22 @@ impl MetalExecutable {
                             n,
                             block_size,
                             is_asymmetric,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_dequant_matmul_int8_f32(
-                                x,
-                                w_q,
-                                scale,
-                                zp,
-                                dst,
-                                m,
-                                k,
-                                n,
-                                block_size,
-                                is_asymmetric,
-                                arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::DequantMatMulInt4 {
+                            arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::DequantMatMulInt4 {
+                        x,
+                        w_q,
+                        scale,
+                        zp,
+                        dst,
+                        m,
+                        k,
+                        n,
+                        block_size,
+                        is_asymmetric,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_dequant_matmul_int4_f32(
                             x,
                             w_q,
                             scale,
@@ -1103,36 +1112,34 @@ impl MetalExecutable {
                             n,
                             block_size,
                             is_asymmetric,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_dequant_matmul_int4_f32(
-                                x,
-                                w_q,
-                                scale,
-                                zp,
-                                dst,
-                                m,
-                                k,
-                                n,
-                                block_size,
-                                is_asymmetric,
-                                arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::DequantMatMulFp8 {
-                            x,
-                            w_q,
-                            scale,
-                            dst,
-                            m,
-                            k,
-                            n,
-                            e5m2,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_dequant_matmul_fp8_f32(
-                                x, w_q, scale, dst, m, k, n, e5m2, arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::DequantMatMulNvfp4 {
+                            arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::DequantMatMulFp8 {
+                        x,
+                        w_q,
+                        scale,
+                        dst,
+                        m,
+                        k,
+                        n,
+                        e5m2,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_dequant_matmul_fp8_f32(
+                            x, w_q, scale, dst, m, k, n, e5m2, arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::DequantMatMulNvfp4 {
+                        x,
+                        w_q,
+                        scale,
+                        global_scale,
+                        dst,
+                        m,
+                        k,
+                        n,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_dequant_matmul_nvfp4_f32(
                             x,
                             w_q,
                             scale,
@@ -1141,245 +1148,226 @@ impl MetalExecutable {
                             m,
                             k,
                             n,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_dequant_matmul_nvfp4_f32(
-                                x,
-                                w_q,
-                                scale,
-                                global_scale,
-                                dst,
-                                m,
-                                k,
-                                n,
-                                arena_ptr,
+                            arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::DequantMatMulMxFp4x2 {
+                        x,
+                        w_q,
+                        scale,
+                        dst,
+                        m,
+                        k,
+                        n,
+                        group,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_dequant_matmul_mxfp4x2_f32(
+                            x, w_q, scale, dst, m, k, n, group, arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::DequantMatMulMlx {
+                        x,
+                        w_q,
+                        scale,
+                        zp,
+                        dst,
+                        m,
+                        k,
+                        n,
+                        scheme,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_dequant_matmul_mlx_f32(
+                            x, w_q, scale, zp, dst, m, k, n, scheme, arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::ScaledMatMul {
+                        lhs,
+                        rhs,
+                        lhs_scale,
+                        rhs_scale,
+                        bias,
+                        dst,
+                        m,
+                        k,
+                        n,
+                        has_bias,
+                        lhs_fmt,
+                        rhs_fmt,
+                        layout,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_scaled_matmul_f32(
+                            lhs, rhs, lhs_scale, rhs_scale, bias, dst, m, k, n, has_bias, lhs_fmt,
+                            rhs_fmt, layout, arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::ScaledQuantize {
+                        x,
+                        scale,
+                        dst,
+                        rows,
+                        cols,
+                        fmt,
+                        layout,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_scaled_quantize_f32(
+                            x, scale, dst, rows, cols, fmt, layout, arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::ScaledDequantize {
+                        codes,
+                        scale,
+                        dst,
+                        rows,
+                        cols,
+                        fmt,
+                        layout,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_scaled_dequantize_f32(
+                            codes, scale, dst, rows, cols, fmt, layout, arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::ScaledQuantScale {
+                        x,
+                        dst,
+                        rows,
+                        cols,
+                        fmt,
+                        layout,
+                    } => unsafe {
+                        rlx_cpu::thunk::execute_scaled_quant_scale_f32(
+                            x, dst, rows, cols, fmt, layout, arena_ptr,
+                        );
+                    },
+                    DeferredHostOp::Memcpy { src, dst, bytes } => unsafe {
+                        if bytes > 0 {
+                            std::ptr::copy_nonoverlapping(
+                                arena_ptr.add(src),
+                                arena_ptr.add(dst),
+                                bytes,
                             );
-                        },
-                        DeferredHostOp::DequantMatMulMxFp4x2 {
-                            x,
-                            w_q,
-                            scale,
-                            dst,
-                            m,
-                            k,
-                            n,
-                            group,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_dequant_matmul_mxfp4x2_f32(
-                                x, w_q, scale, dst, m, k, n, group, arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::DequantMatMulMlx {
-                            x,
-                            w_q,
-                            scale,
-                            zp,
-                            dst,
-                            m,
-                            k,
-                            n,
-                            scheme,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_dequant_matmul_mlx_f32(
-                                x, w_q, scale, zp, dst, m, k, n, scheme, arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::ScaledMatMul {
-                            lhs,
-                            rhs,
-                            lhs_scale,
-                            rhs_scale,
-                            bias,
-                            dst,
-                            m,
-                            k,
-                            n,
-                            has_bias,
-                            lhs_fmt,
-                            rhs_fmt,
-                            layout,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_scaled_matmul_f32(
-                                lhs, rhs, lhs_scale, rhs_scale, bias, dst, m, k, n, has_bias,
-                                lhs_fmt, rhs_fmt, layout, arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::ScaledQuantize {
-                            x,
-                            scale,
-                            dst,
-                            rows,
-                            cols,
-                            fmt,
-                            layout,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_scaled_quantize_f32(
-                                x, scale, dst, rows, cols, fmt, layout, arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::ScaledDequantize {
-                            codes,
-                            scale,
-                            dst,
-                            rows,
-                            cols,
-                            fmt,
-                            layout,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_scaled_dequantize_f32(
-                                codes, scale, dst, rows, cols, fmt, layout, arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::ScaledQuantScale {
-                            x,
-                            dst,
-                            rows,
-                            cols,
-                            fmt,
-                            layout,
-                        } => unsafe {
-                            rlx_cpu::thunk::execute_scaled_quant_scale_f32(
-                                x, dst, rows, cols, fmt, layout, arena_ptr,
-                            );
-                        },
-                        DeferredHostOp::Memcpy { src, dst, bytes } => unsafe {
-                            if bytes > 0 {
-                                std::ptr::copy_nonoverlapping(
-                                    arena_ptr.add(src),
-                                    arena_ptr.add(dst),
-                                    bytes,
-                                );
+                        }
+                    },
+                    DeferredHostOp::ActivationHost { data, len, act } => unsafe {
+                        let len = len as usize;
+                        let d =
+                            std::slice::from_raw_parts_mut(arena_ptr.add(data) as *mut f32, len);
+                        use rlx_ir::op::Activation;
+                        match act {
+                            Activation::Gelu => rlx_cpu::kernels::par_gelu_inplace(d),
+                            Activation::GeluApprox => rlx_cpu::kernels::par_gelu_approx_inplace(d),
+                            Activation::Silu => rlx_cpu::kernels::par_silu_inplace(d),
+                            _ => {}
+                        }
+                    },
+                    DeferredHostOp::GeluApproxHost { src, dst, len } => unsafe {
+                        let len = len as usize;
+                        let s = std::slice::from_raw_parts(arena_ptr.add(src) as *const f32, len);
+                        let d = std::slice::from_raw_parts_mut(arena_ptr.add(dst) as *mut f32, len);
+                        rlx_cpu::kernels::par_gelu_approx_out(s, d);
+                    },
+                    DeferredHostOp::BinaryHost {
+                        lhs,
+                        rhs,
+                        dst,
+                        len,
+                        op,
+                    } => unsafe {
+                        let len = len as usize;
+                        let a = std::slice::from_raw_parts(arena_ptr.add(lhs) as *const f32, len);
+                        let b = std::slice::from_raw_parts(arena_ptr.add(rhs) as *const f32, len);
+                        let c = std::slice::from_raw_parts_mut(arena_ptr.add(dst) as *mut f32, len);
+                        use rlx_ir::op::BinaryOp;
+                        for i in 0..len {
+                            c[i] = match op {
+                                BinaryOp::Add => a[i] + b[i],
+                                BinaryOp::Mul => a[i] * b[i],
+                                BinaryOp::Sub => a[i] - b[i],
+                                BinaryOp::Div => a[i] / b[i],
+                                _ => a[i],
+                            };
+                        }
+                    },
+                    DeferredHostOp::ConcatLastax {
+                        dst,
+                        outer,
+                        dst_axis,
+                        segments,
+                    } => unsafe {
+                        let dst_base = arena_ptr.add(dst);
+                        let dst_stride = dst_axis as usize * std::mem::size_of::<f32>();
+                        for o in 0..outer as usize {
+                            let mut col = 0usize;
+                            for &(src_off, src_axis) in &segments {
+                                let src_axis = src_axis as usize;
+                                let row_bytes = src_axis * std::mem::size_of::<f32>();
+                                let src_row = arena_ptr.add(src_off).add(o * row_bytes);
+                                let dst_row =
+                                    dst_base.add(o * dst_stride + col * std::mem::size_of::<f32>());
+                                std::ptr::copy_nonoverlapping(src_row, dst_row, row_bytes);
+                                col += src_axis;
                             }
-                        },
-                        DeferredHostOp::ActivationHost { data, len, act } => unsafe {
-                            let len = len as usize;
-                            let d = std::slice::from_raw_parts_mut(
-                                arena_ptr.add(data) as *mut f32,
-                                len,
+                        }
+                    },
+                    DeferredHostOp::ConcatMidAxis {
+                        dst,
+                        outer,
+                        dst_axis,
+                        inner,
+                        segments,
+                    } => unsafe {
+                        let inner_b = inner as usize * std::mem::size_of::<f32>();
+                        let dst_base = arena_ptr.add(dst);
+                        let dst_stride = dst_axis as usize * inner_b;
+                        for o in 0..outer as usize {
+                            let mut axis_off = 0usize;
+                            for &(src_off, src_axis) in &segments {
+                                let src_per_outer = src_axis as usize * inner_b;
+                                let src_row = arena_ptr.add(src_off).add(o * src_per_outer);
+                                let dst_row = dst_base.add(o * dst_stride + axis_off * inner_b);
+                                std::ptr::copy_nonoverlapping(src_row, dst_row, src_per_outer);
+                                axis_off += src_axis as usize;
+                            }
+                        }
+                    },
+                    DeferredHostOp::Transpose2d {
+                        src,
+                        dst,
+                        rows,
+                        cols,
+                    } => unsafe {
+                        let src_base = arena_ptr.add(src) as *const f32;
+                        let dst_base = arena_ptr.add(dst) as *mut f32;
+                        let rows = rows as usize;
+                        let cols = cols as usize;
+                        for r in 0..rows {
+                            for c in 0..cols {
+                                *dst_base.add(c * rows + r) = *src_base.add(r * cols + c);
+                            }
+                        }
+                    },
+                    DeferredHostOp::NarrowLastAxis {
+                        src,
+                        dst,
+                        outer,
+                        src_axis,
+                        start,
+                        len,
+                    } => unsafe {
+                        let row_bytes = len as usize * std::mem::size_of::<f32>();
+                        let src_stride = src_axis as usize * std::mem::size_of::<f32>();
+                        let src_start = start as usize * std::mem::size_of::<f32>();
+                        for o in 0..outer as usize {
+                            std::ptr::copy_nonoverlapping(
+                                arena_ptr.add(src + o * src_stride + src_start),
+                                arena_ptr.add(dst + o * row_bytes),
+                                row_bytes,
                             );
-                            use rlx_ir::op::Activation;
-                            match act {
-                                Activation::Gelu => rlx_cpu::kernels::par_gelu_inplace(d),
-                                Activation::GeluApprox => {
-                                    rlx_cpu::kernels::par_gelu_approx_inplace(d)
-                                }
-                                Activation::Silu => rlx_cpu::kernels::par_silu_inplace(d),
-                                _ => {}
-                            }
-                        },
-                        DeferredHostOp::GeluApproxHost { src, dst, len } => unsafe {
-                            let len = len as usize;
-                            let s =
-                                std::slice::from_raw_parts(arena_ptr.add(src) as *const f32, len);
-                            let d =
-                                std::slice::from_raw_parts_mut(arena_ptr.add(dst) as *mut f32, len);
-                            rlx_cpu::kernels::par_gelu_approx_out(s, d);
-                        },
-                        DeferredHostOp::BinaryHost {
-                            lhs,
-                            rhs,
-                            dst,
-                            len,
-                            op,
-                        } => unsafe {
-                            let len = len as usize;
-                            let a =
-                                std::slice::from_raw_parts(arena_ptr.add(lhs) as *const f32, len);
-                            let b =
-                                std::slice::from_raw_parts(arena_ptr.add(rhs) as *const f32, len);
-                            let c =
-                                std::slice::from_raw_parts_mut(arena_ptr.add(dst) as *mut f32, len);
-                            use rlx_ir::op::BinaryOp;
-                            for i in 0..len {
-                                c[i] = match op {
-                                    BinaryOp::Add => a[i] + b[i],
-                                    BinaryOp::Mul => a[i] * b[i],
-                                    BinaryOp::Sub => a[i] - b[i],
-                                    BinaryOp::Div => a[i] / b[i],
-                                    _ => a[i],
-                                };
-                            }
-                        },
-                        DeferredHostOp::ConcatLastax {
-                            dst,
-                            outer,
-                            dst_axis,
-                            segments,
-                        } => unsafe {
-                            let dst_base = arena_ptr.add(dst);
-                            let dst_stride = dst_axis as usize * std::mem::size_of::<f32>();
-                            for o in 0..outer as usize {
-                                let mut col = 0usize;
-                                for &(src_off, src_axis) in &segments {
-                                    let src_axis = src_axis as usize;
-                                    let row_bytes = src_axis * std::mem::size_of::<f32>();
-                                    let src_row = arena_ptr.add(src_off).add(o * row_bytes);
-                                    let dst_row = dst_base
-                                        .add(o * dst_stride + col * std::mem::size_of::<f32>());
-                                    std::ptr::copy_nonoverlapping(src_row, dst_row, row_bytes);
-                                    col += src_axis;
-                                }
-                            }
-                        },
-                        DeferredHostOp::ConcatMidAxis {
-                            dst,
-                            outer,
-                            dst_axis,
-                            inner,
-                            segments,
-                        } => unsafe {
-                            let inner_b = inner as usize * std::mem::size_of::<f32>();
-                            let dst_base = arena_ptr.add(dst);
-                            let dst_stride = dst_axis as usize * inner_b;
-                            for o in 0..outer as usize {
-                                let mut axis_off = 0usize;
-                                for &(src_off, src_axis) in &segments {
-                                    let src_per_outer = src_axis as usize * inner_b;
-                                    let src_row = arena_ptr.add(src_off).add(o * src_per_outer);
-                                    let dst_row = dst_base.add(o * dst_stride + axis_off * inner_b);
-                                    std::ptr::copy_nonoverlapping(src_row, dst_row, src_per_outer);
-                                    axis_off += src_axis as usize;
-                                }
-                            }
-                        },
-                        DeferredHostOp::Transpose2d {
-                            src,
-                            dst,
-                            rows,
-                            cols,
-                        } => unsafe {
-                            let src_base = arena_ptr.add(src) as *const f32;
-                            let dst_base = arena_ptr.add(dst) as *mut f32;
-                            let rows = rows as usize;
-                            let cols = cols as usize;
-                            for r in 0..rows {
-                                for c in 0..cols {
-                                    *dst_base.add(c * rows + r) = *src_base.add(r * cols + c);
-                                }
-                            }
-                        },
-                        DeferredHostOp::NarrowLastAxis {
-                            src,
-                            dst,
-                            outer,
-                            src_axis,
-                            start,
-                            len,
-                        } => unsafe {
-                            let row_bytes = len as usize * std::mem::size_of::<f32>();
-                            let src_stride = src_axis as usize * std::mem::size_of::<f32>();
-                            let src_start = start as usize * std::mem::size_of::<f32>();
-                            for o in 0..outer as usize {
-                                std::ptr::copy_nonoverlapping(
-                                    arena_ptr.add(src + o * src_stride + src_start),
-                                    arena_ptr.add(dst + o * row_bytes),
-                                    row_bytes,
-                                );
-                            }
-                        },
-                    }
+                        }
+                    },
                 }
-                *cmd_buf = dev.queue.new_command_buffer().to_owned();
-            };
+            }
+            *cmd_buf = dev.queue.new_command_buffer().to_owned();
+        };
 
         macro_rules! e {
             () => {{
@@ -1617,8 +1605,8 @@ impl MetalExecutable {
                 if fence {
                     unsafe {
                         use objc::{msg_send, runtime::Object, sel, sel_impl};
-                        let obj = e!() as *const crate::mtl::ComputeCommandEncoderRef
-                            as *mut Object;
+                        let obj =
+                            e!() as *const crate::mtl::ComputeCommandEncoderRef as *mut Object;
                         let _: () = msg_send![obj, memoryBarrierWithScope: 1u64];
                     }
                     barriers_emitted += 1;
@@ -1632,16 +1620,14 @@ impl MetalExecutable {
                     &self.arena.buffer,
                     self.weight_buffer.as_ref(),
                 );
-                range.segment.execute_on(
-                    e!(),
-                    &self.arena.buffer,
-                    self.weight_buffer.as_ref(),
-                );
+                range
+                    .segment
+                    .execute_on(e!(), &self.arena.buffer, self.weight_buffer.as_ref());
                 if fence {
                     unsafe {
                         use objc::{msg_send, runtime::Object, sel, sel_impl};
-                        let obj = e!() as *const crate::mtl::ComputeCommandEncoderRef
-                            as *mut Object;
+                        let obj =
+                            e!() as *const crate::mtl::ComputeCommandEncoderRef as *mut Object;
                         let _: () = msg_send![obj, memoryBarrierWithScope: 1u64];
                     }
                     barriers_emitted += 1;
@@ -1993,22 +1979,80 @@ impl MetalExecutable {
                             nu,
                         );
                     } else if b_f16 && matches!(dt, HalfFlag::F32) {
-                        // Native F16-weight sgemm — no per-step full-matrix cast.
                         let (a_buf, a_off) = self.resolve_off(a);
                         let (b_buf, b_off) = self.resolve_off(b);
                         let (c_buf, c_off) = self.resolve_off(c);
-                        crate::blas::metal_sgemm_f16w_bufs(
-                            e!(),
-                            a_buf,
-                            a_off,
-                            b_buf,
-                            b_off,
-                            c_buf,
-                            c_off,
-                            mu,
-                            ku,
-                            nu,
+                        let cap_bytes = crate::kernels::Kernels::MPS_F16_X_BYTES
+                            + crate::kernels::Kernels::MPS_F16_W_BYTES;
+                        let force_precise = matches!(
+                            crate::cost::sgemm_variant_override(),
+                            Some(crate::cost::SgemmVariant::Naive)
                         );
+                        let use_f16w_mps = mu >= 64
+                            && ku.is_multiple_of(8)
+                            && nu.is_multiple_of(4)
+                            && ku * 2 <= cap_bytes
+                            && !force_precise
+                            && rlx_ir::env::var("RLX_METAL_F16W_MPS").as_deref() != Some("0")
+                            && crate::mps_blas::mps_supports_matmul();
+                        if use_f16w_mps && let Ok(scr) = k.mps_f16_scratch() {
+                            let max_m_tile = (cap_bytes / (ku * 2)).max(1).min(mu);
+                            let mut m0 = 0usize;
+                            while m0 < mu {
+                                let mt = (mu - m0).min(max_m_tile);
+                                let elems = (mt * ku) as u32;
+                                let enc = e!();
+                                enc.set_compute_pipeline_state(&k.cast_f32_to_f16_vec4);
+                                enc.set_buffer(0, Some(a_buf), 0);
+                                let xu = (a_off + m0 * ku * 4) as u64;
+                                let sx = 0u64;
+                                enc.set_bytes(1, 8, &xu as *const u64 as *const _);
+                                enc.set_buffer(2, Some(scr), 0);
+                                enc.set_bytes(3, 8, &sx as *const u64 as *const _);
+                                enc.set_bytes(4, 4, &elems as *const u32 as *const _);
+                                let threads = (elems as u64).div_ceil(4);
+                                enc.dispatch_threads(
+                                    crate::mtl::MTLSize {
+                                        width: threads,
+                                        height: 1,
+                                        depth: 1,
+                                    },
+                                    crate::mtl::MTLSize {
+                                        width: 256u64.min(threads).max(1),
+                                        height: 1,
+                                        depth: 1,
+                                    },
+                                );
+                                end_msl!();
+                                crate::mps_blas::encode_mps_hgemm_f32out_nn_bufs(
+                                    &cmd_buf,
+                                    scr,
+                                    0,
+                                    b_buf,
+                                    b_off,
+                                    c_buf,
+                                    c_off + m0 * nu * 4,
+                                    mt,
+                                    ku,
+                                    nu,
+                                );
+                                m0 += mt;
+                            }
+                        } else {
+                            // Native F16-weight sgemm fallback — no per-step full-matrix cast.
+                            crate::blas::metal_sgemm_f16w_bufs(
+                                e!(),
+                                a_buf,
+                                a_off,
+                                b_buf,
+                                b_off,
+                                c_buf,
+                                c_off,
+                                mu,
+                                ku,
+                                nu,
+                            );
+                        }
                     } else if use_mps && matches!(dt, HalfFlag::F16) {
                         end_msl!();
                         // MPS GEMM helpers are single-buffer today; weight-split
@@ -2412,7 +2456,12 @@ impl MetalExecutable {
                         continue;
                     }
                     if arena_off_large(*src) || arena_off_large(*dst) {
-                        flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host, &mut trace_cbs);
+                        flush_deferred_host(
+                            &mut cmd_buf,
+                            &mut enc,
+                            &mut deferred_host,
+                            &mut trace_cbs,
+                        );
                         if let Some(active) = enc.take() {
                             active.end_encoding();
                         }
@@ -2456,7 +2505,12 @@ impl MetalExecutable {
                         && arena_off_large(*data)
                         && matches!(*dt, crate::thunk::HalfFlag::F32)
                     {
-                        flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host, &mut trace_cbs);
+                        flush_deferred_host(
+                            &mut cmd_buf,
+                            &mut enc,
+                            &mut deferred_host,
+                            &mut trace_cbs,
+                        );
                         if let Some(active) = enc.take() {
                             active.end_encoding();
                         }
@@ -5244,7 +5298,8 @@ impl MetalExecutable {
                     ) && let Ok(scratch) = k.sdpa_verify_scratch()
                     {
                         if rlx_ir::env::flag("RLX_METAL_ATTN_TRACE") {
-                            let n_part = crate::backend::encode::ops::sdpa_verify_m8_n_part(kv_seq_eff);
+                            let n_part =
+                                crate::backend::encode::ops::sdpa_verify_m8_n_part(kv_seq_eff);
                             eprintln!(
                                 "[metal-attn] PATH=verify-m8-d256 seq={seq} kv_seq={kv_seq_eff} n_part={n_part} kv_f16={kv_f16}"
                             );
@@ -8792,7 +8847,11 @@ impl MetalExecutable {
                     let use_q8_0_mm_f16 = use_q8_0_mm_sg && f16_mma;
                     let use_nvfp4_mm_f16 = use_nvfp4_mm_sg && f16_mma;
                     let use_q8_0_mm_f16_m8 = use_q8_0_mm_sg_small && m8_mma && n_u >= 16384;
-                    let use_q8_0_mm_f16_m8_k4 = use_q8_0_mm_sg_small && m8_mma && (1..16384).contains(&n_u) && k_u.is_multiple_of(128) && rlx_ir::env::var("RLX_METAL_Q8_M8_K4").as_deref() != Some("0");
+                    let use_q8_0_mm_f16_m8_k4 = use_q8_0_mm_sg_small
+                        && m8_mma
+                        && (1..16384).contains(&n_u)
+                        && k_u.is_multiple_of(128)
+                        && rlx_ir::env::var("RLX_METAL_Q8_M8_K4").as_deref() != Some("0");
                     let use_nvfp4_mm_f16_m8 = use_nvfp4_mm_small && m8_mma && n_u >= 16384;
                     // Steel `2×2` warp tiles (`RLX_METAL_STEEL_GEMM=1`): the
                     // same shapes, but a 32×32 sub-tile per warp and padded
@@ -9026,9 +9085,7 @@ impl MetalExecutable {
                             n: n_u,
                             scheme: *scheme,
                         });
-                    } else if use_prefill_mps_f16
-                        && let Ok(scr) = k.mps_f16_scratch()
-                    {
+                    } else if use_prefill_mps_f16 && let Ok(scr) = k.mps_f16_scratch() {
                         let x_elems = (m_u * k_u) as u32;
                         {
                             let enc = e!();
@@ -9042,8 +9099,16 @@ impl MetalExecutable {
                             enc.set_bytes(4, 4, &x_elems as *const u32 as *const _);
                             let threads = x_elems.div_ceil(4) as u64;
                             enc.dispatch_threads(
-                                crate::mtl::MTLSize { width: threads, height: 1, depth: 1 },
-                                crate::mtl::MTLSize { width: 256u64.min(threads).max(1), height: 1, depth: 1 },
+                                crate::mtl::MTLSize {
+                                    width: threads,
+                                    height: 1,
+                                    depth: 1,
+                                },
+                                crate::mtl::MTLSize {
+                                    width: 256u64.min(threads).max(1),
+                                    height: 1,
+                                    depth: 1,
+                                },
                             );
                         }
                         let blk_elems = scheme.gguf_block_size() as usize;
@@ -9078,7 +9143,11 @@ impl MetalExecutable {
                                         height: 1,
                                         depth: 1,
                                     },
-                                    crate::mtl::MTLSize { width: 256, height: 1, depth: 1 },
+                                    crate::mtl::MTLSize {
+                                        width: 256,
+                                        height: 1,
+                                        depth: 1,
+                                    },
                                 );
                             }
                             end_msl!();
@@ -11434,18 +11503,19 @@ impl MetalExecutable {
                     continue;
                 }
                 let src_off = self.arena.byte_offset(out_id) as u64;
-                let (dst_buf, dst_off) = if let Some(&shared_off) = self.shared_input_offsets.get(&in_id) {
-                    let Some(sb) = self.shared_input_buffer.as_ref() else {
+                let (dst_buf, dst_off) =
+                    if let Some(&shared_off) = self.shared_input_offsets.get(&in_id) {
+                        let Some(sb) = self.shared_input_buffer.as_ref() else {
+                            all_ok = false;
+                            break;
+                        };
+                        (sb, shared_off as u64)
+                    } else if self.arena.has_buffer(in_id) {
+                        (&self.arena.buffer, self.arena.byte_offset(in_id) as u64)
+                    } else {
                         all_ok = false;
                         break;
                     };
-                    (sb, shared_off as u64)
-                } else if self.arena.has_buffer(in_id) {
-                    (&self.arena.buffer, self.arena.byte_offset(in_id) as u64)
-                } else {
-                    all_ok = false;
-                    break;
-                };
                 let blit = blit_opt.get_or_insert_with(|| cmd_buf.new_blit_command_encoder());
                 blit.copy_from_buffer(&self.arena.buffer, src_off, dst_buf, dst_off, bytes);
             }
@@ -11586,15 +11656,8 @@ encode={enc_us:.1}µs commit={commit_us:.1}µs wait={wait_us:.1}µs \
                 let t_c_done = t_commit_done.unwrap();
                 let t0_ms = trace_clock_ms(t_start);
                 let t1_ms = trace_clock_ms(t_c_done);
-                let enc_us = t_enc_done
-                    .unwrap()
-                    .duration_since(t_start)
-                    .as_secs_f64()
-                    * 1e6;
-                let commit_us = t_c_done
-                    .duration_since(t_enc_done.unwrap())
-                    .as_secs_f64()
-                    * 1e6;
+                let enc_us = t_enc_done.unwrap().duration_since(t_start).as_secs_f64() * 1e6;
+                let commit_us = t_c_done.duration_since(t_enc_done.unwrap()).as_secs_f64() * 1e6;
                 eprintln!(
                     "[metal-trace] t0_ms={t0_ms:.3} t1_ms={t1_ms:.3} thunks={trace_thunks} \
 encode={enc_us:.1}µs commit={commit_us:.1}µs (wait deferred) span_ms=0.000 cbs={trace_cbs}"

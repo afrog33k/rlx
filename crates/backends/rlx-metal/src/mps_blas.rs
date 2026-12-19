@@ -541,3 +541,33 @@ pub fn encode_mps_hgemm_f32out_bt_cols(
         }
     }
 }
+
+/// Mixed-precision `C = A · B` where `A` is F16 `[m, k]` row-major,
+/// `B` is F16 `[k, n]` row-major (`!transposeB`), and `C` is F32 `[m, n]`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mps_hgemm_f32out_nn_bufs(
+    cmd_buf: &CommandBufferRef,
+    a_buf: &Buffer,
+    a_off: usize,
+    b_buf: &Buffer,
+    b_off: usize,
+    c_buf: &Buffer,
+    c_off: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    let _guard = CACHE_GUARD.read().expect("MPS cache guard poisoned");
+    unsafe {
+        let a_mat = get_or_build_matrix(a_buf, a_off, m, k, mps_dtype::Float16);
+        let b_mat = get_or_build_matrix(b_buf, b_off, k, n, mps_dtype::Float16);
+        let c_mat = get_or_build_matrix(c_buf, c_off, m, n, mps_dtype::Float32);
+        let kernel = get_or_build_kernel(m, k, n, false, false);
+        let _: () = msg_send![kernel,
+            encodeToCommandBuffer: cmd_buf
+            leftMatrix: a_mat
+            rightMatrix: b_mat
+            resultMatrix: c_mat
+        ];
+    }
+}
