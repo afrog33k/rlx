@@ -125,6 +125,9 @@ impl ExecutableGraph for MetalExecutableWrapper {
     fn bind_gpu_handle(&mut self, name: &str, data: &[f32]) -> bool {
         self.inner.bind_gpu_handle(name, data)
     }
+    fn bind_gpu_handle_zeroed(&mut self, name: &str) -> bool {
+        self.inner.bind_gpu_handle_zeroed(name)
+    }
     fn optimizer_step_resident(
         &mut self,
         trainable: &[(String, Vec<usize>)],
@@ -136,6 +139,11 @@ impl ExecutableGraph for MetalExecutableWrapper {
     }
     fn has_gpu_handle(&self, name: &str) -> bool {
         self.inner.has_gpu_handle(name)
+    }
+    fn export_gpu_handle(&self, name: &str) -> Option<crate::SharedGpuHandle> {
+        self.inner
+            .export_gpu_handle(name)
+            .map(|h| crate::SharedGpuHandle(std::sync::Arc::new(h)))
     }
     fn set_gpu_handle_feed(&mut self, handle_name: &str, output_index: usize) -> bool {
         self.inner.set_gpu_handle_feed(handle_name, output_index);
@@ -171,6 +179,90 @@ impl ExecutableGraph for MetalExecutableWrapper {
     fn feed_kv_row(&mut self, src_row: usize, dst_row: usize, row_elems: usize) -> bool {
         self.inner.feed_kv_row(src_row, dst_row, row_elems);
         true
+    }
+    fn queue_kv_rows_strided(
+        &mut self,
+        visits: usize,
+        pos: usize,
+        ctx_stride: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.inner.queue_kv_rows_strided(visits, pos, ctx_stride, row_elems)
+    }
+    fn feed_kv_rows_strided(
+        &mut self,
+        visits: usize,
+        pos: usize,
+        ctx_stride: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.inner.feed_kv_rows_strided(visits, pos, ctx_stride, row_elems);
+        true
+    }
+    fn feed_kv_range(
+        &mut self,
+        src_row: usize,
+        dst_row: usize,
+        rows: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.inner.feed_kv_range(src_row, dst_row, rows, row_elems);
+        true
+    }
+    fn queue_kv_slots(
+        &mut self,
+        k_name: &str,
+        v_name: &str,
+        jobs: &[(usize, usize, usize)],
+    ) -> bool {
+        self.inner.queue_kv_slots(k_name, v_name, jobs)
+    }
+    fn queue_kv_range(
+        &mut self,
+        src_row: usize,
+        dst_row: usize,
+        rows: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.inner.queue_kv_range(src_row, dst_row, rows, row_elems)
+    }
+    fn queue_handle_slice(
+        &mut self,
+        handle_name: &str,
+        out_idx: usize,
+        dst_elem: usize,
+        src_elem: usize,
+        elems: usize,
+    ) -> bool {
+        self.inner
+            .queue_handle_slice(handle_name, out_idx, dst_elem, src_elem, elems)
+    }
+    fn flush_copies(&mut self) -> bool {
+        self.inner.flush_copies()
+    }
+    fn feed_handle_slice(
+        &mut self,
+        handle_name: &str,
+        out_idx: usize,
+        dst_elem: usize,
+        src_elem: usize,
+        elems: usize,
+    ) -> bool {
+        self.inner
+            .feed_handle_slice(handle_name, out_idx, dst_elem, src_elem, elems)
+    }
+    fn output_device_ptr(&self, out_idx: usize) -> Option<u64> {
+        self.inner.output_device_ptr(out_idx)
+    }
+    fn write_handle_slice_from_dev(
+        &mut self,
+        handle_name: &str,
+        dst_elem: usize,
+        src: u64,
+        elems: usize,
+    ) -> bool {
+        self.inner
+            .write_handle_slice_from_dev(handle_name, dst_elem, src, elems)
     }
     fn feed_kv_batch_major(
         &mut self,

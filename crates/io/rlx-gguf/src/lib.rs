@@ -896,6 +896,57 @@ impl GgufFile {
         Ok(true)
     }
 
+    /// Read a byte sub-range `[start_byte .. start_byte + dst.len()]` of `t`
+    /// with `pread`, bypassing the mmap so row lookups (`embed_rows`) never
+    /// fault checkpoint pages into process RSS.
+    pub fn read_tensor_range_into(
+        &self,
+        t: &GgufTensor,
+        start_byte: usize,
+        dst: &mut [u8],
+    ) -> Result<bool> {
+        let Some(path) = self.src_path.as_ref() else {
+            return Ok(false);
+        };
+        let n = t.n_elements();
+        let total = bytes_for(t.dtype, n)
+            .ok_or_else(|| anyhow!("element count {n} not aligned to block for {:?}", t.dtype))?;
+        let end = start_byte
+            .checked_add(dst.len())
+            .ok_or_else(|| anyhow!("tensor {} range overflow", t.name))?;
+        if end > total {
+            bail!("tensor {} range {start_byte}..{end} past {total} bytes", t.name);
+        }
+        let off = self
+            .data_offset
+            .checked_add(t.offset)
+            .and_then(|base| base.checked_add(start_byte as u64))
+            .ok_or_else(|| anyhow!("tensor {} file offset overflow", t.name))?;
+        let f = match self.src_file.get() {
+            Some(f) => f,
+            None => {
+                let f =
+                    File::open(path).with_context(|| format!("reopening {}", path.display()))?;
+                let _ = self.src_file.set(f);
+                self.src_file.get().expect("src_file just set")
+            }
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            f.read_exact_at(dst, off)
+                .with_context(|| format!("pread tensor {} range at {off}", t.name))?;
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut fh = f.try_clone()?;
+            fh.seek(SeekFrom::Start(off))?;
+            fh.read_exact(dst)?;
+        }
+        Ok(true)
+    }
+
     /// Drop every tensor `keep` rejects and compact the data segment to the
     /// rest (owned afterwards, whatever backed it before; offsets stay aligned
     /// to [`Self::alignment`]). Metadata is untouched. For a process that runs

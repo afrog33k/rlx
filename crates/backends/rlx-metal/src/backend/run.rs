@@ -34,6 +34,90 @@ use std::collections::HashMap;
 
 use super::*;
 
+fn thunk_shape_key(t: &crate::thunk::Thunk, name: &str) -> String {
+    match t {
+        crate::thunk::Thunk::DequantMatMulGguf {
+            m, k, n, scheme, ..
+        } => {
+            format!("dequant_mm({scheme:?}, m={m}, k={k}, n={n})")
+        }
+        crate::thunk::Thunk::DequantGroupedMatMulGguf {
+            m,
+            k_dim,
+            n,
+            num_experts,
+            scheme,
+            ..
+        } => {
+            format!("grouped_mm({scheme:?}, m={m}, k={k_dim}, n={n}, e={num_experts})")
+        }
+        crate::thunk::Thunk::MoeGateUpSwiGluGguf {
+            m,
+            k_dim,
+            n,
+            num_experts,
+            scheme,
+            ..
+        } => {
+            format!("moe_gate_up_swiglu({scheme:?}, m={m}, k={k_dim}, n={n}, e={num_experts})")
+        }
+        crate::thunk::Thunk::MoeGateUpSwiGluSteelGguf {
+            m,
+            k_dim,
+            n,
+            num_experts,
+            scheme,
+            ..
+        } => {
+            format!("moe_gate_up_swiglu_steel({scheme:?}, m={m}, k={k_dim}, n={n}, e={num_experts})")
+        }
+        crate::thunk::Thunk::MoeSteelGroupedGguf {
+            m,
+            k_dim,
+            n,
+            num_experts,
+            scheme,
+            ..
+        } => {
+            format!("moe_steel_grouped({scheme:?}, m={m}, k={k_dim}, n={n}, e={num_experts})")
+        }
+        crate::thunk::Thunk::Sgemm {
+            m,
+            k,
+            n,
+            b_f16,
+            b_bf16,
+            a_f16,
+            ..
+        } => {
+            format!("sgemm(m={m}, k={k}, n={n}, f16w={b_f16}, bf16w={b_bf16}, af16={a_f16})")
+        }
+        crate::thunk::Thunk::Concat {
+            outer,
+            dst_axis,
+            inner,
+            inputs,
+            ..
+        } => {
+            format!(
+                "concat(o={outer}, ax={dst_axis}, in={inner}, k={})",
+                inputs.len()
+            )
+        }
+        crate::thunk::Thunk::CustomGpuOp { kernel, attrs, .. } => {
+            let u32s: Vec<u32> = attrs
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .take(4)
+                .map(|&c| u32::from_le_bytes(c))
+                .collect();
+            format!("{}({u32s:?})", kernel.profile_name())
+        }
+        _ => name.to_string(),
+    }
+}
+
 impl MetalExecutable {
     /// Fastest path: inputs by slot index. Outputs are read directly from
     /// the shared arena buffer (zero-copy on Apple Silicon unified memory).
@@ -364,6 +448,25 @@ impl MetalExecutable {
     pub(crate) fn run_thunk_profile(&mut self) {
         crate::thunk_profile::reset();
         let n = self.schedule.thunks.len();
+        let seq_limit: usize = rlx_ir::env::var("RLX_METAL_THUNK_SEQ")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let seq_skip: usize = rlx_ir::env::var("RLX_METAL_THUNK_SEQ_SKIP")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let print_seq = if seq_limit > 0 && n >= 1000 {
+            static SEEN: std::sync::Mutex<Option<std::collections::HashSet<usize>>> =
+                std::sync::Mutex::new(None);
+            SEEN.lock()
+                .unwrap()
+                .get_or_insert_with(std::collections::HashSet::new)
+                .insert(n)
+        } else {
+            false
+        };
+        let mut non_nop_seen: usize = 0;
+        let mut seq_printed: usize = 0;
+        let shapes_on = crate::thunk_profile::shapes_enabled();
         // Warm: make every arena region + weight page resident so the timed
         // per-op runs measure steady-state GPU work, not first-touch faults.
         let _ = self.encode_commit(true, None, None);
@@ -372,12 +475,24 @@ impl MetalExecutable {
             if name == "nop" {
                 continue;
             }
+            let seq_hit = print_seq && non_nop_seen >= seq_skip && seq_printed < seq_limit;
+            non_nop_seen += 1;
+            let key = (shapes_on || seq_hit)
+                .then(|| thunk_shape_key(&self.schedule.thunks[i], name));
+            if seq_hit && let Some(ref k) = key {
+                eprintln!("[thunk-seq] n={n} i={i} {k}");
+                seq_printed += 1;
+            }
             // wait=false hands back the committed buffer (wait=true consumes it
             // and returns None); wait here, then read its GPU window.
             if let Some(cb) = self.encode_commit(false, None, Some(i..i + 1)) {
                 cb.wait_until_completed();
                 let secs = gpu_cmd_buf_seconds(&cb).max(0.0);
-                crate::thunk_profile::record(name, std::time::Duration::from_secs_f64(secs));
+                let dt = std::time::Duration::from_secs_f64(secs);
+                crate::thunk_profile::record(name, dt);
+                if shapes_on && let Some(s) = key {
+                    crate::thunk_profile::record_shape(s, dt);
+                }
             }
         }
         crate::thunk_profile::print_summary_auto();

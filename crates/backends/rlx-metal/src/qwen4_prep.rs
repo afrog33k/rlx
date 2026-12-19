@@ -26,11 +26,16 @@ pub const QWEN4_GDN_FUSED3_MAX_SEQ: usize = 16;
 pub const QWEN4_GDN_STATE_SIZE: usize = 128;
 /// Maximum `m` rows supported by `qwen4_hc_collapse_*`.
 pub const QWEN4_HC_COLLAPSE_MAX_M: usize = 8;
+/// Maximum `m` rows supported by tiled prefill `qwen4_hc_collapse_prefill_*`.
+pub const QWEN4_HC_COLLAPSE_PREFILL_MAX_M: usize = 4096;
+/// Maximum `m` rows supported by `qwen4_hc_combine_rms_norm_mix`.
+pub const QWEN4_HC_COMBINE_MAX_M: usize = 8;
 /// Fixed inner width `hc * lowrank` supported by `qwen4_hc_collapse_*`.
 pub const QWEN4_HC_COLLAPSE_K: usize = 256;
 
 /// Custom op names emitted by [`lower_qwen4_pure_ir`].
 pub const OP_METAL_GDN_LAZY_FUSED3: &str = "rlx.metal.qwen4_gdn_lazy_fused3";
+pub const OP_METAL_GDN_GATED_RMS_NORM: &str = "rlx.metal.qwen4_gdn_gated_rms_norm";
 pub const OP_METAL_HC_COLLAPSE: &str = "rlx.metal.qwen4_hc_collapse";
 pub const OP_METAL_HC_COMBINE_RMS_NORM_MIX: &str = "rlx.metal.qwen4_hc_combine_rms_norm_mix";
 
@@ -56,10 +61,27 @@ pub struct Qwen4GdnFused3Args {
     pub nk: u32,
     pub nv: u32,
     pub has_conv_carry: u32,
+    /// `0` = none, `1` = export `next_conv` `[3, conv_dim]`, `2` = export `padded_conv` `[3 + seq, conv_dim]`.
     pub write_conv_out: u32,
     pub use_scan_carry: u32,
     pub has_pad: u32,
     pub eps: f32,
+    pub save_checkpoints: u32,
+    pub _pad: u32,
+}
+
+/// Packed argument buffer matching `struct Qwen4GdnGatedRmsNormArgs` in `qwen4_kernels.msl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Qwen4GdnGatedRmsNormArgs {
+    pub scan_off: u64,
+    pub z_off: u64,
+    pub gamma_off: u64,
+    pub dst_off: u64,
+    pub rows: u32,
+    pub n: u32,
+    pub eps: f32,
+    pub gate_sigmoid: u32,
 }
 
 /// Packed argument buffer matching `struct Qwen4HcCollapseArgs` in `qwen4_kernels.msl`.
@@ -97,7 +119,7 @@ pub struct Qwen4HcCombineMixArgs {
     pub inv_hc: f32,
     pub eps: f32,
     pub silu_scale0: f32,
-    pub _pad: u32,
+    pub m: u32,
 }
 
 /// Metal kernel family metadata for Qwen4 GDN + HC offline validation.
@@ -105,9 +127,12 @@ pub struct Qwen4HcCombineMixArgs {
 pub enum Qwen4MetalKernelKind {
     GatedDeltaNetSg,
     GdnLazyFused3,
+    GdnGatedRmsNorm,
     HcCollapseQ8_0,
     HcCollapseQ6K,
     HcCombineRmsNormMixQ8_0,
+    HcCombineRmsNormM8,
+    HcMixQ8_0M8,
 }
 
 impl Qwen4MetalKernelKind {
@@ -116,16 +141,19 @@ impl Qwen4MetalKernelKind {
         match self {
             Self::GatedDeltaNetSg => "gated_delta_net_sg",
             Self::GdnLazyFused3 => "qwen4_gdn_lazy_fused3",
+            Self::GdnGatedRmsNorm => "qwen4_gdn_gated_rms_norm",
             Self::HcCollapseQ8_0 => "qwen4_hc_collapse_q8_0",
             Self::HcCollapseQ6K => "qwen4_hc_collapse_q6_k",
             Self::HcCombineRmsNormMixQ8_0 => "qwen4_hc_combine_rms_norm_mix_q8_0",
+            Self::HcCombineRmsNormM8 => "qwen4_hc_combine_rms_norm_m8",
+            Self::HcMixQ8_0M8 => "qwen4_hc_mix_q8_0_m8",
         }
     }
 
     /// Static threadgroup shared-memory footprint in bytes.
     pub const fn tg_smem_bytes(self) -> usize {
         match self {
-            Self::GatedDeltaNetSg => 0,
+            Self::GatedDeltaNetSg | Self::GdnGatedRmsNorm => 0,
             // 3 * 16 * 128 * 4 + 3 * 16 * 4 = 24,768 bytes
             Self::GdnLazyFused3 => {
                 3 * QWEN4_GDN_FUSED3_MAX_SEQ * QWEN4_GDN_STATE_SIZE * 4
@@ -135,8 +163,12 @@ impl Qwen4MetalKernelKind {
             Self::HcCollapseQ8_0 | Self::HcCollapseQ6K => {
                 QWEN4_HC_COLLAPSE_MAX_M * QWEN4_HC_COLLAPSE_K * 4
             }
-            // 8,192 * 4 = 32,768 bytes
-            Self::HcCombineRmsNormMixQ8_0 => 4 * 2048 * 4,
+            // 8,192 * 2 = 16,384 bytes
+            Self::HcCombineRmsNormMixQ8_0 => 4 * 2048 * 2,
+            // 16 floats = 64 bytes
+            Self::HcCombineRmsNormM8 => 16 * 4,
+            // 4 * 8 floats = 128 bytes
+            Self::HcMixQ8_0M8 => 4 * QWEN4_HC_COMBINE_MAX_M * 4,
         }
     }
 
@@ -184,28 +216,31 @@ pub struct GdnLazyFused3Spec {
     pub nk: usize,
     pub nv: usize,
     pub has_conv_carry: bool,
-    pub write_conv_out: bool,
+    /// `0` = none, `1` = export `next_conv` `[3, conv_dim]`, `2` = export `padded_conv` `[3 + seq, conv_dim]`.
+    pub write_conv_mode: u8,
     pub use_scan_carry: bool,
     pub has_pad: bool,
     pub eps: f32,
+    pub save_checkpoints: bool,
 }
 
 impl GdnLazyFused3Spec {
     pub fn to_attrs(self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(32);
+        let mut out = Vec::with_capacity(36);
         out.extend_from_slice(&(self.seq as u32).to_le_bytes());
         out.extend_from_slice(&(self.nk as u32).to_le_bytes());
         out.extend_from_slice(&(self.nv as u32).to_le_bytes());
         out.extend_from_slice(&u32::from(self.has_conv_carry).to_le_bytes());
-        out.extend_from_slice(&u32::from(self.write_conv_out).to_le_bytes());
+        out.extend_from_slice(&u32::from(self.write_conv_mode).to_le_bytes());
         out.extend_from_slice(&u32::from(self.use_scan_carry).to_le_bytes());
         out.extend_from_slice(&u32::from(self.has_pad).to_le_bytes());
         out.extend_from_slice(&self.eps.to_le_bytes());
+        out.extend_from_slice(&u32::from(self.save_checkpoints).to_le_bytes());
         out
     }
 
     pub fn from_attrs(attrs: &[u8]) -> Option<Self> {
-        if attrs.len() != 32 {
+        if attrs.len() != 36 {
             return None;
         }
         let u = |off: usize| u32::from_le_bytes(attrs[off..off + 4].try_into().unwrap());
@@ -215,10 +250,45 @@ impl GdnLazyFused3Spec {
             nk: u(4) as usize,
             nv: u(8) as usize,
             has_conv_carry: u(12) != 0,
-            write_conv_out: u(16) != 0,
+            write_conv_mode: u(16) as u8,
             use_scan_carry: u(20) != 0,
             has_pad: u(24) != 0,
             eps: f(28),
+            save_checkpoints: u(32) != 0,
+        })
+    }
+}
+
+/// Metadata decoded from `OP_METAL_GDN_GATED_RMS_NORM` attributes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GdnGatedRmsNormSpec {
+    pub rows: usize,
+    pub n: usize,
+    pub eps: f32,
+    pub gate_sigmoid: bool,
+}
+
+impl GdnGatedRmsNormSpec {
+    pub fn to_attrs(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16);
+        out.extend_from_slice(&(self.rows as u32).to_le_bytes());
+        out.extend_from_slice(&(self.n as u32).to_le_bytes());
+        out.extend_from_slice(&self.eps.to_le_bytes());
+        out.extend_from_slice(&u32::from(self.gate_sigmoid).to_le_bytes());
+        out
+    }
+
+    pub fn from_attrs(attrs: &[u8]) -> Option<Self> {
+        if attrs.len() != 16 {
+            return None;
+        }
+        let u = |off: usize| u32::from_le_bytes(attrs[off..off + 4].try_into().unwrap());
+        let f = |off: usize| f32::from_le_bytes(attrs[off..off + 4].try_into().unwrap());
+        Some(Self {
+            rows: u(0) as usize,
+            n: u(4) as usize,
+            eps: f(8),
+            gate_sigmoid: u(12) != 0,
         })
     }
 }
@@ -269,11 +339,12 @@ pub struct HcCombineRmsNormMixSpec {
     pub inv_hc: f32,
     pub eps: f32,
     pub silu_scale0: f32,
+    pub m: usize,
 }
 
 impl HcCombineRmsNormMixSpec {
     pub fn to_attrs(self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(28);
+        let mut out = Vec::with_capacity(32);
         out.extend_from_slice(&(self.n0 as u32).to_le_bytes());
         out.extend_from_slice(&(self.n1 as u32).to_le_bytes());
         out.extend_from_slice(&(self.hc as u32).to_le_bytes());
@@ -281,11 +352,12 @@ impl HcCombineRmsNormMixSpec {
         out.extend_from_slice(&self.inv_hc.to_le_bytes());
         out.extend_from_slice(&self.eps.to_le_bytes());
         out.extend_from_slice(&self.silu_scale0.to_le_bytes());
+        out.extend_from_slice(&(self.m as u32).to_le_bytes());
         out
     }
 
     pub fn from_attrs(attrs: &[u8]) -> Option<Self> {
-        if attrs.len() != 28 {
+        if attrs.len() != 32 {
             return None;
         }
         let u = |off: usize| u32::from_le_bytes(attrs[off..off + 4].try_into().unwrap());
@@ -298,6 +370,7 @@ impl HcCombineRmsNormMixSpec {
             inv_hc: f(16),
             eps: f(20),
             silu_scale0: f(24),
+            m: u(28) as usize,
         })
     }
 }
@@ -307,6 +380,7 @@ impl HcCombineRmsNormMixSpec {
 pub struct GdnLazyFused3Match {
     pub gdn_node: NodeId,
     pub next_conv_node: Option<NodeId>,
+    pub padded_conv_node: Option<NodeId>,
     pub x: NodeId,
     pub conv_in: Option<NodeId>,
     pub conv_w: NodeId,
@@ -318,6 +392,16 @@ pub struct GdnLazyFused3Match {
     pub scan_state: Option<NodeId>,
     pub spec: GdnLazyFused3Spec,
     pub internal_nodes: Vec<NodeId>,
+}
+
+/// Matched pure-IR `GdnGatedRmsNorm` subgraph.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GdnGatedRmsNormMatch {
+    pub mul_node: NodeId,
+    pub scan: NodeId,
+    pub z: NodeId,
+    pub gamma: NodeId,
+    pub spec: GdnGatedRmsNormSpec,
 }
 
 /// Matched pure-IR `HcCollapse` subgraph.
@@ -336,13 +420,13 @@ pub struct HcCollapseMatch {
 pub struct HcCombineRmsNormMixMatch {
     pub combine_out: NodeId,
     pub norm_out: NodeId,
-    pub out0: NodeId,
+    pub out0: Option<NodeId>,
     pub out1: Option<NodeId>,
     pub residual: NodeId,
     pub y: NodeId,
     pub inject_raw: NodeId,
     pub gamma: NodeId,
-    pub w0_q: NodeId,
+    pub w0_q: Option<NodeId>,
     pub w1_q: Option<NodeId>,
     pub spec: HcCombineRmsNormMixSpec,
     pub internal_nodes: Vec<NodeId>,
@@ -352,6 +436,7 @@ pub struct HcCombineRmsNormMixMatch {
 #[derive(Clone, Debug, Default)]
 pub struct Qwen4PureIrMatches {
     pub gdn_lazy_fused3: Vec<GdnLazyFused3Match>,
+    pub gdn_gated_rms_norm: Vec<GdnGatedRmsNormMatch>,
     pub hc_collapse: Vec<HcCollapseMatch>,
     pub hc_combine_rms_norm_mix: Vec<HcCombineRmsNormMixMatch>,
 }
@@ -374,6 +459,31 @@ fn scalar_f32_constant(graph: &Graph, id: NodeId) -> Option<f32> {
         && n.shape.num_elements() == Some(1)
     {
         return Some(f32::from_le_bytes([data[0], data[1], data[2], data[3]]));
+    }
+    None
+}
+
+fn scalar_two_f32(graph: &Graph, id: NodeId) -> bool {
+    if let Some(v) = scalar_f32_constant(graph, id) {
+        return (v - 2.0).abs() <= 1e-5;
+    }
+    let n = graph.node(id);
+    matches!(&n.op, Op::Param { name } if name.ends_with(".two"))
+        && n.shape.dtype() == DType::F32
+        && n.shape.num_elements() == Some(1)
+}
+
+fn scalar_inv_hc_f32(graph: &Graph, id: NodeId, hc: usize) -> Option<f32> {
+    if let Some(v) = scalar_f32_constant(graph, id) {
+        return Some(v);
+    }
+    let n = graph.node(id);
+    if let Op::Param { name } = &n.op
+        && name.ends_with(".inv_hc")
+        && n.shape.dtype() == DType::F32
+        && n.shape.num_elements() == Some(1)
+    {
+        return Some(1.0 / hc as f32);
     }
     None
 }
@@ -435,29 +545,42 @@ fn match_carried_conv_tap_sum(
     seq: usize,
     internal: &mut Vec<NodeId>,
 ) -> Option<(NodeId, NodeId, Vec<NodeId>)> {
-    // Collect binary-add leaves for `k == 4` taps.
-    fn collect_adds(
+    // Collect `(factor_a, factor_b)` tap products for `k == 4` taps, supporting
+    // both unfused `Add(..., Mul(a, b))` and `CompilePipeline`-fused `GatedResidual(acc, a, b)`.
+    fn collect_taps(
         graph: &Graph,
         id: NodeId,
-        leaves: &mut Vec<NodeId>,
+        taps: &mut Vec<(NodeId, NodeId)>,
         adds: &mut Vec<NodeId>,
     ) -> bool {
-        if leaves.len() > 8 {
+        if taps.len() > 8 {
             return false;
         }
-        if let Op::Binary(BinaryOp::Add) = &graph.node(id).op {
-            adds.push(id);
-            let ins = &graph.node(id).inputs;
-            collect_adds(graph, ins[0], leaves, adds) && collect_adds(graph, ins[1], leaves, adds)
-        } else {
-            leaves.push(id);
-            true
+        match &graph.node(id).op {
+            Op::Binary(BinaryOp::Add) => {
+                adds.push(id);
+                let ins = &graph.node(id).inputs;
+                collect_taps(graph, ins[0], taps, adds) && collect_taps(graph, ins[1], taps, adds)
+            }
+            Op::GatedResidual if graph.node(id).inputs.len() == 3 => {
+                adds.push(id);
+                let ins = &graph.node(id).inputs;
+                taps.push((ins[1], ins[2]));
+                collect_taps(graph, ins[0], taps, adds)
+            }
+            Op::Binary(BinaryOp::Mul) => {
+                adds.push(id);
+                let ins = &graph.node(id).inputs;
+                taps.push((ins[0], ins[1]));
+                true
+            }
+            _ => false,
         }
     }
 
-    let mut leaves = Vec::new();
+    let mut taps = Vec::new();
     let mut adds = Vec::new();
-    if !collect_adds(graph, node_id, &mut leaves, &mut adds) || leaves.len() != 4 {
+    if !collect_taps(graph, node_id, &mut taps, &mut adds) || taps.len() != 4 {
         return None;
     }
     internal.extend(adds);
@@ -466,13 +589,7 @@ fn match_carried_conv_tap_sum(
     let mut conv_w_id: Option<NodeId> = None;
     let mut starts = [false; 4];
 
-    for leaf in leaves {
-        let mul_n = graph.node(leaf);
-        let Op::Binary(BinaryOp::Mul) = &mul_n.op else {
-            return None;
-        };
-        internal.push(leaf);
-        let (a, b) = (mul_n.inputs[0], mul_n.inputs[1]);
+    for (a, b) in taps {
         let (slice_id, tap_id) = if matches!(&graph.node(a).op, Op::Narrow { axis: 1, .. }) {
             (a, b)
         } else if matches!(&graph.node(b).op, Op::Narrow { axis: 1, .. }) {
@@ -628,6 +745,7 @@ fn match_gdn_beta(
 /// Match pure-IR Qwen4 GDN chains (`Conv1d` + `SiLU` + `L2Norm` + `Prep` + `GatedDeltaNet`).
 pub fn pure_ir_match_gdn_lazy_fused3(graph: &Graph) -> Vec<GdnLazyFused3Match> {
     let mut matches = Vec::new();
+    let outputs_set: HashSet<NodeId> = graph.outputs.iter().copied().collect();
     for node in graph.nodes() {
         let Op::GatedDeltaNet {
             state_size,
@@ -640,10 +758,13 @@ pub fn pure_ir_match_gdn_lazy_fused3(graph: &Graph) -> Vec<GdnLazyFused3Match> {
         if *state_size != QWEN4_GDN_STATE_SIZE {
             continue;
         }
-        let Some(q_dims) = static_dims(&node.shape) else {
+        let Some(q_dims) = static_dims(graph.shape(node.inputs[0])) else {
             continue;
         };
         if q_dims.len() != 4 || q_dims[0] != 1 || q_dims[3] != QWEN4_GDN_STATE_SIZE {
+            continue;
+        }
+        if !matches!(graph.shape(node.inputs[0]).dtype(), DType::F32) {
             continue;
         }
         let seq = q_dims[1];
@@ -654,6 +775,15 @@ pub fn pure_ir_match_gdn_lazy_fused3(graph: &Graph) -> Vec<GdnLazyFused3Match> {
         if !matches!(node.shape.dtype(), DType::F32) {
             continue;
         }
+        let out_elems = seq * nv * QWEN4_GDN_STATE_SIZE;
+        let ckpt_elems = out_elems * QWEN4_GDN_STATE_SIZE;
+        let save_checkpoints = if static_dims(&node.shape).as_deref() == Some(&[1, seq, nv, QWEN4_GDN_STATE_SIZE]) {
+            false
+        } else if *carry_state && node.shape.num_elements() == Some(out_elems + ckpt_elems) {
+            true
+        } else {
+            continue;
+        };
 
         let (q_in, k_in, v_in, g_in, beta_in) = (
             node.inputs[0],
@@ -749,6 +879,8 @@ pub fn pure_ir_match_gdn_lazy_fused3(graph: &Graph) -> Vec<GdnLazyFused3Match> {
 
         // Try carried conv1d (`k == 4`) first, then stateless `Op::Conv` (`k == 4`).
         let mut next_conv_node: Option<NodeId> = None;
+        let mut padded_conv_node: Option<NodeId> = None;
+        let mut write_conv_mode: u8 = 0;
         let (x_node, conv_in, conv_w) = if let Some((padded_id, conv_w, cat_in)) =
             match_carried_conv_tap_sum(graph, conv_raw, seq, &mut internal)
         {
@@ -765,6 +897,23 @@ pub fn pure_ir_match_gdn_lazy_fused3(graph: &Graph) -> Vec<GdnLazyFused3Match> {
                 {
                     next_conv_node = Some(u);
                 }
+            }
+            let padded_is_output = outputs_set.contains(&padded_id);
+            let padded_all_internal_or_next = graph
+                .users(padded_id)
+                .iter()
+                .all(|u| internal.contains(u) || next_conv_node == Some(*u));
+            if !padded_all_internal_or_next {
+                continue;
+            }
+            if padded_is_output {
+                if next_conv_node.is_some() {
+                    continue;
+                }
+                write_conv_mode = 2;
+                padded_conv_node = Some(padded_id);
+            } else if next_conv_node.is_some() {
+                write_conv_mode = 1;
             }
             (x_unreshaped, Some(conv_in), conv_w)
         } else {
@@ -830,14 +979,16 @@ pub fn pure_ir_match_gdn_lazy_fused3(graph: &Graph) -> Vec<GdnLazyFused3Match> {
             nk,
             nv,
             has_conv_carry: conv_in.is_some(),
-            write_conv_out: next_conv_node.is_some(),
+            write_conv_mode,
             use_scan_carry: scan_state.is_some(),
             has_pad: pad_g.is_some(),
             eps: eps_q,
+            save_checkpoints,
         };
         matches.push(GdnLazyFused3Match {
             gdn_node: node.id,
             next_conv_node,
+            padded_conv_node,
             x: x_node,
             conv_in,
             conv_w,
@@ -850,6 +1001,116 @@ pub fn pure_ir_match_gdn_lazy_fused3(graph: &Graph) -> Vec<GdnLazyFused3Match> {
             spec,
             internal_nodes: internal,
         });
+    }
+    matches
+}
+
+fn is_zero_rms_beta(graph: &Graph, id: NodeId) -> bool {
+    let n = graph.node(id);
+    if matches!(&n.op, Op::Param { name } if name.ends_with(".zb")) && n.shape.dtype() == DType::F32
+    {
+        return true;
+    }
+    if let Op::Constant { data } = &n.op {
+        return data.iter().all(|&b| b == 0);
+    }
+    false
+}
+
+/// Match pure-IR Qwen4 post-scan gated RMSNorm (`Mul(RmsNorm(scan, gamma, zb, eps), Act(Silu|Sigmoid, z))`).
+pub fn pure_ir_match_gdn_gated_rms_norm(graph: &Graph) -> Vec<GdnGatedRmsNormMatch> {
+    let mut matches = Vec::new();
+    let outputs_set: HashSet<NodeId> = graph.outputs.iter().copied().collect();
+
+    for node in graph.nodes() {
+        let Op::Binary(BinaryOp::Mul) = &node.op else {
+            continue;
+        };
+        if node.shape.dtype() != DType::F32 || node.inputs.len() != 2 {
+            continue;
+        }
+        let Some(out_dims) = static_dims(&node.shape) else {
+            continue;
+        };
+        if out_dims.last().copied() != Some(QWEN4_GDN_STATE_SIZE) {
+            continue;
+        }
+        let Some(total) = node.shape.num_elements() else {
+            continue;
+        };
+        if total == 0 || !total.is_multiple_of(QWEN4_GDN_STATE_SIZE) {
+            continue;
+        }
+        let rows = total / QWEN4_GDN_STATE_SIZE;
+
+        for &(rms_cand, act_cand) in &[
+            (node.inputs[0], node.inputs[1]),
+            (node.inputs[1], node.inputs[0]),
+        ] {
+            if outputs_set.contains(&rms_cand) || outputs_set.contains(&act_cand) {
+                continue;
+            }
+            if graph.users(rms_cand) != [node.id] || graph.users(act_cand) != [node.id] {
+                continue;
+            }
+            let rms_node = graph.node(rms_cand);
+            let Op::RmsNorm { eps, .. } = &rms_node.op else {
+                continue;
+            };
+            if rms_node.shape.dtype() != DType::F32
+                || rms_node.inputs.len() != 3
+                || rms_node.shape.num_elements() != Some(total)
+                || static_dims(&rms_node.shape).and_then(|d| d.last().copied())
+                    != Some(QWEN4_GDN_STATE_SIZE)
+            {
+                continue;
+            }
+            let scan = rms_node.inputs[0];
+            let gamma = rms_node.inputs[1];
+            let zb = rms_node.inputs[2];
+            if graph.shape(scan).dtype() != DType::F32
+                || graph.shape(scan).num_elements() != Some(total)
+                || graph.shape(gamma).dtype() != DType::F32
+                || graph.shape(gamma).num_elements() != Some(QWEN4_GDN_STATE_SIZE)
+                || !is_zero_rms_beta(graph, zb)
+            {
+                continue;
+            }
+
+            let act_node = graph.node(act_cand);
+            let gate_sigmoid = match &act_node.op {
+                Op::Activation(Activation::Silu) => false,
+                Op::Activation(Activation::Sigmoid) => true,
+                _ => continue,
+            };
+            if act_node.shape.dtype() != DType::F32
+                || act_node.shape.num_elements() != Some(total)
+                || act_node.inputs.len() != 1
+            {
+                continue;
+            }
+            let mut unused = Vec::new();
+            let z = strip_reshapes(graph, act_node.inputs[0], &mut unused);
+            if graph.shape(z).dtype() != DType::F32
+                || graph.shape(z).num_elements() != Some(total)
+            {
+                continue;
+            }
+
+            matches.push(GdnGatedRmsNormMatch {
+                mul_node: node.id,
+                scan,
+                z,
+                gamma,
+                spec: GdnGatedRmsNormSpec {
+                    rows,
+                    n: QWEN4_GDN_STATE_SIZE,
+                    eps: *eps,
+                    gate_sigmoid,
+                },
+            });
+            break;
+        }
     }
     matches
 }
@@ -880,7 +1141,12 @@ pub fn pure_ir_match_hc_collapse(graph: &Graph) -> Vec<HcCollapseMatch> {
             continue;
         }
         let (m, hc, d) = (g4_dims[1], g4_dims[2], g4_dims[3]);
-        if !(1..=QWEN4_HC_COLLAPSE_MAX_M).contains(&m) || hc == 0 || d == 0 {
+        let max_m = if rlx_ir::env::flag("RLX_METAL_HC_COLLAPSE_PREFILL_DISABLE") {
+            QWEN4_HC_COLLAPSE_MAX_M
+        } else {
+            QWEN4_HC_COLLAPSE_PREFILL_MAX_M
+        };
+        if !(1..=max_m).contains(&m) || hc == 0 || d == 0 {
             continue;
         }
 
@@ -926,7 +1192,9 @@ pub fn pure_ir_match_hc_collapse(graph: &Graph) -> Vec<HcCollapseMatch> {
             continue;
         };
         let k = x_elems / m;
-        if k != QWEN4_HC_COLLAPSE_K || m * k * 4 > APPLE8_MAX_TG_SMEM_BYTES {
+        if k != QWEN4_HC_COLLAPSE_K
+            || (m <= QWEN4_HC_COLLAPSE_MAX_M && m * k * 4 > APPLE8_MAX_TG_SMEM_BYTES)
+        {
             continue;
         }
 
@@ -961,6 +1229,37 @@ pub fn pure_ir_match_hc_collapse(graph: &Graph) -> Vec<HcCollapseMatch> {
     matches
 }
 
+fn match_silu_epilogue(
+    graph: &Graph,
+    outputs_set: &HashSet<NodeId>,
+    raw: NodeId,
+    hc: usize,
+) -> Option<(NodeId, f32, NodeId)> {
+    let users = graph.users(raw);
+    if users.len() != 1 || outputs_set.contains(&raw) {
+        return None;
+    }
+    let mul_s = users[0];
+    let Op::Binary(BinaryOp::Mul) = &graph.node(mul_s).op else {
+        return None;
+    };
+    let (ma, mb) = (graph.node(mul_s).inputs[0], graph.node(mul_s).inputs[1]);
+    let sv = if ma == raw {
+        scalar_inv_hc_f32(graph, mb, hc)?
+    } else {
+        scalar_inv_hc_f32(graph, ma, hc)?
+    };
+    if sv == 0.0 || graph.users(mul_s).len() != 1 || outputs_set.contains(&mul_s) {
+        return None;
+    }
+    let silu_n = graph.users(mul_s)[0];
+    if matches!(&graph.node(silu_n).op, Op::Activation(Activation::Silu)) {
+        Some((silu_n, sv, mul_s))
+    } else {
+        None
+    }
+}
+
 /// Match pure-IR Qwen4 HC combine + grouped RMSNorm + Q8_0 low-rank mix projections.
 pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsNormMixMatch> {
     let mut matches = Vec::new();
@@ -970,14 +1269,14 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
         let Op::RmsNorm { eps, .. } = &node.op else {
             continue;
         };
+        if node.shape.dtype() != DType::F32 {
+            continue;
+        }
         let mut internal = Vec::new();
         internal.push(node.id);
 
-        // Input to unit RMSNorm is `Reshape(combine_out, [.., hc, d])` with `s == 1, hc == 4, d == 2048`.
+        // Input to unit RMSNorm has trailing dims `[hc, d]` with `1 <= m <= 8, hc == 4, d == 2048`.
         let flat_id = node.inputs[0];
-        let Op::Reshape { .. } = &graph.node(flat_id).op else {
-            continue;
-        };
         let Some(flat_dims) = static_dims(graph.shape(flat_id)) else {
             continue;
         };
@@ -988,40 +1287,78 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
             continue;
         }
         let leading: usize = flat_dims[..flat_dims.len() - 2].iter().product();
-        if leading != 1 {
+        let prefill_combine = leading > QWEN4_HC_COMBINE_MAX_M
+            && leading <= 4096
+            && rlx_ir::env::var("RLX_METAL_HC_COMBINE_PREFILL_DISABLE").as_deref() != Some("1");
+        if !(1..=QWEN4_HC_COMBINE_MAX_M).contains(&leading) && !prefill_combine {
             continue;
         }
-        internal.push(flat_id);
+        let m = leading;
+        if m > 1 && m <= QWEN4_HC_COMBINE_MAX_M && rlx_ir::env::flag("RLX_METAL_HC_COMBINE_M8_DISABLE") {
+            continue;
+        }
 
-        let combine_out = graph.node(flat_id).inputs[0];
-        let Op::Binary(BinaryOp::Add) = &graph.node(combine_out).op else {
-            continue;
+        let combine_out = strip_reshapes(graph, flat_id, &mut internal);
+        let combine_node = graph.node(combine_out);
+        let (residual, y_shaped, w_shaped) = match &combine_node.op {
+            Op::GatedResidual if combine_node.inputs.len() == 3 => {
+                let (res, in1, in2) = (
+                    combine_node.inputs[0],
+                    combine_node.inputs[1],
+                    combine_node.inputs[2],
+                );
+                if graph.shape(in1).num_elements() == Some(m * 2048)
+                    && graph.shape(in2).num_elements() == Some(m * 4)
+                {
+                    (res, in1, in2)
+                } else if graph.shape(in2).num_elements() == Some(m * 2048)
+                    && graph.shape(in1).num_elements() == Some(m * 4)
+                {
+                    (res, in2, in1)
+                } else {
+                    continue;
+                }
+            }
+            Op::Binary(BinaryOp::Add) => {
+                let (ca, cb) = (combine_node.inputs[0], combine_node.inputs[1]);
+                let (res, placed_id) = if matches!(&graph.node(ca).op, Op::Binary(BinaryOp::Mul)) {
+                    (cb, ca)
+                } else if matches!(&graph.node(cb).op, Op::Binary(BinaryOp::Mul)) {
+                    (ca, cb)
+                } else {
+                    continue;
+                };
+                internal.push(placed_id);
+                let (pa, pb) = (
+                    graph.node(placed_id).inputs[0],
+                    graph.node(placed_id).inputs[1],
+                );
+                if graph.shape(pa).num_elements() == Some(m * 2048)
+                    && graph.shape(pb).num_elements() == Some(m * 4)
+                {
+                    (res, pa, pb)
+                } else if graph.shape(pb).num_elements() == Some(m * 2048)
+                    && graph.shape(pa).num_elements() == Some(m * 4)
+                {
+                    (res, pb, pa)
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
         };
-        let (ca, cb) = (
-            graph.node(combine_out).inputs[0],
-            graph.node(combine_out).inputs[1],
-        );
-        let (residual, placed_id) = if matches!(&graph.node(ca).op, Op::Binary(BinaryOp::Mul)) {
-            (cb, ca)
-        } else if matches!(&graph.node(cb).op, Op::Binary(BinaryOp::Mul)) {
-            (ca, cb)
-        } else {
+        if graph.shape(residual).num_elements() != Some(m * 8192)
+            || graph.shape(residual).dtype() != DType::F32
+        {
             continue;
-        };
-        internal.push(placed_id);
-        let (pa, pb) = (
-            graph.node(placed_id).inputs[0],
-            graph.node(placed_id).inputs[1],
-        );
-        let (y_shaped, w_shaped) = if graph.shape(pa).num_elements() == Some(2048) {
-            (pa, pb)
-        } else if graph.shape(pb).num_elements() == Some(2048) {
-            (pb, pa)
-        } else {
-            continue;
-        };
+        }
         let y = strip_reshapes(graph, y_shaped, &mut internal);
         let inject_2sig = strip_reshapes(graph, w_shaped, &mut internal);
+        if graph.shape(y).num_elements() != Some(m * 2048)
+            || graph.shape(y).dtype() != DType::F32
+        {
+            continue;
+        }
 
         // `inject_2sig = Mul(Sigmoid(Mul(inject_raw, inv_hc)), 2.0)`
         let Op::Binary(BinaryOp::Mul) = &graph.node(inject_2sig).op else {
@@ -1039,7 +1376,7 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
         } else {
             continue;
         };
-        if scalar_f32_constant(graph, two_id).is_none_or(|v| (v - 2.0).abs() > 1e-5) {
+        if !scalar_two_f32(graph, two_id) {
             continue;
         }
         internal.push(inject_2sig);
@@ -1053,13 +1390,18 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
             graph.node(scaled_inj).inputs[0],
             graph.node(scaled_inj).inputs[1],
         );
-        let (inject_raw, inv_hc) = if let Some(v) = scalar_f32_constant(graph, sb) {
+        let (inject_raw, inv_hc) = if let Some(v) = scalar_inv_hc_f32(graph, sb, 4) {
             (sa, v)
-        } else if let Some(v) = scalar_f32_constant(graph, sa) {
+        } else if let Some(v) = scalar_inv_hc_f32(graph, sa, 4) {
             (sb, v)
         } else {
             continue;
         };
+        if graph.shape(inject_raw).num_elements() != Some(m * 4)
+            || graph.shape(inject_raw).dtype() != DType::F32
+        {
+            continue;
+        }
         internal.push(scaled_inj);
 
         // Output of unit RmsNorm -> `Mul(normed, Reshape(gamma))` -> `Reshape(norm_out, [..., 8192])`.
@@ -1077,6 +1419,11 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
             graph.node(scaled_id).inputs[0]
         };
         let gamma = strip_reshapes(graph, gamma_shaped, &mut internal);
+        if graph.shape(gamma).num_elements() != Some(8192)
+            || graph.shape(gamma).dtype() != DType::F32
+        {
+            continue;
+        }
         internal.push(scaled_id);
 
         let scaled_users = graph.users(scaled_id);
@@ -1087,7 +1434,50 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
         let Op::Reshape { .. } = &graph.node(norm_out).op else {
             continue;
         };
-        if graph.shape(norm_out).num_elements() != Some(8192) {
+        if graph.shape(norm_out).num_elements() != Some(m * 8192)
+            || graph.shape(norm_out).dtype() != DType::F32
+        {
+            continue;
+        }
+
+        let avail = |id: NodeId| {
+            id.0 < combine_out.0
+                || matches!(
+                    graph.node(id).op,
+                    Op::Input { .. } | Op::Param { .. } | Op::Constant { .. }
+                )
+        };
+        if !(avail(residual) && avail(y) && avail(inject_raw) && avail(gamma)) {
+            continue;
+        }
+
+        if m > QWEN4_HC_COMBINE_MAX_M {
+            if !Qwen4MetalKernelKind::HcCombineRmsNormM8.is_apple8_safe() {
+                continue;
+            }
+            matches.push(HcCombineRmsNormMixMatch {
+                combine_out,
+                norm_out,
+                out0: None,
+                out1: None,
+                residual,
+                y,
+                inject_raw,
+                gamma,
+                w0_q: None,
+                w1_q: None,
+                spec: HcCombineRmsNormMixSpec {
+                    n0: 0,
+                    n1: 0,
+                    hc: 4,
+                    d: 2048,
+                    inv_hc,
+                    eps: *eps,
+                    silu_scale0: 0.0,
+                    m,
+                },
+                internal_nodes: internal,
+            });
             continue;
         }
 
@@ -1098,14 +1488,23 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
                 scheme: QuantScheme::GgufQ8_0,
             } = &graph.node(u).op
                 && graph.node(u).inputs[0] == norm_out
+                && graph.shape(u).dtype() == DType::F32
                 && let Some(n_dim) = static_dims(graph.shape(u)).and_then(|d| d.last().copied())
                 && n_dim > 0
+                && graph.shape(u).num_elements() == Some(m * n_dim)
             {
                 q8_projs.push((u, graph.node(u).inputs[1], n_dim));
             }
         }
         if q8_projs.is_empty() || q8_projs.len() > 2 {
             continue;
+        }
+        let silu0 = match_silu_epilogue(graph, &outputs_set, q8_projs[0].0, 4);
+        let silu1 = q8_projs
+            .get(1)
+            .and_then(|p| match_silu_epilogue(graph, &outputs_set, p.0, 4));
+        if silu0.is_none() && silu1.is_some() {
+            q8_projs.swap(0, 1);
         }
         let (out0_raw, w0_q, n0) = q8_projs[0];
         let (out1, w1_q, n1) = if q8_projs.len() == 2 {
@@ -1120,46 +1519,37 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
         // Check optional `silu(out0 * silu_scale0)` epilogue (`emit_hc_mix_with`).
         let mut out0 = out0_raw;
         let mut silu_scale0 = 0.0f32;
-        let out0_users = graph.users(out0_raw);
-        if out0_users.len() == 1 && !outputs_set.contains(&out0_raw) {
-            let mul_s = out0_users[0];
-            if let Op::Binary(BinaryOp::Mul) = &graph.node(mul_s).op {
-                let (ma, mb) = (graph.node(mul_s).inputs[0], graph.node(mul_s).inputs[1]);
-                let scale_opt = if ma == out0_raw {
-                    scalar_f32_constant(graph, mb)
-                } else {
-                    scalar_f32_constant(graph, ma)
-                };
-                if let Some(sv) = scale_opt
-                    && sv != 0.0
-                    && graph.users(mul_s).len() == 1
-                    && !outputs_set.contains(&mul_s)
-                {
-                    let silu_n = graph.users(mul_s)[0];
-                    if matches!(&graph.node(silu_n).op, Op::Activation(Activation::Silu)) {
-                        internal.push(out0_raw);
-                        internal.push(mul_s);
-                        out0 = silu_n;
-                        silu_scale0 = sv;
-                    }
-                }
-            }
+        if let Some((silu_n, sv, mul_s)) = match_silu_epilogue(graph, &outputs_set, out0_raw, 4) {
+            internal.push(out0_raw);
+            internal.push(mul_s);
+            out0 = silu_n;
+            silu_scale0 = sv;
         }
 
-        if !Qwen4MetalKernelKind::HcCombineRmsNormMixQ8_0.is_apple8_safe() {
+        if !(avail(w0_q) && w1_q.is_none_or(avail)) {
+            continue;
+        }
+
+        let kernel_ok = if m == 1 {
+            Qwen4MetalKernelKind::HcCombineRmsNormMixQ8_0.is_apple8_safe()
+        } else {
+            Qwen4MetalKernelKind::HcCombineRmsNormM8.is_apple8_safe()
+                && Qwen4MetalKernelKind::HcMixQ8_0M8.is_apple8_safe()
+        };
+        if !kernel_ok {
             continue;
         }
 
         matches.push(HcCombineRmsNormMixMatch {
             combine_out,
             norm_out,
-            out0,
+            out0: Some(out0),
             out1,
             residual,
             y,
             inject_raw,
             gamma,
-            w0_q,
+            w0_q: Some(w0_q),
             w1_q,
             spec: HcCombineRmsNormMixSpec {
                 n0,
@@ -1169,6 +1559,7 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
                 inv_hc,
                 eps: *eps,
                 silu_scale0,
+                m,
             },
             internal_nodes: internal,
         });
@@ -1180,6 +1571,7 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
 pub fn pure_ir_match(graph: &Graph) -> Qwen4PureIrMatches {
     Qwen4PureIrMatches {
         gdn_lazy_fused3: pure_ir_match_gdn_lazy_fused3(graph),
+        gdn_gated_rms_norm: pure_ir_match_gdn_gated_rms_norm(graph),
         hc_collapse: pure_ir_match_hc_collapse(graph),
         hc_combine_rms_norm_mix: pure_ir_match_hc_combine_rms_norm_mix(graph),
     }
@@ -1189,9 +1581,39 @@ pub fn pure_ir_match(graph: &Graph) -> Qwen4PureIrMatches {
 /// Apple8-safe, ICB-compatible MSL kernels, followed by dead-code elimination.
 pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
     let found = pure_ir_match(&graph);
+    let mut gate_softmax_rewrites: HashMap<NodeId, NodeId> = HashMap::new();
+    if rlx_ir::env::var("RLX_METAL_FUSE_GATE_SOFTMAX").as_deref() != Some("0") {
+        for node in graph.nodes() {
+            if let Op::Custom { name, attrs, .. } = &node.op
+                && name == crate::llada2_gate::OP_NAME
+                && node.inputs.len() == 2
+                && node.inputs[0] == node.inputs[1]
+                && attrs.len() == 20
+            {
+                let n_group = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                let topk_group = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                let num_experts = u32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                if n_group == 1 && topk_group == 1 && (1..=256).contains(&num_experts) {
+                    let prod = graph.node(node.inputs[0]);
+                    if let Op::Softmax { axis } = &prod.op
+                        && prod.shape.dtype() == DType::F32
+                        && prod.inputs.len() == 1
+                        && (*axis == -1 || (*axis >= 0 && (*axis as usize) + 1 == prod.shape.rank()))
+                        && prod.shape.dims().last().is_some_and(|d| {
+                            matches!(d, rlx_ir::Dim::Static(n) if *n == num_experts as usize)
+                        })
+                    {
+                        gate_softmax_rewrites.insert(node.id, prod.inputs[0]);
+                    }
+                }
+            }
+        }
+    }
     if found.gdn_lazy_fused3.is_empty()
+        && found.gdn_gated_rms_norm.is_empty()
         && found.hc_collapse.is_empty()
         && found.hc_combine_rms_norm_mix.is_empty()
+        && gate_softmax_rewrites.is_empty()
     {
         return graph;
     }
@@ -1199,6 +1621,10 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
     let mut gdn_by_anchor: HashMap<NodeId, &GdnLazyFused3Match> = HashMap::new();
     for m in &found.gdn_lazy_fused3 {
         gdn_by_anchor.insert(m.gdn_node, m);
+    }
+    let mut gated_norm_by_anchor: HashMap<NodeId, &GdnGatedRmsNormMatch> = HashMap::new();
+    for m in &found.gdn_gated_rms_norm {
+        gated_norm_by_anchor.insert(m.mul_node, m);
     }
     let mut collapse_by_anchor: HashMap<NodeId, &HcCollapseMatch> = HashMap::new();
     for m in &found.hc_collapse {
@@ -1209,7 +1635,9 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
     for (idx, m) in found.hc_combine_rms_norm_mix.iter().enumerate() {
         combine_by_anchor.insert(m.combine_out, m);
         combine_out_redirect.insert(m.norm_out, idx);
-        combine_out_redirect.insert(m.out0, idx);
+        if let Some(o0) = m.out0 {
+            combine_out_redirect.insert(o0, idx);
+        }
         if let Some(o1) = m.out1 {
             combine_out_redirect.insert(o1, idx);
         }
@@ -1217,8 +1645,8 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
 
     let mut out = Graph::new(graph.name.clone());
     let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
-    let mut combine_slices: Vec<(NodeId, NodeId, Option<NodeId>)> =
-        vec![(NodeId(0), NodeId(0), None); found.hc_combine_rms_norm_mix.len()];
+    let mut combine_slices: Vec<(NodeId, Option<NodeId>, Option<NodeId>)> =
+        vec![(NodeId(0), None, None); found.hc_combine_rms_norm_mix.len()];
 
     let nodes: Vec<Node> = graph.nodes().to_vec();
     for node in &nodes {
@@ -1253,11 +1681,17 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
                 inputs.push(id_map[&pm]);
             }
             let dst_elems = m.spec.seq * m.spec.nv * QWEN4_GDN_STATE_SIZE;
-            let conv_dim = 2 * m.spec.nk * QWEN4_GDN_STATE_SIZE + m.spec.nv * QWEN4_GDN_STATE_SIZE;
-            let conv_out_elems = if m.spec.write_conv_out {
-                3 * conv_dim
+            let ckpt_elems = if m.spec.save_checkpoints {
+                dst_elems * QWEN4_GDN_STATE_SIZE
             } else {
                 0
+            };
+            let gdn_out_elems = dst_elems + ckpt_elems;
+            let conv_dim = 2 * m.spec.nk * QWEN4_GDN_STATE_SIZE + m.spec.nv * QWEN4_GDN_STATE_SIZE;
+            let conv_out_elems = match m.spec.write_conv_mode {
+                1 => 3 * conv_dim,
+                2 => (3 + m.spec.seq) * conv_dim,
+                _ => 0,
             };
             let packed = out.add_node(
                 Op::Custom {
@@ -1266,38 +1700,38 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
                     attrs: m.spec.to_attrs(),
                 },
                 inputs,
-                Shape::new(&[dst_elems + conv_out_elems], DType::F32),
+                Shape::new(&[gdn_out_elems + conv_out_elems], DType::F32),
             );
-            let dst_node = if conv_out_elems == 0 {
+            let gdn_slice = if conv_out_elems == 0 {
+                packed
+            } else {
+                out.add_node(
+                    Op::Narrow {
+                        axis: 0,
+                        start: 0,
+                        len: gdn_out_elems,
+                    },
+                    vec![packed],
+                    Shape::new(&[gdn_out_elems], DType::F32),
+                )
+            };
+            let dst_node = if m.spec.save_checkpoints {
+                gdn_slice
+            } else {
                 out.add_node(
                     Op::Reshape {
                         new_shape: vec![1, m.spec.seq as i64, m.spec.nv as i64, 128],
                     },
-                    vec![packed],
+                    vec![gdn_slice],
                     node.shape.clone(),
                 )
-            } else {
-                let slice = out.add_node(
-                    Op::Narrow {
-                        axis: 0,
-                        start: 0,
-                        len: dst_elems,
-                    },
-                    vec![packed],
-                    Shape::new(&[dst_elems], DType::F32),
-                );
-                let dst = out.add_node(
-                    Op::Reshape {
-                        new_shape: vec![1, m.spec.seq as i64, m.spec.nv as i64, 128],
-                    },
-                    vec![slice],
-                    node.shape.clone(),
-                );
+            };
+            if conv_out_elems > 0 {
                 if let Some(nc) = m.next_conv_node {
                     let conv_slice = out.add_node(
                         Op::Narrow {
                             axis: 0,
-                            start: dst_elems,
+                            start: gdn_out_elems,
                             len: conv_out_elems,
                         },
                         vec![packed],
@@ -1311,10 +1745,42 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
                         graph.shape(nc).clone(),
                     );
                     id_map.insert(nc, nc_shaped);
+                } else if let Some(pc) = m.padded_conv_node {
+                    let conv_slice = out.add_node(
+                        Op::Narrow {
+                            axis: 0,
+                            start: gdn_out_elems,
+                            len: conv_out_elems,
+                        },
+                        vec![packed],
+                        Shape::new(&[conv_out_elems], DType::F32),
+                    );
+                    let pc_shaped = out.add_node(
+                        Op::Reshape {
+                            new_shape: vec![1, (3 + m.spec.seq) as i64, conv_dim as i64],
+                        },
+                        vec![conv_slice],
+                        graph.shape(pc).clone(),
+                    );
+                    id_map.insert(pc, pc_shaped);
                 }
-                dst
-            };
+            }
             id_map.insert(node.id, dst_node);
+            continue;
+        }
+
+        if let Some(m) = gated_norm_by_anchor.get(&node.id) {
+            let inputs = vec![id_map[&m.scan], id_map[&m.z], id_map[&m.gamma]];
+            let fused = out.add_node(
+                Op::Custom {
+                    name: OP_METAL_GDN_GATED_RMS_NORM.to_string(),
+                    num_inputs: 3,
+                    attrs: m.spec.to_attrs(),
+                },
+                inputs,
+                node.shape.clone(),
+            );
+            id_map.insert(node.id, fused);
             continue;
         }
 
@@ -1339,13 +1805,17 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
                 id_map[&m.y],
                 id_map[&m.inject_raw],
                 id_map[&m.gamma],
-                id_map[&m.w0_q],
             ];
+            if let Some(w0) = m.w0_q {
+                inputs.push(id_map[&w0]);
+            }
             if let Some(w1) = m.w1_q {
                 inputs.push(id_map[&w1]);
             }
-            let hc_d = m.spec.hc * m.spec.d;
-            let total_elems = hc_d + hc_d + m.spec.n0 + m.spec.n1;
+            let comb_elems = m.spec.m * m.spec.hc * m.spec.d;
+            let out0_elems = m.spec.m * m.spec.n0;
+            let out1_elems = m.spec.m * m.spec.n1;
+            let total_elems = comb_elems + comb_elems + out0_elems + out1_elems;
             let packed = out.add_node(
                 Op::Custom {
                     name: OP_METAL_HC_COMBINE_RMS_NORM_MIX.to_string(),
@@ -1359,10 +1829,10 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
                 Op::Narrow {
                     axis: 0,
                     start: 0,
-                    len: hc_d,
+                    len: comb_elems,
                 },
                 vec![packed],
-                Shape::new(&[hc_d], DType::F32),
+                Shape::new(&[comb_elems], DType::F32),
             );
             let comb_shaped = out.add_node(
                 Op::Reshape {
@@ -1379,11 +1849,11 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
             let norm_n = out.add_node(
                 Op::Narrow {
                     axis: 0,
-                    start: hc_d,
-                    len: hc_d,
+                    start: comb_elems,
+                    len: comb_elems,
                 },
                 vec![packed],
-                Shape::new(&[hc_d], DType::F32),
+                Shape::new(&[comb_elems], DType::F32),
             );
             let norm_shaped = out.add_node(
                 Op::Reshape {
@@ -1397,36 +1867,38 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
                 vec![norm_n],
                 graph.shape(m.norm_out).clone(),
             );
-            let o0_n = out.add_node(
-                Op::Narrow {
-                    axis: 0,
-                    start: 2 * hc_d,
-                    len: m.spec.n0,
-                },
-                vec![packed],
-                Shape::new(&[m.spec.n0], DType::F32),
-            );
-            let o0_shaped = out.add_node(
-                Op::Reshape {
-                    new_shape: graph
-                        .shape(m.out0)
-                        .dims()
-                        .iter()
-                        .map(|d| d.unwrap_static() as i64)
-                        .collect(),
-                },
-                vec![o0_n],
-                graph.shape(m.out0).clone(),
-            );
+            let o0_shaped = m.out0.map(|o0| {
+                let o0_n = out.add_node(
+                    Op::Narrow {
+                        axis: 0,
+                        start: 2 * comb_elems,
+                        len: out0_elems,
+                    },
+                    vec![packed],
+                    Shape::new(&[out0_elems], DType::F32),
+                );
+                out.add_node(
+                    Op::Reshape {
+                        new_shape: graph
+                            .shape(o0)
+                            .dims()
+                            .iter()
+                            .map(|d| d.unwrap_static() as i64)
+                            .collect(),
+                    },
+                    vec![o0_n],
+                    graph.shape(o0).clone(),
+                )
+            });
             let o1_shaped = m.out1.map(|o1| {
                 let o1_n = out.add_node(
                     Op::Narrow {
                         axis: 0,
-                        start: 2 * hc_d + m.spec.n0,
-                        len: m.spec.n1,
+                        start: 2 * comb_elems + out0_elems,
+                        len: out1_elems,
                     },
                     vec![packed],
-                    Shape::new(&[m.spec.n1], DType::F32),
+                    Shape::new(&[out1_elems], DType::F32),
                 );
                 out.add_node(
                     Op::Reshape {
@@ -1453,8 +1925,8 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
             let (norm_s, o0_s, o1_s) = combine_slices[idx];
             let mapped = if node.id == m.norm_out {
                 norm_s
-            } else if node.id == m.out0 {
-                o0_s
+            } else if Some(node.id) == m.out0 {
+                o0_s.expect("out0 present")
             } else {
                 o1_s.expect("out1 present")
             };
@@ -1467,6 +1939,25 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
         // or if it appears before `gdn_node` and is a graph output, we keep its copy here unless
         // already inserted).
         if id_map.contains_key(&node.id) {
+            continue;
+        }
+
+        if let Some(&logits_id) = gate_softmax_rewrites.get(&node.id)
+            && let Op::Custom { name, num_inputs, attrs } = &node.op
+        {
+            let mut new_attrs = attrs.clone();
+            new_attrs.push(1u8);
+            let mapped_logits = id_map[&logits_id];
+            let new_id = out.add_node(
+                Op::Custom {
+                    name: name.clone(),
+                    num_inputs: *num_inputs,
+                    attrs: new_attrs,
+                },
+                vec![mapped_logits, mapped_logits],
+                node.shape.clone(),
+            );
+            id_map.insert(node.id, new_id);
             continue;
         }
 
@@ -1787,6 +2278,8 @@ mod tests {
             Qwen4MetalKernelKind::HcCollapseQ8_0,
             Qwen4MetalKernelKind::HcCollapseQ6K,
             Qwen4MetalKernelKind::HcCombineRmsNormMixQ8_0,
+            Qwen4MetalKernelKind::HcCombineRmsNormM8,
+            Qwen4MetalKernelKind::HcMixQ8_0M8,
         ] {
             assert!(
                 kind.supports_icb(),
@@ -1807,9 +2300,11 @@ mod tests {
         }
 
         assert!(size_of::<Qwen4GdnFused3Args>() <= 128);
+        assert!(size_of::<Qwen4GdnGatedRmsNormArgs>() <= 128);
         assert!(size_of::<Qwen4HcCollapseArgs>() <= 128);
         assert!(size_of::<Qwen4HcCombineMixArgs>() <= 128);
         assert_eq!(align_of::<Qwen4GdnFused3Args>(), 8);
+        assert_eq!(align_of::<Qwen4GdnGatedRmsNormArgs>(), 8);
         assert_eq!(align_of::<Qwen4HcCollapseArgs>(), 8);
         assert_eq!(align_of::<Qwen4HcCombineMixArgs>(), 8);
 
@@ -1876,6 +2371,7 @@ mod tests {
         for (scheme, m_rows) in [
             (QuantScheme::GgufQ8_0, 1usize),
             (QuantScheme::GgufQ6K, 8usize),
+            (QuantScheme::GgufQ6K, 512usize),
         ] {
             let mut g = Graph::new("hc_collapse");
             let x = g.input("lo", Shape::new(&[m_rows, 256], f));
@@ -1936,41 +2432,41 @@ mod tests {
             );
         }
 
-        // m = 9 exceeds Apple8 8-row collapse bound -> rejected.
+        // m = 4097 exceeds prefill collapse bound -> rejected.
         let mut g_big = Graph::new("hc_collapse_too_big");
-        let x = g_big.input("lo", Shape::new(&[9, 256], f));
+        let x = g_big.input("lo", Shape::new(&[4097, 256], f));
         let w_q = g_big.param("w_up", Shape::new(&[1024], DType::U8));
-        let xn = g_big.input("xn", Shape::new(&[1, 9, 4, 2048], f));
+        let xn = g_big.input("xn", Shape::new(&[1, 4097, 4, 2048], f));
         let gate = g_big.add_node(
             Op::DequantMatMul {
                 scheme: QuantScheme::GgufQ8_0,
             },
             vec![x, w_q],
-            Shape::new(&[9, 8192], f),
+            Shape::new(&[4097, 8192], f),
         );
         let sig = g_big.add_node(
             Op::Activation(Activation::Sigmoid),
             vec![gate],
-            Shape::new(&[9, 8192], f),
+            Shape::new(&[4097, 8192], f),
         );
         let xn_flat = g_big.add_node(
             Op::Reshape {
-                new_shape: vec![9, 8192],
+                new_shape: vec![4097, 8192],
             },
             vec![xn],
-            Shape::new(&[9, 8192], f),
+            Shape::new(&[4097, 8192], f),
         );
         let gated = g_big.add_node(
             Op::Binary(BinaryOp::Mul),
             vec![xn_flat, sig],
-            Shape::new(&[9, 8192], f),
+            Shape::new(&[4097, 8192], f),
         );
         let gated4 = g_big.add_node(
             Op::Reshape {
-                new_shape: vec![1, 9, 4, 2048],
+                new_shape: vec![1, 4097, 4, 2048],
             },
             vec![gated],
-            Shape::new(&[1, 9, 4, 2048], f),
+            Shape::new(&[1, 4097, 4, 2048], f),
         );
         let mean = g_big.add_node(
             Op::Reduce {
@@ -1979,7 +2475,7 @@ mod tests {
                 keep_dim: false,
             },
             vec![gated4],
-            Shape::new(&[1, 9, 2048], f),
+            Shape::new(&[1, 4097, 2048], f),
         );
         g_big.set_outputs(vec![mean]);
         assert!(pure_ir_match_hc_collapse(&g_big).is_empty());
@@ -2115,5 +2611,311 @@ mod tests {
                 matches!(&n.op, Op::Custom { name, .. } if name == OP_METAL_HC_COMBINE_RMS_NORM_MIX)
             }));
         }
+    }
+
+    #[test]
+    fn hc_combine_rms_norm_mix_pure_ir_match_m8_gated_residual() {
+        let f = DType::F32;
+        let m = 8usize;
+        for two_projs in [true, false] {
+            let mut g = Graph::new("hc_combine_mix_m8");
+            let res = g.input("res", Shape::new(&[1, m, 4, 2048], f));
+            let y = g.input("y", Shape::new(&[1, m, 2048], f));
+            let inj_raw = g.input("inj_raw", Shape::new(&[m, 4], f));
+            let gamma = g.param("gamma", Shape::new(&[8192], f));
+            let ones = g.param("ones", Shape::new(&[2048], f));
+            let zeros = g.param("zeros", Shape::new(&[2048], f));
+            let w0 = g.param("w0", Shape::new(&[1024], DType::U8));
+            let inv_hc = scalar_const(&mut g, 0.25);
+            let two = scalar_const(&mut g, 2.0);
+
+            let inj_s = g.add_node(
+                Op::Binary(BinaryOp::Mul),
+                vec![inj_raw, inv_hc],
+                Shape::new(&[m, 4], f),
+            );
+            let inj_sig = g.add_node(
+                Op::Activation(Activation::Sigmoid),
+                vec![inj_s],
+                Shape::new(&[m, 4], f),
+            );
+            let inj = g.add_node(
+                Op::Binary(BinaryOp::Mul),
+                vec![inj_sig, two],
+                Shape::new(&[m, 4], f),
+            );
+            let w4 = g.add_node(
+                Op::Reshape {
+                    new_shape: vec![1, m as i64, 4, 1],
+                },
+                vec![inj],
+                Shape::new(&[1, m, 4, 1], f),
+            );
+            let y4 = g.add_node(
+                Op::Reshape {
+                    new_shape: vec![1, m as i64, 1, 2048],
+                },
+                vec![y],
+                Shape::new(&[1, m, 1, 2048], f),
+            );
+            let comb = g.add_node(
+                Op::GatedResidual,
+                vec![res, y4, w4],
+                Shape::new(&[1, m, 4, 2048], f),
+            );
+            let flat = g.add_node(
+                Op::Reshape {
+                    new_shape: vec![m as i64, 4, 2048],
+                },
+                vec![comb],
+                Shape::new(&[m, 4, 2048], f),
+            );
+            let normed = g.add_node(
+                Op::RmsNorm {
+                    axis: -1,
+                    eps: 1e-6,
+                },
+                vec![flat, ones, zeros],
+                Shape::new(&[m, 4, 2048], f),
+            );
+            let g2 = g.add_node(
+                Op::Reshape {
+                    new_shape: vec![4, 2048],
+                },
+                vec![gamma],
+                Shape::new(&[4, 2048], f),
+            );
+            let scaled = g.add_node(
+                Op::Binary(BinaryOp::Mul),
+                vec![normed, g2],
+                Shape::new(&[m, 4, 2048], f),
+            );
+            let norm_out = g.add_node(
+                Op::Reshape {
+                    new_shape: vec![m as i64, 8192],
+                },
+                vec![scaled],
+                Shape::new(&[m, 8192], f),
+            );
+            let out0_raw = g.add_node(
+                Op::DequantMatMul {
+                    scheme: QuantScheme::GgufQ8_0,
+                },
+                vec![norm_out, w0],
+                Shape::new(&[m, 256], f),
+            );
+            let out0_s = g.add_node(
+                Op::Binary(BinaryOp::Mul),
+                vec![out0_raw, inv_hc],
+                Shape::new(&[m, 256], f),
+            );
+            let out0 = g.add_node(
+                Op::Activation(Activation::Silu),
+                vec![out0_s],
+                Shape::new(&[m, 256], f),
+            );
+            let mut outs = vec![comb, norm_out, out0];
+            if two_projs {
+                let w1 = g.param("w1", Shape::new(&[512], DType::U8));
+                let out1 = g.add_node(
+                    Op::DequantMatMul {
+                        scheme: QuantScheme::GgufQ8_0,
+                    },
+                    vec![norm_out, w1],
+                    Shape::new(&[m, 4], f),
+                );
+                outs.push(out1);
+            }
+            g.set_outputs(outs);
+
+            let matched = pure_ir_match_hc_combine_rms_norm_mix(&g);
+            assert_eq!(matched.len(), 1);
+            assert_eq!(matched[0].spec.m, m);
+            assert_eq!(matched[0].spec.n0, 256);
+            assert_eq!(matched[0].spec.n1, if two_projs { 4 } else { 0 });
+            assert!((matched[0].spec.silu_scale0 - 0.25).abs() < 1e-6);
+
+            let lowered = lower_qwen4_pure_ir(g);
+            assert!(lowered.nodes().iter().any(|n| {
+                matches!(&n.op, Op::Custom { name, .. } if name == OP_METAL_HC_COMBINE_RMS_NORM_MIX)
+            }));
+        }
+    }
+
+    #[test]
+    fn hc_combine_rms_norm_mix_pure_ir_match_m8_param_scalars() {
+        let f = DType::F32;
+        let m = 8usize;
+        let mut g = Graph::new("hc_combine_mix_m8_param_scalars");
+        let res = g.input("res", Shape::new(&[1, m, 4, 2048], f));
+        let y = g.input("y", Shape::new(&[1, m, 2048], f));
+        let inj_raw = g.input("inj_raw", Shape::new(&[m, 4], f));
+        let gamma = g.param("gamma", Shape::new(&[8192], f));
+        let ones = g.param("ones", Shape::new(&[2048], f));
+        let zeros = g.param("zeros", Shape::new(&[2048], f));
+        let w0 = g.param("w0", Shape::new(&[1024], DType::U8));
+        let w1 = g.param("w1", Shape::new(&[512], DType::U8));
+        let attn_inv_hc = g.param("blk.0.hc_attn.inv_hc", Shape::new(&[1], f));
+        let attn_two = g.param("blk.0.hc_attn.two", Shape::new(&[1], f));
+        let ffn_inv_hc = g.param("blk.0.hc_ffn.inv_hc", Shape::new(&[1], f));
+
+        let inj_s = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![inj_raw, attn_inv_hc],
+            Shape::new(&[m, 4], f),
+        );
+        let inj_sig = g.add_node(
+            Op::Activation(Activation::Sigmoid),
+            vec![inj_s],
+            Shape::new(&[m, 4], f),
+        );
+        let inj = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![inj_sig, attn_two],
+            Shape::new(&[m, 4], f),
+        );
+        let w4 = g.add_node(
+            Op::Reshape {
+                new_shape: vec![1, m as i64, 4, 1],
+            },
+            vec![inj],
+            Shape::new(&[1, m, 4, 1], f),
+        );
+        let y4 = g.add_node(
+            Op::Reshape {
+                new_shape: vec![1, m as i64, 1, 2048],
+            },
+            vec![y],
+            Shape::new(&[1, m, 1, 2048], f),
+        );
+        let placed = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![y4, w4],
+            Shape::new(&[1, m, 4, 2048], f),
+        );
+        let comb = g.add_node(
+            Op::Binary(BinaryOp::Add),
+            vec![res, placed],
+            Shape::new(&[1, m, 4, 2048], f),
+        );
+        let flat = g.add_node(
+            Op::Reshape {
+                new_shape: vec![m as i64, 4, 2048],
+            },
+            vec![comb],
+            Shape::new(&[m, 4, 2048], f),
+        );
+        let normed = g.add_node(
+            Op::RmsNorm {
+                axis: -1,
+                eps: 1e-6,
+            },
+            vec![flat, ones, zeros],
+            Shape::new(&[m, 4, 2048], f),
+        );
+        let g2 = g.add_node(
+            Op::Reshape {
+                new_shape: vec![4, 2048],
+            },
+            vec![gamma],
+            Shape::new(&[4, 2048], f),
+        );
+        let scaled = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![normed, g2],
+            Shape::new(&[m, 4, 2048], f),
+        );
+        let norm_out = g.add_node(
+            Op::Reshape {
+                new_shape: vec![m as i64, 8192],
+            },
+            vec![scaled],
+            Shape::new(&[m, 8192], f),
+        );
+        let out0_raw = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ8_0,
+            },
+            vec![norm_out, w0],
+            Shape::new(&[m, 256], f),
+        );
+        let out0_s = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![out0_raw, ffn_inv_hc],
+            Shape::new(&[m, 256], f),
+        );
+        let out0 = g.add_node(
+            Op::Activation(Activation::Silu),
+            vec![out0_s],
+            Shape::new(&[m, 256], f),
+        );
+        let out1 = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ8_0,
+            },
+            vec![norm_out, w1],
+            Shape::new(&[m, 4], f),
+        );
+        g.set_outputs(vec![comb, norm_out, out0, out1]);
+
+        let matched = pure_ir_match_hc_combine_rms_norm_mix(&g);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].spec.m, 8);
+        assert_eq!(matched[0].spec.n0, 256);
+        assert_eq!(matched[0].spec.n1, 4);
+        assert!((matched[0].spec.inv_hc - 0.25).abs() < 1e-6);
+        assert!((matched[0].spec.silu_scale0 - 0.25).abs() < 1e-6);
+
+        let lowered = lower_qwen4_pure_ir(g);
+        assert!(lowered.nodes().iter().any(|n| {
+            matches!(&n.op, Op::Custom { name, .. } if name == OP_METAL_HC_COMBINE_RMS_NORM_MIX)
+        }));
+        assert!(!lowered
+            .nodes()
+            .iter()
+            .any(|n| matches!(&n.op, Op::RmsNorm { .. } | Op::DequantMatMul { .. })));
+    }
+
+    #[test]
+    fn wave13b_pillar4_hc_prefill_ir_match_and_lower() {
+        let f = DType::F32;
+        let m = 512usize;
+        let mut g = Graph::new("hc_combine_prefill_m512");
+        let res = g.input("res", Shape::new(&[1, m, 4, 2048], f));
+        let y = g.input("y", Shape::new(&[1, m, 2048], f));
+        let inj_raw = g.input("inj_raw", Shape::new(&[m, 4], f));
+        let gamma = g.param("gamma", Shape::new(&[8192], f));
+        let ones = g.param("ones", Shape::new(&[2048], f));
+        let zeros = g.param("zeros", Shape::new(&[2048], f));
+        let w0 = g.param("w0", Shape::new(&[1024], DType::U8));
+        let inv_hc = scalar_const(&mut g, 0.25);
+        let two = scalar_const(&mut g, 2.0);
+        let scaled = g.add_node(Op::Binary(BinaryOp::Mul), vec![inj_raw, inv_hc], Shape::new(&[m, 4], f));
+        let sig = g.add_node(Op::Activation(Activation::Sigmoid), vec![scaled], Shape::new(&[m, 4], f));
+        let w = g.add_node(Op::Binary(BinaryOp::Mul), vec![sig, two], Shape::new(&[m, 4], f));
+        let w_s = g.add_node(Op::Reshape { new_shape: vec![1, m as i64, 4, 1] }, vec![w], Shape::new(&[1, m, 4, 1], f));
+        let y_s = g.add_node(Op::Reshape { new_shape: vec![1, m as i64, 1, 2048] }, vec![y], Shape::new(&[1, m, 1, 2048], f));
+        let comb = g.add_node(Op::GatedResidual, vec![res, y_s, w_s], Shape::new(&[1, m, 4, 2048], f));
+        let flat = g.add_node(Op::Reshape { new_shape: vec![m as i64, 4, 2048] }, vec![comb], Shape::new(&[m, 4, 2048], f));
+        let normed = g.add_node(Op::RmsNorm { axis: -1, eps: 1e-6 }, vec![flat, ones, zeros], Shape::new(&[m, 4, 2048], f));
+        let g2 = g.add_node(Op::Reshape { new_shape: vec![4, 2048] }, vec![gamma], Shape::new(&[4, 2048], f));
+        let scaled_n = g.add_node(Op::Binary(BinaryOp::Mul), vec![normed, g2], Shape::new(&[m, 4, 2048], f));
+        let norm_out = g.add_node(Op::Reshape { new_shape: vec![m as i64, 8192] }, vec![scaled_n], Shape::new(&[m, 8192], f));
+        let out0 = g.add_node(Op::DequantMatMul { scheme: QuantScheme::GgufQ8_0 }, vec![norm_out, w0], Shape::new(&[m, 64], f));
+        g.set_outputs(vec![comb, norm_out, out0]);
+
+        let matched = pure_ir_match_hc_combine_rms_norm_mix(&g);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].spec.m, 512);
+        assert_eq!(matched[0].spec.n0, 0);
+        assert_eq!(matched[0].spec.n1, 0);
+        assert!(matched[0].out0.is_none());
+
+        let lowered = lower_qwen4_pure_ir(g);
+        assert!(lowered.nodes().iter().any(|n| {
+            matches!(&n.op, Op::Custom { name, .. } if name == OP_METAL_HC_COMBINE_RMS_NORM_MIX)
+        }));
+        assert!(lowered.nodes().iter().any(|n| matches!(&n.op, Op::DequantMatMul { .. })));
+        assert!(!lowered.nodes().iter().any(|n| matches!(&n.op, Op::RmsNorm { .. })));
     }
 }
