@@ -3872,7 +3872,6 @@ fn encode_thunk_into_icb(
                     },
                 );
 
-                let mix_tiles = (args.n0 as u64).div_ceil(8) + (args.n1 as u64).div_ceil(8);
                 let c1 = icb.indirect_compute_command_at_index((cmd_idx + 1) as u64);
                 c1.set_barrier();
                 c1.set_compute_pipeline_state(&k.qwen4_hc_mix_q8_0_m8);
@@ -3882,7 +3881,7 @@ fn encode_thunk_into_icb(
                 c1.set_kernel_buffer(3, Some(&**w1_buf), 0);
                 c1.concurrent_dispatch_threadgroups(
                     MTLSize {
-                        width: mix_tiles,
+                        width: total_n,
                         height: 1,
                         depth: 1,
                     },

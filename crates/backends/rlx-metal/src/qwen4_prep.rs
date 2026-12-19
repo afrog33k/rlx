@@ -167,8 +167,8 @@ impl Qwen4MetalKernelKind {
             Self::HcCombineRmsNormMixQ8_0 => 4 * 2048 * 2,
             // 16 floats = 64 bytes
             Self::HcCombineRmsNormM8 => 16 * 4,
-            // 8*136*2 + 4*8*40*2 + 4*64*4 = 5,760 bytes
-            Self::HcMixQ8_0M8 => 8 * 136 * 2 + 4 * 8 * 40 * 2 + 4 * 64 * 4,
+            // 4 * 8 floats = 128 bytes
+            Self::HcMixQ8_0M8 => 4 * QWEN4_HC_COMBINE_MAX_M * 4,
         }
     }
 

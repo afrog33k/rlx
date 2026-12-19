@@ -6650,12 +6650,12 @@ pub(crate) fn dequant_prefers_prefill_mps(
     !crate::runtime_config().dequant_gpu_disable
         && !x_f16
         && !dst_f16
-        && m >= 64
+        && m >= 256
         && n >= prefill_mps_min_n()
         && (m as u64) * (k as u64) * (n as u64) >= prefill_mps_min_macs()
         && m * k <= crate::kernels::Kernels::MPS_F16_X_BYTES / 2
         && crate::mps_blas::mps_supports_matmul()
-        && rlx_ir::env::var("RLX_METAL_PREFILL_MPS_F16").as_deref() == Some("1")
+        && rlx_ir::env::var("RLX_METAL_PREFILL_MPS_F16").as_deref() != Some("0")
         && match scheme {
             rlx_ir::QuantScheme::GgufQ8_0 => k.is_multiple_of(32),
             rlx_ir::QuantScheme::GgufQ4K
@@ -11102,8 +11102,7 @@ pub(crate) fn encode_qwen4_hc_combine_rms_norm_mix(
             },
         );
 
-        let mix_tiles = (args.n0 as u64).div_ceil(8) + (args.n1 as u64).div_ceil(8);
-        if mix_tiles > 0 {
+        if total_n > 0 {
             enc.set_compute_pipeline_state(&k.qwen4_hc_mix_q8_0_m8);
             enc.set_buffer(0, Some(arena), 0);
             enc.set_bytes(
@@ -11115,7 +11114,7 @@ pub(crate) fn encode_qwen4_hc_combine_rms_norm_mix(
             enc.set_buffer(3, Some(wbuf1), 0);
             enc.dispatch_thread_groups(
                 crate::mtl::MTLSize {
-                    width: mix_tiles,
+                    width: total_n,
                     height: 1,
                     depth: 1,
                 },

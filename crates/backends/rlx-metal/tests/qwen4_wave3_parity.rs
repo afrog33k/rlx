@@ -3726,8 +3726,6 @@ fn wave11a_hc_combine_rms_norm_mix_m8_and_icb_parity() {
                 );
                 let tol = if m == 1 && i >= 2 {
                     1e-2 * (1.0 + peak)
-                } else if i >= 2 {
-                    5e-3 * (1.0 + peak)
                 } else {
                     2e-4 * (1.0 + peak)
                 };
@@ -5669,11 +5667,7 @@ fn wave12d_hc_combine_rms_norm_mix_m8_tiled_smem_parity() {
                     .zip(&met[i])
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0f32, f32::max);
-                let tol = if i >= 2 {
-                    5e-3 * (1.0 + peak)
-                } else {
-                    2e-4 * (1.0 + peak)
-                };
+                let tol = 2e-4 * (1.0 + peak);
                 assert!(
                     max_abs <= tol,
                     "wave12d_hc_mix m={m} n=({n0},{n1}) icb={icb_flag} out[{i}] max_abs={max_abs} > tol={tol}"
