@@ -1173,6 +1173,15 @@
         layer: EnvLayer::Runtime,
     },
     EnvVarEntry {
+        name: "RLX_DFLASH_PROF",
+        group: "dflash",
+        summary: "Log per-chunk verify/commit/snapshot timings during Qwen4Exp+DFlash prefill and session export/restore (1 to enable)",
+        kind: EnvKind::Bool,
+        stability: EnvStability::Internal,
+        aliases: &[],
+        layer: EnvLayer::Runtime,
+    },
+    EnvVarEntry {
         name: "RLX_DEBUG_NANS",
         group: "debug",
         summary: "Runtime NaN/Inf localizer (1 or abort)",
