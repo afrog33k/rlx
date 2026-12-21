@@ -2835,7 +2835,7 @@ pub(crate) fn sdpa_verify_m8_d256_ok(
     out: usize,
 ) -> bool {
     if !matches!(dt, crate::thunk::HalfFlag::F32)
-        || !(2..=8).contains(&seq)
+        || !(2..=16).contains(&seq)
         || batch == 0
         || kv_seq == 0
         || heads == 0
@@ -2865,10 +2865,11 @@ pub(crate) fn sdpa_verify_m8_d256_ok(
         return false;
     }
     let n_part = sdpa_verify_m8_n_part(kv_seq) as usize;
+    let q_stride_part = (seq as usize).div_ceil(8) * 8;
     let total_elems = (batch as usize)
         .checked_mul(heads as usize)
         .and_then(|x| x.checked_mul(n_part))
-        .and_then(|x| x.checked_mul(8 * 258));
+        .and_then(|x| x.checked_mul(q_stride_part * 258));
     let Some(elems) = total_elems else {
         return false;
     };
@@ -2904,9 +2905,18 @@ pub(crate) fn build_sdpa_verify_m8_args(
         kv_heads
     };
     let gqa = heads / nkv;
-    let heads_per_tg = if gqa.is_multiple_of(2) { 2 } else { 1 };
+    let use_h4 = gqa.is_multiple_of(4)
+        && rlx_ir::env::var("RLX_METAL_SDPA_VERIFY_H4").as_deref() != Some("0");
+    let heads_per_tg = if use_h4 {
+        4
+    } else if gqa.is_multiple_of(2) {
+        2
+    } else {
+        1
+    };
     let n_part = sdpa_verify_m8_n_part(kv_seq);
-    let ml_off_elems = (batch as u64) * (heads as u64) * (n_part as u64) * 8 * 256;
+    let q_stride_part = seq.div_ceil(8) * 8;
+    let ml_off_elems = (batch as u64) * (heads as u64) * (n_part as u64) * (q_stride_part as u64) * 256;
     let args = SdpaVerifyM8Args {
         q_off: q as u64,
         k_off: k_off as u64,
@@ -2980,8 +2990,13 @@ pub(crate) fn encode_sdpa_verify_m8_d256(
         kv_f16,
     );
     let args_sz = std::mem::size_of::<SdpaVerifyM8Args>() as u64;
+    let (pipe, partial_threads) = if heads_per_tg == 4 {
+        (&k.sdpa_verify_m8_partial_d256_h4, 256u64)
+    } else {
+        (&k.sdpa_verify_m8_partial_d256, 128u64)
+    };
     enc.memory_barrier_buffers();
-    enc.set_compute_pipeline_state(&k.sdpa_verify_m8_partial_d256);
+    enc.set_compute_pipeline_state(pipe);
     enc.set_buffer(0, Some(buffer), 0);
     enc.set_bytes(1, args_sz, &args as *const SdpaVerifyM8Args as *const _);
     enc.set_buffer(2, Some(scratch), 0);
@@ -2989,10 +3004,10 @@ pub(crate) fn encode_sdpa_verify_m8_d256(
         crate::mtl::MTLSize {
             width: args.n_part as u64,
             height: (heads / heads_per_tg) as u64,
-            depth: batch as u64,
+            depth: (batch * seq.div_ceil(8)) as u64,
         },
         crate::mtl::MTLSize {
-            width: 128,
+            width: partial_threads,
             height: 1,
             depth: 1,
         },
@@ -3472,7 +3487,8 @@ pub(crate) fn encode_sdpa(
             enc.dispatch_thread_groups(grid, tg);
         } else if use_prefill_fa2 {
             // 32 query rows (4 simdgroups x 8) per threadgroup; FA3 at 64
-            // rows uses 8 simdgroups; head_dim=256 uses 16 query rows (2x4 warps, 256 threads).
+            // rows uses 8 simdgroups; head_dim=256 uses 16 query rows (2x4 warps, 256 threads),
+            // or 4 heads x 8 query rows (GQA-4 shared-KV, 256 threads) when gqa % 4 == 0.
             if head_dim == 256 {
                 let grid = crate::mtl::MTLSize {
                     width: seq.div_ceil(16) as u64,
@@ -6339,6 +6355,18 @@ pub(crate) fn kquant_m8_mma() -> bool {
     m8_mma() && (steel_gemm() || f16_mma()) && !rlx_ir::env::flag("RLX_METAL_KQUANT_M8_DISABLE")
 }
 
+/// Minimum output columns `N` for wide 32-col `kquant_m8` MMA kernel (`*mm_f16_m8`).
+/// Override with `RLX_METAL_KQUANT_WIDE_MIN` (default `16384`).
+pub(crate) fn kquant_m8_wide_min() -> u32 {
+    static VAL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        rlx_ir::env::var("RLX_METAL_KQUANT_WIDE_MIN")
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(16384)
+    })
+}
+
 /// `RLX_METAL_STEEL_GEMM=1`: take the steel `2×2` warp-tiled F16 GEMMs (bank-
 /// padded SMEM, output tile aliased over the staging tiles) instead of the
 /// `8×1` F16 / f32 tiles. OFF by default — its half staging is a rounding the
@@ -6370,7 +6398,7 @@ pub fn moe_steel_grouped_ok(
         return false;
     }
     // Ciru-inspired split: M <= 64 decode/grouped GEMV vs M > 64 tiled steel MoE.
-    if m <= 64
+    if m <= moe_small_max_m(scheme)
         || m > MOE_ROUTE_ROWS_CAP
         || n == 0
         || num_experts == 0
@@ -6821,7 +6849,11 @@ pub(crate) fn encode_q8_0_mm_f16_m8_k4_wb(
         && let Ok(scr) = k.q8_split_scratch()
     {
         enc.memory_barrier_buffers();
-        enc.set_compute_pipeline_state(&k.q8_0_mm_f16_m8_k4_sk);
+        enc.set_compute_pipeline_state(if m_dim > 8 {
+            &k.q8_0_mm_f16_m16_k4_sk
+        } else {
+            &k.q8_0_mm_f16_m8_k4_sk
+        });
         enc.set_buffer(0, Some(buffer), 0);
         let x_u = x as u64;
         let w_u = w_q as u64;
@@ -6873,8 +6905,10 @@ pub(crate) fn encode_q8_0_mm_f16_m8_k4_wb(
         return;
     }
     let use_bn16 =
-        k_dim.is_multiple_of(256) && rlx_ir::env::var("RLX_Q8_BN16").as_deref() == Some("1");
-    enc.set_compute_pipeline_state(if use_bn16 {
+        m_dim <= 8 && k_dim.is_multiple_of(256) && rlx_ir::env::var("RLX_Q8_BN16").as_deref() == Some("1");
+    enc.set_compute_pipeline_state(if m_dim > 8 {
+        &k.q8_0_mm_f16_m16_k4
+    } else if use_bn16 {
         &k.q8_0_mm_f16_m8_k8_bn16
     } else {
         &k.q8_0_mm_f16_m8_k4
@@ -9291,7 +9325,7 @@ pub(crate) fn gguf_fused_gemm_taken(scheme: rlx_ir::QuantScheme, m: usize, k: us
     let capped = m <= gguf_fused_gemm_max_m() && k.is_multiple_of(256);
     let kquant_sg =
         m >= 8 && k.is_multiple_of(256) && !rlx_ir::env::flag("RLX_METAL_KQUANT_SG_DISABLE");
-    let kquant_m8 = (2..=8).contains(&m) && k.is_multiple_of(256) && kquant_m8_mma();
+    let kquant_m8 = (2..=16).contains(&m) && k.is_multiple_of(256) && kquant_m8_mma();
     match scheme {
         Q::GgufQ4K => {
             (capped || kquant_sg || kquant_m8) && !rlx_ir::env::flag("RLX_METAL_Q4K_GEMM_DISABLE")
@@ -9581,6 +9615,17 @@ pub fn moe_small_grouped_coalesced() -> bool {
     rlx_ir::env::flag_or("RLX_METAL_MOE_SMALL_COALESCED", true)
 }
 
+/// Maximum `m` rows (seq * topk) handled by the `moe_small_grouped_ok` path.
+pub fn moe_small_max_m(scheme: rlx_ir::quant::QuantScheme) -> usize {
+    if let Some(v) = rlx_ir::env::var("RLX_METAL_MOE_SMALL_MAX_M").and_then(|s| s.parse().ok()) {
+        return v;
+    }
+    match scheme {
+        rlx_ir::quant::QuantScheme::GgufIQ4XS | rlx_ir::quant::QuantScheme::GgufQ4K => 128,
+        _ => 64,
+    }
+}
+
 /// Whether the token-grouped MoE GEMM takes this shape (`RLX_METAL_MOE_GEMM`,
 /// OFF by default: `=1` opts in).
 ///
@@ -9606,7 +9651,7 @@ pub fn moe_small_grouped_ok(
     let min_m = rlx_ir::env::var("RLX_METAL_MOE_SMALL_MIN_M")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(16);
-    if m < min_m || m > 64 || n == 0 || num_experts == 0 || num_experts > 256 {
+    if m < min_m || m > moe_small_max_m(scheme) || n == 0 || num_experts == 0 || num_experts > 256 {
         return false;
     }
     match scheme {
@@ -9794,7 +9839,7 @@ pub(crate) fn encode_moe_small_grouped_mm(
         rlx_ir::quant::QuantScheme::GgufNVFP4 => (&k.nvfp4_mm_grouped_m8_f16, 32u64),
         rlx_ir::quant::QuantScheme::GgufIQ4XS => {
             if coalesced {
-                (&k.iq4_xs_mm_grouped_m8_sg, 4u64)
+                (&k.iq4_xs_mm_grouped_m8_sg, 16u64)
             } else {
                 (&k.iq4_xs_mm_grouped_m8_f16, 32u64)
             }
@@ -10941,6 +10986,16 @@ pub(crate) fn encode_gated_delta_net(
     }
 }
 
+pub(crate) fn gdn_fused3_tiles_per_head(seq: u32) -> u64 {
+    if let Some(v) = rlx_ir::env::var("RLX_METAL_GDN_FUSED3_TILES")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&v| v == 1 || v == 2 || v == 4)
+    {
+        return v;
+    }
+    if seq <= 8 { 2 } else { 1 }
+}
+
 pub(crate) fn encode_qwen4_gdn_lazy_fused3(
     enc: &crate::mtl::ComputeCommandEncoderRef,
     k: &crate::kernels::Kernels,
@@ -10954,7 +11009,7 @@ pub(crate) fn encode_qwen4_gdn_lazy_fused3(
         std::mem::size_of::<crate::qwen4_prep::Qwen4GdnFused3Args>() as u64,
         args as *const _ as *const _,
     );
-    let tiles_per_head = if args.seq <= 8 { 2u64 } else { 1u64 };
+    let tiles_per_head = gdn_fused3_tiles_per_head(args.seq);
     enc.dispatch_thread_groups(
         crate::mtl::MTLSize {
             width: args.nv as u64 * tiles_per_head,
@@ -11006,11 +11061,14 @@ pub(crate) fn encode_qwen4_hc_collapse(
     scheme_id: u32,
 ) {
     let prefill = (args.m as usize) > crate::qwen4_prep::QWEN4_HC_COLLAPSE_MAX_M;
-    let pipe = match (scheme_id == 2, prefill) {
-        (true, true) => &k.qwen4_hc_collapse_prefill_q6_k,
-        (false, true) => &k.qwen4_hc_collapse_prefill_q8_0,
-        (true, false) => &k.qwen4_hc_collapse_q6_k,
-        (false, false) => &k.qwen4_hc_collapse_q8_0,
+    let use_mma = !prefill && scheme_id != 2 && args.hc == 4 && args.m >= 2 && hc_collapse_mma();
+    let pipe = match (scheme_id == 2, prefill, use_mma) {
+        (true, true, _) => &k.qwen4_hc_collapse_prefill_q6_k,
+        (false, true, _) => &k.qwen4_hc_collapse_prefill_q8_0,
+        (true, false, _) => &k.qwen4_hc_collapse_q6_k,
+        (false, false, true) if args.m > 8 => &k.qwen4_hc_collapse_q8_0_mma_m16,
+        (false, false, true) => &k.qwen4_hc_collapse_q8_0_mma,
+        (false, false, false) => &k.qwen4_hc_collapse_q8_0,
     };
     enc.set_compute_pipeline_state(pipe);
     enc.set_buffer(0, Some(arena), 0);
@@ -11036,18 +11094,26 @@ pub(crate) fn encode_qwen4_hc_collapse(
     } else {
         (
             crate::mtl::MTLSize {
-                width: (args.d as u64).div_ceil(8),
+                width: (args.d as u64).div_ceil(if use_mma && args.m <= 8 { 16 } else { 8 }),
                 height: 1,
                 depth: 1,
             },
             crate::mtl::MTLSize {
-                width: 256,
+                width: if use_mma { 128 } else { 256 },
                 height: 1,
                 depth: 1,
             },
         )
     };
     enc.dispatch_thread_groups(grid, tg);
+}
+
+pub(crate) fn hc_collapse_mma() -> bool {
+    rlx_ir::env::var("RLX_METAL_HC_COLLAPSE_MMA").as_deref() != Some("0")
+}
+
+pub(crate) fn hc_mix_m8_mma() -> bool {
+    rlx_ir::env::var("RLX_METAL_HC_MIX_MMA").as_deref() != Some("0")
 }
 
 pub(crate) fn encode_qwen4_hc_combine_rms_norm_mix(
@@ -11103,27 +11169,81 @@ pub(crate) fn encode_qwen4_hc_combine_rms_norm_mix(
         );
 
         if total_n > 0 {
-            enc.set_compute_pipeline_state(&k.qwen4_hc_mix_q8_0_m8);
-            enc.set_buffer(0, Some(arena), 0);
-            enc.set_bytes(
-                1,
-                std::mem::size_of::<crate::qwen4_prep::Qwen4HcCombineMixArgs>() as u64,
-                args as *const _ as *const _,
-            );
-            enc.set_buffer(2, Some(wbuf0), 0);
-            enc.set_buffer(3, Some(wbuf1), 0);
-            enc.dispatch_thread_groups(
-                crate::mtl::MTLSize {
-                    width: total_n,
-                    height: 1,
-                    depth: 1,
-                },
-                crate::mtl::MTLSize {
-                    width: 128,
-                    height: 1,
-                    depth: 1,
-                },
-            );
+            if hc_mix_m8_mma()
+                && (total_n * (args.m as u64) * 8) <= 524_288
+                && let Ok(scr) = k.q8_split_scratch()
+            {
+                enc.memory_barrier_buffers();
+                enc.set_compute_pipeline_state(if args.m > 8 {
+                    &k.qwen4_hc_mix_q8_0_m16_mma_sk
+                } else {
+                    &k.qwen4_hc_mix_q8_0_m8_mma_sk
+                });
+                enc.set_buffer(0, Some(arena), 0);
+                enc.set_bytes(
+                    1,
+                    std::mem::size_of::<crate::qwen4_prep::Qwen4HcCombineMixArgs>() as u64,
+                    args as *const _ as *const _,
+                );
+                enc.set_buffer(2, Some(wbuf0), 0);
+                enc.set_buffer(3, Some(wbuf1), 0);
+                enc.set_buffer(4, Some(scr), 0);
+                enc.dispatch_thread_groups(
+                    crate::mtl::MTLSize {
+                        width: (args.n0 as u64).div_ceil(8) + (args.n1 as u64).div_ceil(8),
+                        height: 8,
+                        depth: 1,
+                    },
+                    crate::mtl::MTLSize {
+                        width: 128,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+                enc.memory_barrier_buffers();
+                enc.set_compute_pipeline_state(&k.qwen4_hc_mix_q8_0_m8_reduce);
+                enc.set_buffer(0, Some(arena), 0);
+                enc.set_bytes(
+                    1,
+                    std::mem::size_of::<crate::qwen4_prep::Qwen4HcCombineMixArgs>() as u64,
+                    args as *const _ as *const _,
+                );
+                enc.set_buffer(2, Some(scr), 0);
+                enc.dispatch_threads(
+                    crate::mtl::MTLSize {
+                        width: total_n,
+                        height: args.m as u64,
+                        depth: 1,
+                    },
+                    crate::mtl::MTLSize {
+                        width: 256u64.min(total_n).max(1),
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            } else {
+                enc.set_compute_pipeline_state(&k.qwen4_hc_mix_q8_0_m8);
+                enc.set_buffer(0, Some(arena), 0);
+                enc.set_bytes(
+                    1,
+                    std::mem::size_of::<crate::qwen4_prep::Qwen4HcCombineMixArgs>() as u64,
+                    args as *const _ as *const _,
+                );
+                enc.set_buffer(2, Some(wbuf0), 0);
+                enc.set_buffer(3, Some(wbuf1), 0);
+                enc.dispatch_thread_groups(
+                    crate::mtl::MTLSize {
+                        width: total_n,
+                        height: 1,
+                        depth: 1,
+                    },
+                    crate::mtl::MTLSize {
+                        width: 128,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            }
         }
     }
 }
