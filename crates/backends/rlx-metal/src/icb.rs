@@ -2636,11 +2636,16 @@ pub fn q8_sk_count(m: u32, k: u32, n: u32, scheme: rlx_ir::quant::QuantScheme) -
             let max_scr = 524_288u32 / (m * n).max(1);
             return 64u32.div_ceil(n_grps).min(ng4).min(max_scr).clamp(1, 16);
         }
-        if k >= 512 && rlx_ir::env::flag("RLX_Q8_SK") {
-            let ng4 = (k / 128).max(1);
-            let max_scr = 524_288u32 / (m * n).max(1);
-            let want = if n <= 1024 { 4 } else { 2 };
-            return want.min(ng4).min(max_scr).max(1);
+        if k >= 1024 && rlx_ir::env::flag("RLX_Q8_SK") {
+            let max_n: u32 = rlx_ir::env::var("RLX_Q8_SK_MAX_N")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(4096);
+            if n <= max_n {
+                let ng4 = (k / 128).max(1);
+                let max_scr = 524_288u32 / (m * n).max(1);
+                let want = if n <= 1024 { 4 } else { 2 };
+                return want.min(ng4).min(max_scr).max(1);
+            }
         }
         return 1;
     }

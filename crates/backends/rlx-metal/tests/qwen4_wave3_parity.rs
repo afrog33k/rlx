@@ -8191,3 +8191,211 @@ fn wave33_sdpa_verify_m8_h4_parity() {
         }
     }
 }
+
+#[test]
+fn wave34_q8_0_m8_k4_and_multi_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+    for (m, k, n) in [
+        (8usize, 2048usize, 512usize),
+        (8usize, 4096usize, 2048usize),
+        (8usize, 512usize, 2048usize),
+        (8usize, 2048usize, 32usize),
+    ] {
+        let w_row: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 31 + 7) % 251) as f32 - 125.0) * 0.004)
+            .collect();
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 19 + 3) % 199) as f32 - 99.0) * 0.008)
+            .collect();
+        let packed = rlx_gguf::quantize(&w_row, rlx_gguf::GgmlType::Q8_0).expect("quantize q8");
+
+        let mut g = Graph::new("wave34_q8_m8_k4_single");
+        let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+        let w = g.param("w", Shape::new(&[packed.len()], DType::U8));
+        let y = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ8_0,
+            },
+            vec![x_in, w],
+            Shape::new(&[m, n], DType::F32),
+        );
+        g.set_outputs(vec![y]);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param_typed("w", &packed, DType::U8);
+        let cpu = c_cpu.run(&[("x", x.as_slice())]).remove(0);
+        let peak = cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let tol = 5e-3 * (1.0 + peak);
+
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            for (sk_flag, max_n) in [("0", "128"), ("1", "128"), ("1", "512")] {
+                let _sk = rlx_ir::env::scoped("RLX_Q8_SK", sk_flag);
+                let _maxn = rlx_ir::env::scoped("RLX_Q8_SK_MAX_N", max_n);
+                let mut c_met = Session::new(Device::Metal).compile(g.clone());
+                c_met.set_param_typed("w", &packed, DType::U8);
+                let met = c_met.run(&[("x", x.as_slice())]).remove(0);
+                assert!(
+                    met.iter().all(|v| v.is_finite()),
+                    "wave34_q8_single non-finite m={m} k={k} n={n} icb={icb_flag} sk={sk_flag} max_n={max_n}"
+                );
+                let max_abs = cpu
+                    .iter()
+                    .zip(&met)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                eprintln!(
+                    "wave34_q8_single m={m} k={k} n={n} icb={icb_flag} sk={sk_flag} max_n={max_n}: max_abs={max_abs:.6e} tol={tol:.6e}"
+                );
+                assert!(
+                    max_abs <= tol,
+                    "wave34_q8_single m={m} k={k} n={n} icb={icb_flag} sk={sk_flag} max_n={max_n}: {max_abs} > {tol}"
+                );
+            }
+        }
+    }
+
+    // Multi-projection Q8_0 graph sharing input x (tests q8_0_multi_f16_m8_k4 & _sk).
+    let (m, k) = (8usize, 2048usize);
+    let ns = [512usize, 512usize, 256usize];
+    let x: Vec<f32> = (0..m * k)
+        .map(|i| (((i * 23 + 5) % 211) as f32 - 105.0) * 0.007)
+        .collect();
+    let mut packed_weights = Vec::new();
+    let mut gm = Graph::new("wave34_q8_m8_k4_multi");
+    let xm = gm.input("x", Shape::new(&[m, k], DType::F32));
+    let mut outs = Vec::new();
+    for (idx, &n) in ns.iter().enumerate() {
+        let w_row: Vec<f32> = (0..n * k)
+            .map(|i| (((i * (31 + idx * 6) + 11 + idx) % 241) as f32 - 120.0) * 0.004)
+            .collect();
+        let packed = rlx_gguf::quantize(&w_row, rlx_gguf::GgmlType::Q8_0).expect("quantize multi q8");
+        let w = gm.param(&format!("w{idx}"), Shape::new(&[packed.len()], DType::U8));
+        packed_weights.push((format!("w{idx}"), packed));
+        let y = gm.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ8_0,
+            },
+            vec![xm, w],
+            Shape::new(&[m, n], DType::F32),
+        );
+        outs.push(y);
+    }
+    gm.set_outputs(outs);
+
+    let mut c_cpu = Session::new(Device::Cpu).compile(gm.clone());
+    for (name, bytes) in &packed_weights {
+        c_cpu.set_param_typed(name, bytes, DType::U8);
+    }
+    let cpu_outs = c_cpu.run(&[("x", x.as_slice())]);
+
+    let _multi = rlx_ir::env::scoped("RLX_Q8_MULTI", "1");
+    let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+    let _sk = rlx_ir::env::scoped("RLX_Q8_SK", "1");
+    for max_n in ["128", "4096"] {
+        let _maxn = rlx_ir::env::scoped("RLX_Q8_SK_MAX_N", max_n);
+        let mut c_met = Session::new(Device::Metal).compile(gm.clone());
+        for (name, bytes) in &packed_weights {
+            c_met.set_param_typed(name, bytes, DType::U8);
+        }
+        let met_outs = c_met.run(&[("x", x.as_slice())]);
+        for (idx, (cpu, met)) in cpu_outs.iter().zip(&met_outs).enumerate() {
+            assert!(
+                met.iter().all(|v| v.is_finite()),
+                "wave34_q8_multi out[{idx}] max_n={max_n}: non-finite"
+            );
+            let peak = cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let tol = 5e-3 * (1.0 + peak);
+            let max_abs = cpu
+                .iter()
+                .zip(met)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!("wave34_q8_multi out[{idx}] n={} max_n={max_n}: max_abs={max_abs:.6e} tol={tol:.6e}", ns[idx]);
+            assert!(
+                max_abs <= tol,
+                "wave34_q8_multi out[{idx}] max_n={max_n}: {max_abs} > {tol}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wave34_1_q5k_m8_k4_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+    let _wide_min = rlx_ir::env::scoped("RLX_METAL_KQUANT_WIDE_MIN", "16384");
+    for (m, k, n) in [
+        (8usize, 2048usize, 4096usize),
+        (8usize, 2048usize, 8192usize),
+        (5usize, 2048usize, 257usize),
+    ] {
+        let w_row: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 29 + 13) % 247) as f32 - 123.0) * 0.004)
+            .collect();
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 17 + 7) % 197) as f32 - 98.0) * 0.008)
+            .collect();
+        let packed = rlx_gguf::quantize(&w_row, rlx_gguf::GgmlType::Q5K).expect("quantize q5k");
+
+        let mut g = Graph::new("wave34_1_q5k_m8_k4");
+        let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+        let w = g.param("w", Shape::new(&[packed.len()], DType::U8));
+        let y = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ5K,
+            },
+            vec![x_in, w],
+            Shape::new(&[m, n], DType::F32),
+        );
+        g.set_outputs(vec![y]);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param_typed("w", &packed, DType::U8);
+        let cpu = c_cpu.run(&[("x", x.as_slice())]).remove(0);
+        let peak = cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let tol = 5e-3 * (1.0 + peak);
+
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let mut c_met = Session::new(Device::Metal).compile(g.clone());
+            c_met.set_param_typed("w", &packed, DType::U8);
+            let met = c_met.run(&[("x", x.as_slice())]).remove(0);
+            assert!(
+                met.iter().all(|v| v.is_finite()),
+                "wave34_1_q5k m={m} k={k} n={n} icb={icb_flag}: non-finite"
+            );
+            let max_abs = cpu
+                .iter()
+                .zip(&met)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "wave34_1_q5k m={m} k={k} n={n} icb={icb_flag}: max_abs={max_abs:.6e} tol={tol:.6e}"
+            );
+            assert!(
+                max_abs <= tol,
+                "wave34_1_q5k m={m} k={k} n={n} icb={icb_flag}: {max_abs} > {tol}"
+            );
+        }
+    }
+}
