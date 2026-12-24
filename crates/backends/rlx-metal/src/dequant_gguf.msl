@@ -11427,7 +11427,36 @@ struct Iq4XsGateUpArgs {
     uint  tile_at;
 };
 
-// Fused MoE grouped IQ4_XS gate + up + SwiGLU (m <= 64, 4 simdgroups x 1 col = 4 cols/TG).
+inline float iq4_xs_dequant_lane_const(
+    device const uchar* blk,
+    uint ib,
+    uint j0,
+    thread float4& wl,
+    thread float4& wh
+) {
+    const packed_ushort4 hdr = *(device const packed_ushort4*)blk;
+    const float d = float(as_type<half>(hdr[0]));
+    const uint scales_h = uint(hdr[1]);
+    const uint scales_l = uint(hdr[2]) | (uint(hdr[3]) << 16u);
+    const uint ls_lo = (scales_l >> (4u * ib)) & 0xFu;
+    const uint ls_hi = (scales_h >> (2u * ib)) & 0x3u;
+    const float dl = d * float(int(ls_lo | (ls_hi << 4u)) - 32);
+    const packed_ushort2 q2 = *(device const packed_ushort2*)(blk + 8u + 16u * ib + j0);
+    const uint q4 = uint(q2[0]) | (uint(q2[1]) << 16u);
+    wl = float4(
+        kvalues_iq4nl_f[(q4 >>  0u) & 0x0Fu],
+        kvalues_iq4nl_f[(q4 >>  8u) & 0x0Fu],
+        kvalues_iq4nl_f[(q4 >> 16u) & 0x0Fu],
+        kvalues_iq4nl_f[(q4 >> 24u) & 0x0Fu]);
+    wh = float4(
+        kvalues_iq4nl_f[(q4 >>  4u) & 0x0Fu],
+        kvalues_iq4nl_f[(q4 >> 12u) & 0x0Fu],
+        kvalues_iq4nl_f[(q4 >> 20u) & 0x0Fu],
+        kvalues_iq4nl_f[(q4 >> 28u) & 0x0Fu]);
+    return dl;
+}
+
+// Fused MoE grouped IQ4_XS gate + up + SwiGLU (m <= 64, 4 simdgroups x 1 col = 4 cols/TG, zero TGP/barrier via constant LUT + register rmap).
 kernel void iq4_xs_mm_grouped_gate_up_swiglu_m8_sg(
     device float* arena              [[buffer(0)]],
     constant Iq4XsGateUpArgs& args   [[buffer(1)]],
@@ -11448,20 +11477,14 @@ kernel void iq4_xs_mm_grouped_gate_up_swiglu_m8_sg(
     const uint expert = packed >> 16u;
     const uint start  = (packed >> 8u) & 0xffu;
     const uint len    = packed & 0xffu;
-    const uint tix    = (uint)sgid * 32u + (uint)slid;
-
-    threadgroup char lut[16];
-    threadgroup uint rmap[8];
-    if (tix < 16u) {
-        lut[tix] = (char)kvalues_iq4nl_lut[tix];
-    }
-    if (tix < len) {
-        rmap[tix] = route[args.sorted_at + start + tix];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint col_base = tgid.x * 4u + (uint)sgid;
     if (col_base >= args.n_dim || len == 0u) return;
+
+    uint rmap[8];
+    for (uint rr = 0u; rr < len; ++rr) {
+        rmap[rr] = route[args.sorted_at + start + rr];
+    }
 
     device float* dst = (device float*)((device char*)arena + args.dst_off);
     if (expert >= args.num_experts) {
@@ -11492,8 +11515,8 @@ kernel void iq4_xs_mm_grouped_gate_up_swiglu_m8_sg(
             const float4 yl = *(device const float4*)(xb0);
             const float4 yh = *(device const float4*)(xb0 + 16u);
             float4 wgl, wgh, wul, wuh;
-            const float dg = iq4_xs_dequant_lane(wg_base + (ulong)b * 136ul, ib, j0, lut, wgl, wgh);
-            const float du = iq4_xs_dequant_lane(wu_base + (ulong)b * 136ul, ib, j0, lut, wul, wuh);
+            const float dg = iq4_xs_dequant_lane_const(wg_base + (ulong)b * 136ul, ib, j0, wgl, wgh);
+            const float du = iq4_xs_dequant_lane_const(wu_base + (ulong)b * 136ul, ib, j0, wul, wuh);
             sumg += dg * (dot(wgl, yl) + dot(wgh, yh));
             sumu += du * (dot(wul, yl) + dot(wuh, yh));
             xb0 += DQ_QK_K;
@@ -11520,8 +11543,8 @@ kernel void iq4_xs_mm_grouped_gate_up_swiglu_m8_sg(
             const float4 yl1 = *(device const float4*)(xb1);
             const float4 yh1 = *(device const float4*)(xb1 + 16u);
             float4 wgl, wgh, wul, wuh;
-            const float dg = iq4_xs_dequant_lane(wg_base + (ulong)b * 136ul, ib, j0, lut, wgl, wgh);
-            const float du = iq4_xs_dequant_lane(wu_base + (ulong)b * 136ul, ib, j0, lut, wul, wuh);
+            const float dg = iq4_xs_dequant_lane_const(wg_base + (ulong)b * 136ul, ib, j0, wgl, wgh);
+            const float du = iq4_xs_dequant_lane_const(wu_base + (ulong)b * 136ul, ib, j0, wul, wuh);
             sumg0 += dg * (dot(wgl, yl0) + dot(wgh, yh0));
             sumg1 += dg * (dot(wgl, yl1) + dot(wgh, yh1));
             sumu0 += du * (dot(wul, yl0) + dot(wuh, yh0));
@@ -11546,8 +11569,8 @@ kernel void iq4_xs_mm_grouped_gate_up_swiglu_m8_sg(
     float sumu[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     for (uint b = 0u; b < nblocks; ++b) {
         float4 wgl, wgh, wul, wuh;
-        const float dg = iq4_xs_dequant_lane(wg_base + (ulong)b * 136ul, ib, j0, lut, wgl, wgh);
-        const float du = iq4_xs_dequant_lane(wu_base + (ulong)b * 136ul, ib, j0, lut, wul, wuh);
+        const float dg = iq4_xs_dequant_lane_const(wg_base + (ulong)b * 136ul, ib, j0, wgl, wgh);
+        const float du = iq4_xs_dequant_lane_const(wu_base + (ulong)b * 136ul, ib, j0, wul, wuh);
         wgl *= dg; wgh *= dg;
         wul *= du; wuh *= du;
         for (uint rr = 0u; rr < len; ++rr) {

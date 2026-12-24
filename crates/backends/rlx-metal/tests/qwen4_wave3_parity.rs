@@ -8399,3 +8399,124 @@ fn wave34_1_q5k_m8_k4_parity() {
         }
     }
 }
+
+#[test]
+fn wave35_q5k_wide_and_q6k_bn64_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+    let _f16 = rlx_ir::env::scoped("RLX_METAL_F16_MMA", "1");
+
+    // 1. Q5_K wide path (default wide_min=4096 for GgufQ5K -> q5k_mm_f16_m8).
+    for (m, k, n) in [(8usize, 2048usize, 4096usize), (5usize, 2048usize, 8192usize)] {
+        let w_row: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 29 + 13) % 247) as f32 - 123.0) * 0.004)
+            .collect();
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 17 + 7) % 197) as f32 - 98.0) * 0.008)
+            .collect();
+        let packed = rlx_gguf::quantize(&w_row, rlx_gguf::GgmlType::Q5K).expect("quantize q5k");
+
+        let mut g = Graph::new("wave35_q5k_wide");
+        let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+        let w = g.param("w", Shape::new(&[packed.len()], DType::U8));
+        let y = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ5K,
+            },
+            vec![x_in, w],
+            Shape::new(&[m, n], DType::F32),
+        );
+        g.set_outputs(vec![y]);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param_typed("w", &packed, DType::U8);
+        let cpu = c_cpu.run(&[("x", x.as_slice())]).remove(0);
+        let peak = cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let tol = 5e-3 * (1.0 + peak);
+
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let mut c_met = Session::new(Device::Metal).compile(g.clone());
+            c_met.set_param_typed("w", &packed, DType::U8);
+            let met = c_met.run(&[("x", x.as_slice())]).remove(0);
+            assert!(
+                met.iter().all(|v| v.is_finite()),
+                "wave35_q5k_wide m={m} k={k} n={n} icb={icb_flag}: non-finite"
+            );
+            let max_abs = cpu
+                .iter()
+                .zip(&met)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "wave35_q5k_wide m={m} k={k} n={n} icb={icb_flag}: max_abs={max_abs:.6e} tol={tol:.6e}"
+            );
+            assert!(
+                max_abs <= tol,
+                "wave35_q5k_wide m={m} k={k} n={n} icb={icb_flag}: {max_abs} > {tol}"
+            );
+        }
+    }
+
+    // 2. Q6_K BN=64 wide path (including non-64-aligned odd N=16419).
+    let _wide_min = rlx_ir::env::scoped("RLX_METAL_KQUANT_WIDE_MIN", "16384");
+    for (m, k, n) in [(8usize, 512usize, 16384usize), (5usize, 512usize, 16419usize)] {
+        let w_row: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 37 + 11) % 239) as f32 - 119.0) * 0.004)
+            .collect();
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 19 + 5) % 193) as f32 - 96.0) * 0.008)
+            .collect();
+        let packed = rlx_gguf::quantize(&w_row, rlx_gguf::GgmlType::Q6K).expect("quantize q6k");
+
+        let mut g = Graph::new("wave35_q6k_bn64");
+        let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+        let w = g.param("w", Shape::new(&[packed.len()], DType::U8));
+        let y = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ6K,
+            },
+            vec![x_in, w],
+            Shape::new(&[m, n], DType::F32),
+        );
+        g.set_outputs(vec![y]);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param_typed("w", &packed, DType::U8);
+        let cpu = c_cpu.run(&[("x", x.as_slice())]).remove(0);
+        let peak = cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let tol = 5e-3 * (1.0 + peak);
+
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let mut c_met = Session::new(Device::Metal).compile(g.clone());
+            c_met.set_param_typed("w", &packed, DType::U8);
+            let met = c_met.run(&[("x", x.as_slice())]).remove(0);
+            assert!(
+                met.iter().all(|v| v.is_finite()),
+                "wave35_q6k_bn64 m={m} k={k} n={n} icb={icb_flag}: non-finite"
+            );
+            let max_abs = cpu
+                .iter()
+                .zip(&met)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "wave35_q6k_bn64 m={m} k={k} n={n} icb={icb_flag}: max_abs={max_abs:.6e} tol={tol:.6e}"
+            );
+            assert!(
+                max_abs <= tol,
+                "wave35_q6k_bn64 m={m} k={k} n={n} icb={icb_flag}: {max_abs} > {tol}"
+            );
+        }
+    }
+}
