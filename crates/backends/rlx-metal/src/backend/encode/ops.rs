@@ -9709,7 +9709,7 @@ pub fn moe_small_grouped_ok(
     }
     let min_m = rlx_ir::env::var("RLX_METAL_MOE_SMALL_MIN_M")
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(16);
+        .unwrap_or(8);
     if m < min_m || m > moe_small_max_m(scheme) || n == 0 || num_experts == 0 || num_experts > 256 {
         return false;
     }
