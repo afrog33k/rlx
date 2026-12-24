@@ -9905,7 +9905,8 @@ pub(crate) fn encode_moe_small_grouped_mm(
         }
         rlx_ir::quant::QuantScheme::GgufQ4K => {
             if coalesced {
-                (&k.q4k_mm_grouped_m8_sg, 16u64)
+                let cols_per_tg = if k_dim <= 512 { 32u64 } else { 16u64 };
+                (&k.q4k_mm_grouped_m8_sg, cols_per_tg)
             } else {
                 (&k.q4k_mm_grouped_m8_f16, 32u64)
             }

@@ -4912,7 +4912,8 @@ fn encode_thunk_into_icb(
                     }
                     rlx_ir::quant::QuantScheme::GgufQ4K => {
                         if coalesced {
-                            (kk.q4k_mm_grouped_m8_sg.icb(), 16u64)
+                            let cols_per_tg = if *k_dim <= 512 { 32u64 } else { 16u64 };
+                            (kk.q4k_mm_grouped_m8_sg.icb(), cols_per_tg)
                         } else {
                             (kk.q4k_mm_grouped_m8_f16.icb(), 32u64)
                         }

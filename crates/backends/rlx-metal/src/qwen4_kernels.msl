@@ -627,10 +627,18 @@ kernel void qwen4_gdn_lazy_ring_fused3(
     const ulong slot_stride = 2ul * ulong(hs_n) + ulong(heads);
 
     // Phase 1: 8-simdgroup role-split Conv1dRing (k=4) + SiLU + L2-norm + prep.
+    uint r_slots[3];
+    #pragma unroll
+    for (uint rel = 1u; rel <= 3u; ++rel) {
+        uint d = rel;
+        if (d >= conv_ring_slots) d %= conv_ring_slots;
+        r_slots[rel - 1u] = (conv_write >= d) ? (conv_write - d) : (conv_write + conv_ring_slots - d);
+    }
     if ((sgid & 3u) == 0u) {
         const uint r_start = sgid >> 2u;
         for (uint row = r_start; row < seq; row += 2u) {
-            const uint w_slot = (conv_write + row) % conv_ring_slots;
+            uint w_slot = conv_write + row;
+            while (w_slot >= conv_ring_slots) w_slot -= conv_ring_slots;
             float val[4];
             float sum_sq = 0.0f;
             #pragma unroll
@@ -638,22 +646,21 @@ kernel void qwen4_gdn_lazy_ring_fused3(
                 const uint idx = m * 32u + uint(lane);
                 const uint c = kh * n + idx;
                 float conv_val = 0.0f;
+                float x_cur = 0.0f;
                 #pragma unroll
                 for (uint jj = 0u; jj < 4u; ++jj) {
                     const uint p_t = jj + row;
                     float pv;
                     if (p_t < 3u) {
-                        const uint rel = 3u - p_t;
-                        const uint r_slot = (conv_write + conv_ring_slots - (rel % conv_ring_slots)) % conv_ring_slots;
-                        pv = arena[args.conv_ring_off + ulong(r_slot) * conv_dim + c];
+                        pv = arena[args.conv_ring_off + ulong(r_slots[2u - p_t]) * conv_dim + c];
                     } else {
                         pv = arena[args.x_off + ulong(p_t - 3u) * conv_dim + c];
                     }
+                    if (jj == 3u) x_cur = pv;
                     conv_val = fma(pv, arena[args.conv_w_off + ulong(c) * 4ul + jj], conv_val);
                 }
                 if (hi < nk && tile == 0u) {
-                    arena[args.conv_ring_off + ulong(w_slot) * conv_dim + c] =
-                        arena[args.x_off + ulong(row) * conv_dim + c];
+                    arena[args.conv_ring_off + ulong(w_slot) * conv_dim + c] = x_cur;
                 }
                 const float nx = clamp(-conv_val, -88.0f, 88.0f);
                 val[m] = conv_val / (1.0f + exp(nx));
@@ -668,7 +675,8 @@ kernel void qwen4_gdn_lazy_ring_fused3(
     } else if ((sgid & 3u) == 1u) {
         const uint r_start = sgid >> 2u;
         for (uint row = r_start; row < seq; row += 2u) {
-            const uint w_slot = (conv_write + row) % conv_ring_slots;
+            uint w_slot = conv_write + row;
+            while (w_slot >= conv_ring_slots) w_slot -= conv_ring_slots;
             float val[4];
             float sum_sq = 0.0f;
             #pragma unroll
@@ -676,22 +684,21 @@ kernel void qwen4_gdn_lazy_ring_fused3(
                 const uint idx = m * 32u + uint(lane);
                 const uint c = key_dim + kh * n + idx;
                 float conv_val = 0.0f;
+                float x_cur = 0.0f;
                 #pragma unroll
                 for (uint jj = 0u; jj < 4u; ++jj) {
                     const uint p_t = jj + row;
                     float pv;
                     if (p_t < 3u) {
-                        const uint rel = 3u - p_t;
-                        const uint r_slot = (conv_write + conv_ring_slots - (rel % conv_ring_slots)) % conv_ring_slots;
-                        pv = arena[args.conv_ring_off + ulong(r_slot) * conv_dim + c];
+                        pv = arena[args.conv_ring_off + ulong(r_slots[2u - p_t]) * conv_dim + c];
                     } else {
                         pv = arena[args.x_off + ulong(p_t - 3u) * conv_dim + c];
                     }
+                    if (jj == 3u) x_cur = pv;
                     conv_val = fma(pv, arena[args.conv_w_off + ulong(c) * 4ul + jj], conv_val);
                 }
                 if (hi < nk && tile == 0u) {
-                    arena[args.conv_ring_off + ulong(w_slot) * conv_dim + c] =
-                        arena[args.x_off + ulong(row) * conv_dim + c];
+                    arena[args.conv_ring_off + ulong(w_slot) * conv_dim + c] = x_cur;
                 }
                 const float nx = clamp(-conv_val, -88.0f, 88.0f);
                 val[m] = conv_val / (1.0f + exp(nx));
@@ -706,28 +713,28 @@ kernel void qwen4_gdn_lazy_ring_fused3(
     } else if ((sgid & 3u) == 2u) {
         const uint r_start = sgid >> 2u;
         for (uint row = r_start; row < seq; row += 2u) {
-            const uint w_slot = (conv_write + row) % conv_ring_slots;
+            uint w_slot = conv_write + row;
+            while (w_slot >= conv_ring_slots) w_slot -= conv_ring_slots;
             #pragma unroll
             for (uint m = 0u; m < 4u; ++m) {
                 const uint idx = m * 32u + uint(lane);
                 const uint c = 2u * key_dim + hi * n + idx;
                 float conv_val = 0.0f;
+                float x_cur = 0.0f;
                 #pragma unroll
                 for (uint jj = 0u; jj < 4u; ++jj) {
                     const uint p_t = jj + row;
                     float pv;
                     if (p_t < 3u) {
-                        const uint rel = 3u - p_t;
-                        const uint r_slot = (conv_write + conv_ring_slots - (rel % conv_ring_slots)) % conv_ring_slots;
-                        pv = arena[args.conv_ring_off + ulong(r_slot) * conv_dim + c];
+                        pv = arena[args.conv_ring_off + ulong(r_slots[2u - p_t]) * conv_dim + c];
                     } else {
                         pv = arena[args.x_off + ulong(p_t - 3u) * conv_dim + c];
                     }
+                    if (jj == 3u) x_cur = pv;
                     conv_val = fma(pv, arena[args.conv_w_off + ulong(c) * 4ul + jj], conv_val);
                 }
                 if (tile == 0u) {
-                    arena[args.conv_ring_off + ulong(w_slot) * conv_dim + c] =
-                        arena[args.x_off + ulong(row) * conv_dim + c];
+                    arena[args.conv_ring_off + ulong(w_slot) * conv_dim + c] = x_cur;
                 }
                 const float nx = clamp(-conv_val, -88.0f, 88.0f);
                 v_sh[row * Q4M_GDN_MAX_N + idx] = conv_val / (1.0f + exp(nx));
@@ -781,7 +788,7 @@ kernel void qwen4_gdn_lazy_ring_fused3(
 
         for (uint p = 0u; p < replay_count; ++p) {
             uint slot = replay_start + p;
-            if (slot >= ring_slots) slot %= ring_slots;
+            while (slot >= ring_slots) slot -= ring_slots;
             const ulong slot_base = args.ring_off + ulong(slot) * slot_stride;
             const ulong k_slot = slot_base + ulong(hi) * n;
             const ulong d_slot = slot_base + ulong(hs_n) + ulong(hi) * n;
@@ -791,11 +798,11 @@ kernel void qwen4_gdn_lazy_ring_fused3(
             #pragma unroll
             for (uint blk = 0u; blk < 4u; ++blk) {
                 const uint r0 = blk * 32u + r_g * 4u;
-                #pragma unroll
-                for (uint sub = 0u; sub < 4u; ++sub) {
-                    const float s = s_col[blk * 4u + sub] * g_exp;
-                    s_col[blk * 4u + sub] = fma(arena[k_slot + r0 + sub], delta_c, s);
-                }
+                const packed_float4 kv = *(device const packed_float4*)(arena + k_slot + r0);
+                s_col[blk * 4u + 0u] = fma(kv[0], delta_c, s_col[blk * 4u + 0u] * g_exp);
+                s_col[blk * 4u + 1u] = fma(kv[1], delta_c, s_col[blk * 4u + 1u] * g_exp);
+                s_col[blk * 4u + 2u] = fma(kv[2], delta_c, s_col[blk * 4u + 2u] * g_exp);
+                s_col[blk * 4u + 3u] = fma(kv[3], delta_c, s_col[blk * 4u + 3u] * g_exp);
             }
         }
 
@@ -836,7 +843,7 @@ kernel void qwen4_gdn_lazy_ring_fused3(
             threadgroup const float* k_ptr = k_sh + ti * Q4M_GDN_MAX_N;
             threadgroup const float* q_ptr = q_sh + ti * Q4M_GDN_MAX_N;
             uint w_slot = write_start + ti;
-            if (w_slot >= ring_slots) w_slot %= ring_slots;
+            while (w_slot >= ring_slots) w_slot -= ring_slots;
             const ulong w_base = args.ring_off + ulong(w_slot) * slot_stride;
             const ulong wk_slot = w_base + ulong(hi) * n;
             const ulong wd_slot = w_base + ulong(hs_n) + ulong(hi) * n;
@@ -915,7 +922,7 @@ kernel void qwen4_gdn_lazy_ring_fused3(
 
         for (uint p = 0u; p < replay_count; ++p) {
             uint slot = replay_start + p;
-            if (slot >= ring_slots) slot %= ring_slots;
+            while (slot >= ring_slots) slot -= ring_slots;
             const ulong slot_base = args.ring_off + ulong(slot) * slot_stride;
             const ulong k_slot = slot_base + ulong(hi) * n;
             const ulong d_slot = slot_base + ulong(hs_n) + ulong(hi) * n;
@@ -925,11 +932,11 @@ kernel void qwen4_gdn_lazy_ring_fused3(
             #pragma unroll
             for (uint blk = 0u; blk < 8u; ++blk) {
                 const uint r0 = blk * 16u + r_g * 4u;
-                #pragma unroll
-                for (uint sub = 0u; sub < 4u; ++sub) {
-                    const float s = s_col[blk * 4u + sub] * g_exp;
-                    s_col[blk * 4u + sub] = fma(arena[k_slot + r0 + sub], delta_c, s);
-                }
+                const packed_float4 kv = *(device const packed_float4*)(arena + k_slot + r0);
+                s_col[blk * 4u + 0u] = fma(kv[0], delta_c, s_col[blk * 4u + 0u] * g_exp);
+                s_col[blk * 4u + 1u] = fma(kv[1], delta_c, s_col[blk * 4u + 1u] * g_exp);
+                s_col[blk * 4u + 2u] = fma(kv[2], delta_c, s_col[blk * 4u + 2u] * g_exp);
+                s_col[blk * 4u + 3u] = fma(kv[3], delta_c, s_col[blk * 4u + 3u] * g_exp);
             }
         }
 
@@ -969,7 +976,7 @@ kernel void qwen4_gdn_lazy_ring_fused3(
             threadgroup const float* k_ptr = k_sh + ti * Q4M_GDN_MAX_N;
             threadgroup const float* q_ptr = q_sh + ti * Q4M_GDN_MAX_N;
             uint w_slot = write_start + ti;
-            if (w_slot >= ring_slots) w_slot %= ring_slots;
+            while (w_slot >= ring_slots) w_slot -= ring_slots;
             const ulong w_base = args.ring_off + ulong(w_slot) * slot_stride;
             const ulong wk_slot = w_base + ulong(hi) * n;
             const ulong wd_slot = w_base + ulong(hs_n) + ulong(hi) * n;
