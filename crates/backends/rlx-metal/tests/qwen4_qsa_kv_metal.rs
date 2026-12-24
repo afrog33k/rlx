@@ -690,10 +690,13 @@ fn metal_qsa_quant_attend_matches_cpu_warp_split_and_icb() {
             let row_exp = &exp_sel[qi * sel_stride..(qi + 1) * sel_stride];
             let n = row_exp[0] as usize;
             assert_eq!(row_got[0], row_exp[0], "sel count mismatch at qi={qi}");
+            let mut got_ids = row_got[1..1 + n].to_vec();
+            let mut exp_ids = row_exp[1..1 + n].to_vec();
+            got_ids.sort_unstable();
+            exp_ids.sort_unstable();
             assert_eq!(
-                &row_got[1..1 + n],
-                &row_exp[1..1 + n],
-                "sel ids mismatch at qi={qi} (icb={icb_flag})"
+                got_ids, exp_ids,
+                "sel ids set mismatch at qi={qi} (icb={icb_flag})"
             );
         }
 

@@ -1954,7 +1954,7 @@ kernel void qwen4_hc_mix_q8_0_m8_mma_sk(
             *(threadgroup half4*)(Ah_sg + ar * 40u + ak + 4u) = half4(0.0h);
         }
         device const uchar* wblk = wcol_base + (ulong)b * 34ul;
-        const half d = col_ok ? as_type<half>(ushort(uint(wblk[0]) | (uint(wblk[1]) << 8u))) : 0.0h;
+        const half d = col_ok ? *(device const half*)wblk : 0.0h;
         device const packed_char4* qp = (device const packed_char4*)(wblk + 2u + kq_in);
         *(threadgroup half4*)(Bh_sg + c_in * 40u + kq_in)      = half4(qp[0]) * d;
         *(threadgroup half4*)(Bh_sg + c_in * 40u + kq_in + 4u) = half4(qp[1]) * d;
@@ -1968,7 +1968,6 @@ kernel void qwen4_hc_mix_q8_0_m8_mma_sk(
         }
     }
 
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     simdgroup_store(acc, Cs + (uint)sgid * 64u, 8u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2050,7 +2049,7 @@ kernel void qwen4_hc_mix_q8_0_m16_mma_sk(
         }
         const uint b = b0 + (uint)sgid;
         device const uchar* wblk = wcol_base + (ulong)b * 34ul;
-        const half d = col_ok ? as_type<half>(ushort(uint(wblk[0]) | (uint(wblk[1]) << 8u))) : 0.0h;
+        const half d = col_ok ? *(device const half*)wblk : 0.0h;
         device const packed_char4* qp = (device const packed_char4*)(wblk + 2u + kq_in);
         *(threadgroup half4*)(Bh_sg + c_in * 40u + kq_in)      = half4(qp[0]) * d;
         *(threadgroup half4*)(Bh_sg + c_in * 40u + kq_in + 4u) = half4(qp[1]) * d;
@@ -2158,13 +2157,13 @@ kernel void qwen4_hc_collapse_q8_0_mma(
     simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     for (uint blk = 0u; blk < 8u; ++blk) {
         device const uchar* wblk0 = wcol0 + ulong(blk) * 34ul;
-        const half d0 = col_ok0 ? as_type<half>(ushort(uint(wblk0[0]) | (uint(wblk0[1]) << 8u))) : 0.0h;
+        const half d0 = col_ok0 ? *(device const half*)wblk0 : 0.0h;
         device const packed_char4* qp0 = (device const packed_char4*)(wblk0 + 2u + kq_in);
         *(threadgroup half4*)(Bh_sg0 + c_in * 40u + kq_in)      = half4(qp0[0]) * d0;
         *(threadgroup half4*)(Bh_sg0 + c_in * 40u + kq_in + 4u) = half4(qp0[1]) * d0;
 
         device const uchar* wblk1 = wcol1 + ulong(blk) * 34ul;
-        const half d1 = col_ok1 ? as_type<half>(ushort(uint(wblk1[0]) | (uint(wblk1[1]) << 8u))) : 0.0h;
+        const half d1 = col_ok1 ? *(device const half*)wblk1 : 0.0h;
         device const packed_char4* qp1 = (device const packed_char4*)(wblk1 + 2u + kq_in);
         *(threadgroup half4*)(Bh_sg1 + c_in * 40u + kq_in)      = half4(qp1[0]) * d1;
         *(threadgroup half4*)(Bh_sg1 + c_in * 40u + kq_in + 4u) = half4(qp1[1]) * d1;
@@ -2248,7 +2247,7 @@ kernel void qwen4_hc_collapse_q8_0_mma_m16(
     simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     for (uint blk = 0u; blk < 8u; ++blk) {
         device const uchar* wblk = wcol + ulong(blk) * 34ul;
-        const half d_sc = col_ok ? as_type<half>(ushort(uint(wblk[0]) | (uint(wblk[1]) << 8u))) : 0.0h;
+        const half d_sc = col_ok ? *(device const half*)wblk : 0.0h;
         device const packed_char4* qp = (device const packed_char4*)(wblk + 2u + kq_in);
         *(threadgroup half4*)(Bh_sg + c_in * 40u + kq_in)      = half4(qp[0]) * d_sc;
         *(threadgroup half4*)(Bh_sg + c_in * 40u + kq_in + 4u) = half4(qp[1]) * d_sc;
