@@ -11269,7 +11269,40 @@ pub(crate) fn encode_qwen4_kv_q8_attend(
     if total_rows == 0 || args.head_dim == 0 {
         return;
     }
-    if crate::qwen4_prep::qwen4_kv_attend_use_split(args.seq_q, args.max_cells, args.head_dim) {
+    let use_split = crate::qwen4_prep::qwen4_kv_attend_use_split(
+        args.seq_q,
+        args.max_cells,
+        args.head_dim,
+    );
+    let use_gqa4 = crate::qwen4_prep::qwen4_kv_attend_use_gqa4(
+        args.heads,
+        args.n_kv,
+        args.head_dim,
+        args.group_size,
+        args.is_int8,
+    );
+    if use_split && use_gqa4 && args.seq_q >= 4 {
+        let total_rows4 = (args.heads / 4) * args.seq_q;
+        enc.set_compute_pipeline_state(&k.qwen4_kv_attend_q8_split_gqa4);
+        enc.set_buffer(0, Some(arena), 0);
+        enc.set_bytes(
+            1,
+            std::mem::size_of::<crate::qwen4_prep::Qwen4KvQ8AttendArgs>() as u64,
+            args as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize {
+                width: total_rows4 as u64,
+                height: 1,
+                depth: 1,
+            },
+            crate::mtl::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    } else if use_split {
         let tg = if args.head_dim > 256 { 128u64 } else { 256u64 };
         enc.set_compute_pipeline_state(&k.qwen4_kv_attend_q8_split);
         enc.set_buffer(0, Some(arena), 0);
@@ -11286,6 +11319,27 @@ pub(crate) fn encode_qwen4_kv_q8_attend(
             },
             crate::mtl::MTLSize {
                 width: tg,
+                height: 1,
+                depth: 1,
+            },
+        );
+    } else if use_gqa4 {
+        let total_rows4 = (args.heads / 4) * args.seq_q;
+        enc.set_compute_pipeline_state(&k.qwen4_kv_attend_q8_warp_gqa4);
+        enc.set_buffer(0, Some(arena), 0);
+        enc.set_bytes(
+            1,
+            std::mem::size_of::<crate::qwen4_prep::Qwen4KvQ8AttendArgs>() as u64,
+            args as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize {
+                width: (total_rows4 as u64).div_ceil(4),
+                height: 1,
+                depth: 1,
+            },
+            crate::mtl::MTLSize {
+                width: 128,
                 height: 1,
                 depth: 1,
             },

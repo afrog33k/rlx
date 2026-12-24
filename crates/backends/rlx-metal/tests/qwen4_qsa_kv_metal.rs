@@ -328,6 +328,8 @@ fn qwen4_qsa_kv_metal_apple8_invariants() {
         Qwen4MetalKernelKind::KvQuantizeQ8,
         Qwen4MetalKernelKind::KvAttendQ8Warp,
         Qwen4MetalKernelKind::KvAttendQ8Split,
+        Qwen4MetalKernelKind::KvAttendQ8WarpGqa4,
+        Qwen4MetalKernelKind::KvAttendQ8SplitGqa4,
     ] {
         assert!(kind.supports_icb(), "{} must support ICB", kind.kernel_name());
         assert!(
@@ -341,6 +343,10 @@ fn qwen4_qsa_kv_metal_apple8_invariants() {
     assert!(qwen4_kv_attend_use_split(8, 512, 256));
     assert!(!qwen4_kv_attend_use_split(32, 512, 256));
     assert!(!qwen4_kv_attend_use_split(4, 128, 256));
+    assert!(rlx_metal::qwen4_prep::qwen4_kv_attend_use_gqa4(16, 2, 256, 64, 1));
+    assert!(rlx_metal::qwen4_prep::qwen4_kv_attend_use_gqa4(16, 2, 256, 0, 0));
+    assert!(!rlx_metal::qwen4_prep::qwen4_kv_attend_use_gqa4(4, 2, 256, 64, 1));
+    assert!(!rlx_metal::qwen4_prep::qwen4_kv_attend_use_gqa4(16, 2, 128, 64, 1));
 }
 
 #[test]
@@ -1018,5 +1024,233 @@ fn metal_commit_kv_q8_and_qsa_batch_roundtrip() {
         host_v_all.extend_from_slice(&vc_v[..commit * n_kv * hd]);
         host_kraw_all.extend_from_slice(&kr_v[..commit * hd_idx]);
         pos += commit;
+    }
+}
+
+#[test]
+fn metal_qwen4_kv_attend_hd256_gqa4_f32_and_int8_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    // Exact Qwen4-35B-A3B head geometry (nh=16, n_kv=2, hd=256, gs=64) across:
+    // - seq_q=1,  max_cells=512 (1-head hd256 split path, F32 & Int8)
+    // - seq_q=8,  max_cells=512 (split_gqa4 verify path, F32 & Int8)
+    // - seq_q=24, max_cells=512 (warp_gqa4 prefill path, F32 & Int8)
+    let cases = [
+        (320usize, 1usize, 280usize, 1usize, false, false, "0"),
+        (320, 1, 280, 1, true, true, "1"),
+        (320, 8, 270, 6, true, false, "1"),
+        (320, 8, 270, 6, true, true, "1"),
+        (320, 24, 260, 20, true, false, "0"),
+        (320, 24, 260, 20, true, true, "1"),
+    ];
+
+    for (cap, s, pos_0, real_len, has_qsa, is_int8, icb_flag) in cases {
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+        let nh = 16usize;
+        let n_kv = 2usize;
+        let hd = 256usize;
+        let gs = 64usize;
+        let groups = hd / gs;
+        let r = 4usize;
+        let k_sel = 8usize;
+        let nh_idx = 2usize;
+        let hd_idx = 64usize;
+        let rot_half = 16usize;
+        let rope_half = 32usize;
+        let max_blocks_past = cap / r;
+        let b_new_max = (s + r - 1) / r + 1;
+        let max_sel = k_sel * r + r.saturating_sub(1);
+        let sel_stride = (1 + max_sel).div_ceil(4) * 4;
+        let qsa_out_elems = s * sel_stride + b_new_max * hd_idx;
+        let max_cells = if has_qsa {
+            k_sel * r + r.saturating_sub(1)
+        } else {
+            cap + s
+        };
+        let eps = 1e-6f32;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        let mut g = Graph::new("qwen4_hd256_gqa4_parity");
+        let q_in = g.input("q", Shape::new(&[1, s, nh * hd], DType::F32));
+        let k_cur = g.input("k_cur", Shape::new(&[1, s, n_kv * hd], DType::F32));
+        let v_cur = g.input("v_cur", Shape::new(&[1, s, n_kv * hd], DType::F32));
+        let ctrl_in = g.input("ctrl", Shape::new(&[4], DType::F32));
+        let pooled_in = g.input("idx_pooled", Shape::new(&[1, max_blocks_past, hd_idx], DType::F32));
+        let tail_in = g.input("idx_tail", Shape::new(&[1, r - 1, hd_idx], DType::F32));
+        let q3_in = g.input("q3", Shape::new(&[s, nh_idx, hd_idx], DType::F32));
+        let k_raw_in = g.input("k_raw", Shape::new(&[s, hd_idx], DType::F32));
+        let k_gain_p = g.param("k_gain", Shape::new(&[hd_idx], DType::F32));
+        let cos_b_in = g.input("cos_b", Shape::new(&[b_new_max, rope_half], DType::F32));
+        let sin_b_in = g.input("sin_b", Shape::new(&[b_new_max, rope_half], DType::F32));
+
+        let zero_c = g.add_node(
+            Op::Constant {
+                data: 0.0f32.to_le_bytes().to_vec(),
+            },
+            vec![],
+            Shape::new(&[1], DType::F32),
+        );
+        let q_scaled = g.add_node(
+            Op::Binary(BinaryOp::Add),
+            vec![q_in, zero_c],
+            Shape::new(&[1, s, nh * hd], DType::F32),
+        );
+
+        let mut qsa_attrs = Vec::with_capacity(36);
+        for v in [
+            s as u32,
+            r as u32,
+            nh_idx as u32,
+            hd_idx as u32,
+            rot_half as u32,
+            k_sel as u32,
+            max_blocks_past as u32,
+            b_new_max as u32,
+        ] {
+            qsa_attrs.extend_from_slice(&v.to_le_bytes());
+        }
+        qsa_attrs.extend_from_slice(&eps.to_le_bytes());
+        let qsa_out = g.add_node(
+            Op::Custom {
+                name: OP_QWEN4_QSA_APPEND_AND_SELECT.to_string(),
+                num_inputs: 8,
+                attrs: qsa_attrs,
+            },
+            vec![pooled_in, tail_in, q3_in, k_raw_in, k_gain_p, cos_b_in, sin_b_in, ctrl_in],
+            Shape::new(&[qsa_out_elems], DType::F32),
+        );
+
+        let sel_node = if has_qsa { qsa_out } else { ctrl_in };
+        let mut attend_attrs = Vec::with_capacity(40);
+        for v in [
+            nh as u32,
+            n_kv as u32,
+            s as u32,
+            hd as u32,
+            if is_int8 { gs as u32 } else { 1u32 },
+            if has_qsa { sel_stride as u32 } else { 1u32 },
+            u32::from(has_qsa),
+            u32::from(is_int8),
+            max_cells as u32,
+        ] {
+            attend_attrs.extend_from_slice(&v.to_le_bytes());
+        }
+        attend_attrs.extend_from_slice(&scale.to_le_bytes());
+
+        let attn_inputs = if is_int8 {
+            let pk = g.input("past_kq", Shape::new(&[1, cap, n_kv * hd], DType::I8));
+            let pv = g.input("past_vq", Shape::new(&[1, cap, n_kv * hd], DType::I8));
+            let pks = g.input("past_ks", Shape::new(&[1, cap, n_kv * groups * 2], DType::U8));
+            let pvs = g.input("past_vs", Shape::new(&[1, cap, n_kv * groups * 2], DType::U8));
+            let mut qattrs = Vec::with_capacity(16);
+            for v in [s as u32, n_kv as u32, hd as u32, gs as u32] {
+                qattrs.extend_from_slice(&v.to_le_bytes());
+            }
+            let st_bytes = kv_q8_stage_bytes(s, n_kv, hd, gs);
+            let st = g.add_node(
+                Op::Custom {
+                    name: OP_QWEN4_KV_Q8_QUANTIZE.to_string(),
+                    num_inputs: 2,
+                    attrs: qattrs,
+                },
+                vec![k_cur, v_cur],
+                Shape::new(&[st_bytes], DType::U8),
+            );
+            vec![q_scaled, pk, pv, pks, pvs, st, sel_node, ctrl_in]
+        } else {
+            let pk = g.input("past_k", Shape::new(&[1, cap, n_kv * hd], DType::F32));
+            let pv = g.input("past_v", Shape::new(&[1, cap, n_kv * hd], DType::F32));
+            vec![q_scaled, pk, pv, k_cur, v_cur, q_scaled, sel_node, ctrl_in]
+        };
+
+        let y = g.add_node(
+            Op::Custom {
+                name: OP_QWEN4_KV_Q8_ATTEND.to_string(),
+                num_inputs: 8,
+                attrs: attend_attrs,
+            },
+            attn_inputs,
+            Shape::new(&[1, s, nh * hd], DType::F32),
+        );
+        g.set_outputs(vec![y]);
+
+        let k_gain_v: Vec<f32> = (0..hd_idx).map(|i| 0.8 + ((i % 13) as f32) * 0.05).collect();
+        let q_v: Vec<f32> = (0..s * nh * hd).map(|i| ((i as f32) * 0.031).sin() * 0.4).collect();
+        let k_cur_v: Vec<f32> = (0..s * n_kv * hd).map(|i| ((i as f32) * 0.023 + 0.3).cos() * 0.5).collect();
+        let v_cur_v: Vec<f32> = (0..s * n_kv * hd).map(|i| ((i as f32) * 0.019 - 0.2).sin() * 0.5).collect();
+        let past_k_f32: Vec<f32> = (0..cap * n_kv * hd).map(|i| ((i as f32) * 0.011 + 0.1).sin() * 0.4).collect();
+        let past_v_f32: Vec<f32> = (0..cap * n_kv * hd).map(|i| ((i as f32) * 0.015 - 0.4).cos() * 0.4).collect();
+        let pooled_v: Vec<f32> = (0..max_blocks_past * hd_idx).map(|i| ((i as f32) * 0.029).sin() * 0.6).collect();
+        let tail_v: Vec<f32> = (0..(r - 1) * hd_idx).map(|i| ((i as f32) * 0.037).cos() * 0.5).collect();
+        let q3_v: Vec<f32> = (0..s * nh_idx * hd_idx).map(|i| ((i as f32) * 0.041).sin() * 0.7 + 0.2).collect();
+        let k_raw_v: Vec<f32> = (0..s * hd_idx).map(|i| ((i as f32) * 0.053).cos() * 0.5).collect();
+        let cos_b_v: Vec<f32> = (0..b_new_max * rope_half).map(|i| ((i as f32) * 0.07).cos()).collect();
+        let sin_b_v: Vec<f32> = (0..b_new_max * rope_half).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let ctrl_v = [pos_0 as f32, real_len as f32, 0.0, 0.0];
+
+        let (past_kq, past_vq, past_ks, past_vs, _) = cpu_quantize_q8(&past_k_f32, &past_v_f32, cap, n_kv, hd, gs);
+        let (new_kq, new_vq, new_ks, new_vs, _) = cpu_quantize_q8(&k_cur_v, &v_cur_v, s, n_kv, hd, gs);
+        let (exp_sel, _) = cpu_pool_and_select(
+            &pooled_v, &tail_v, &q3_v, &k_raw_v, &k_gain_v, &cos_b_v, &sin_b_v,
+            pos_0, real_len, s, r, nh_idx, hd_idx, rot_half, rope_half, k_sel,
+            max_blocks_past, b_new_max, sel_stride, eps,
+        );
+        let exp_y = cpu_kv_attend(
+            &q_v, &past_k_f32, &past_v_f32, &k_cur_v, &v_cur_v,
+            &past_kq, &past_vq, &past_ks, &past_vs,
+            &new_kq, &new_vq, &new_ks, &new_vs,
+            &exp_sel, pos_0, real_len, nh, n_kv, s, hd, gs, sel_stride, has_qsa, is_int8, scale,
+        );
+
+        let mut exe = Session::new(Device::Metal).compile(g);
+        exe.set_param("k_gain", &k_gain_v);
+        exe.finalize_params();
+
+        let past_kq_f32: Vec<f32> = past_kq.iter().map(|&b| b as f32).collect();
+        let past_vq_f32: Vec<f32> = past_vq.iter().map(|&b| b as f32).collect();
+        let past_ks_bytes: Vec<f32> = past_ks.iter().flat_map(|u| u.to_le_bytes()).map(|b| b as f32).collect();
+        let past_vs_bytes: Vec<f32> = past_vs.iter().flat_map(|u| u.to_le_bytes()).map(|b| b as f32).collect();
+
+        let mut inputs: Vec<(&str, &[f32])> = vec![
+            ("q", q_v.as_slice()),
+            ("k_cur", k_cur_v.as_slice()),
+            ("v_cur", v_cur_v.as_slice()),
+            ("ctrl", ctrl_v.as_slice()),
+            ("idx_pooled", pooled_v.as_slice()),
+            ("idx_tail", tail_v.as_slice()),
+            ("q3", q3_v.as_slice()),
+            ("k_raw", k_raw_v.as_slice()),
+            ("cos_b", cos_b_v.as_slice()),
+            ("sin_b", sin_b_v.as_slice()),
+        ];
+        if is_int8 {
+            inputs.extend_from_slice(&[
+                ("past_kq", past_kq_f32.as_slice()),
+                ("past_vq", past_vq_f32.as_slice()),
+                ("past_ks", past_ks_bytes.as_slice()),
+                ("past_vs", past_vs_bytes.as_slice()),
+            ]);
+        } else {
+            inputs.extend_from_slice(&[
+                ("past_k", past_k_f32.as_slice()),
+                ("past_v", past_v_f32.as_slice()),
+            ]);
+        }
+        let outs = exe.run(&inputs);
+        let got_y = &outs[0];
+        let max_err: f32 = got_y.iter().zip(exp_y.iter()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        let tol = if is_int8 { 1e-3 } else { 1e-4 };
+        assert!(
+            max_err < tol,
+            "hd256 gqa4 parity mismatch (s={s}, has_qsa={has_qsa}, is_int8={is_int8}, icb={icb_flag}): max_err={max_err} >= {tol}"
+        );
     }
 }

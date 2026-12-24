@@ -229,6 +229,23 @@ pub const fn qwen4_kv_attend_use_split(seq_q: u32, max_cells: u32, head_dim: u32
     max_cells >= 256 && seq_q > 0 && seq_q <= 16 && head_dim > 0 && head_dim <= 512
 }
 
+/// Select the GQA-4 shared-KV fast path (`head_dim == 256`, `group_size == 64` for Int8,
+/// and `kv_group` divisible by 4).
+#[inline]
+pub const fn qwen4_kv_attend_use_gqa4(
+    heads: u32,
+    n_kv: u32,
+    head_dim: u32,
+    group_size: u32,
+    is_int8: u32,
+) -> bool {
+    head_dim == 256
+        && n_kv > 0
+        && heads % n_kv == 0
+        && (heads / n_kv) % 4 == 0
+        && (is_int8 == 0 || group_size == 64)
+}
+
 /// Metal kernel family metadata for Qwen4 GDN + HC offline validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Qwen4MetalKernelKind {
@@ -252,6 +269,8 @@ pub enum Qwen4MetalKernelKind {
     KvQuantizeQ8,
     KvAttendQ8Warp,
     KvAttendQ8Split,
+    KvAttendQ8WarpGqa4,
+    KvAttendQ8SplitGqa4,
 }
 
 impl Qwen4MetalKernelKind {
@@ -278,6 +297,8 @@ impl Qwen4MetalKernelKind {
             Self::KvQuantizeQ8 => "qwen4_kv_quantize_q8",
             Self::KvAttendQ8Warp => "qwen4_kv_attend_q8_warp",
             Self::KvAttendQ8Split => "qwen4_kv_attend_q8_split",
+            Self::KvAttendQ8WarpGqa4 => "qwen4_kv_attend_q8_warp_gqa4",
+            Self::KvAttendQ8SplitGqa4 => "qwen4_kv_attend_q8_split_gqa4",
         }
     }
 
@@ -287,7 +308,8 @@ impl Qwen4MetalKernelKind {
             Self::GatedDeltaNetSg
             | Self::GdnGatedRmsNorm
             | Self::QsaScoreBlocks
-            | Self::KvAttendQ8Warp => 0,
+            | Self::KvAttendQ8Warp
+            | Self::KvAttendQ8WarpGqa4 => 0,
             // 3 * 16 * 128 * 4 + 3 * 16 * 4 = 24,768 bytes
             Self::GdnLazyFused3 | Self::GdnLazyRingFused3 => {
                 3 * QWEN4_GDN_FUSED3_MAX_SEQ * QWEN4_GDN_STATE_SIZE * 4
@@ -319,7 +341,7 @@ impl Qwen4MetalKernelKind {
             // 2 * 4 = 8 bytes
             Self::KvQuantizeQ8 => 2 * 4,
             // (2 * 8 + 8 * 256) * 4 = 8,256 bytes
-            Self::KvAttendQ8Split => (2 * 8 + 8 * 256) * 4,
+            Self::KvAttendQ8Split | Self::KvAttendQ8SplitGqa4 => (2 * 8 + 8 * 256) * 4,
         }
     }
 

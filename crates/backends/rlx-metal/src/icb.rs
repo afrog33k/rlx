@@ -111,6 +111,8 @@ pub struct IcbKernels {
     pub qwen4_kv_quantize_q8: ComputePipelineState,
     pub qwen4_kv_attend_q8_warp: ComputePipelineState,
     pub qwen4_kv_attend_q8_split: ComputePipelineState,
+    pub qwen4_kv_attend_q8_warp_gqa4: ComputePipelineState,
+    pub qwen4_kv_attend_q8_split_gqa4: ComputePipelineState,
     pub sdpa_verify_m8_partial_d256: ComputePipelineState,
     pub sdpa_verify_m8_partial_d256_h4: ComputePipelineState,
     pub sdpa_verify_m8_combine_d256: ComputePipelineState,
@@ -173,6 +175,8 @@ impl IcbKernels {
             qwen4_kv_quantize_q8: make("qwen4_kv_quantize_q8"),
             qwen4_kv_attend_q8_warp: make("qwen4_kv_attend_q8_warp"),
             qwen4_kv_attend_q8_split: make("qwen4_kv_attend_q8_split"),
+            qwen4_kv_attend_q8_warp_gqa4: make("qwen4_kv_attend_q8_warp_gqa4"),
+            qwen4_kv_attend_q8_split_gqa4: make("qwen4_kv_attend_q8_split_gqa4"),
             sdpa_verify_m8_partial_d256: make("sdpa_verify_m8_partial_d256"),
             sdpa_verify_m8_partial_d256_h4: make("sdpa_verify_m8_partial_d256_h4"),
             sdpa_verify_m8_combine_d256: make("sdpa_verify_m8_combine_d256"),
@@ -4291,11 +4295,36 @@ fn encode_thunk_into_icb(
                 );
             }
             let total_rows = args.heads * args.seq_q;
-            if crate::qwen4_prep::qwen4_kv_attend_use_split(
+            let use_split = crate::qwen4_prep::qwen4_kv_attend_use_split(
                 args.seq_q,
                 args.max_cells,
                 args.head_dim,
-            ) {
+            );
+            let use_gqa4 = crate::qwen4_prep::qwen4_kv_attend_use_gqa4(
+                args.heads,
+                args.n_kv,
+                args.head_dim,
+                args.group_size,
+                args.is_int8,
+            );
+            if use_split && use_gqa4 && args.seq_q >= 4 {
+                let total_rows4 = (args.heads / 4) * args.seq_q;
+                cmd.set_compute_pipeline_state(&k.qwen4_kv_attend_q8_split_gqa4);
+                cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+                cmd.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: total_rows4 as u64,
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 256,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            } else if use_split {
                 let tg = if args.head_dim > 256 { 128u64 } else { 256u64 };
                 cmd.set_compute_pipeline_state(&k.qwen4_kv_attend_q8_split);
                 cmd.set_kernel_buffer(0, Some(&**arena), 0);
@@ -4308,6 +4337,23 @@ fn encode_thunk_into_icb(
                     },
                     MTLSize {
                         width: tg,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            } else if use_gqa4 {
+                let total_rows4 = (args.heads / 4) * args.seq_q;
+                cmd.set_compute_pipeline_state(&k.qwen4_kv_attend_q8_warp_gqa4);
+                cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+                cmd.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: (total_rows4 as u64).div_ceil(4),
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 128,
                         height: 1,
                         depth: 1,
                     },
