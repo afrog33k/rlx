@@ -11139,6 +11139,180 @@ pub(crate) fn encode_qwen4_gdn_gated_rms_norm(
     );
 }
 
+pub(crate) fn encode_qwen4_qsa_append_and_select(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    arena: &crate::mtl::Buffer,
+    k_gain_buf: &crate::mtl::Buffer,
+    args: &crate::qwen4_prep::Qwen4QsaAppendAndSelectArgs,
+) {
+    if args.b_new_max > 0 {
+        enc.set_compute_pipeline_state(&k.qwen4_qsa_pool_blocks);
+        enc.set_buffer(0, Some(arena), 0);
+        enc.set_bytes(
+            1,
+            std::mem::size_of::<crate::qwen4_prep::Qwen4QsaAppendAndSelectArgs>() as u64,
+            args as *const _ as *const _,
+        );
+        enc.set_buffer(2, Some(k_gain_buf), 0);
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize {
+                width: args.b_new_max as u64,
+                height: 1,
+                depth: 1,
+            },
+            crate::mtl::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+    let total_blocks = args.max_blocks_past + args.b_new_max;
+    if args.s > 0 && total_blocks > 0 {
+        let need_bytes = (args.s as usize)
+            .saturating_mul(total_blocks as usize)
+            .saturating_mul(4);
+        assert!(
+            need_bytes <= crate::kernels::Kernels::QSA_SCORES_SCRATCH_BYTES,
+            "rlx-metal: QSA scores ({need_bytes} B) exceed QSA_SCORES_SCRATCH_BYTES ({})",
+            crate::kernels::Kernels::QSA_SCORES_SCRATCH_BYTES
+        );
+        let scr = k
+            .qsa_scores_scratch()
+            .expect("rlx-metal: missing QSA scores scratch");
+        if args.b_new_max > 0 {
+            enc.memory_barrier_buffers();
+        }
+        enc.set_compute_pipeline_state(&k.qwen4_qsa_score_blocks);
+        enc.set_buffer(0, Some(arena), 0);
+        enc.set_bytes(
+            1,
+            std::mem::size_of::<crate::qwen4_prep::Qwen4QsaAppendAndSelectArgs>() as u64,
+            args as *const _ as *const _,
+        );
+        enc.set_buffer(2, Some(scr), 0);
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize {
+                width: (total_blocks as u64).div_ceil(4),
+                height: args.s as u64,
+                depth: 1,
+            },
+            crate::mtl::MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+        enc.memory_barrier_buffers();
+        enc.set_compute_pipeline_state(&k.qwen4_qsa_select_topk);
+        enc.set_buffer(0, Some(arena), 0);
+        enc.set_bytes(
+            1,
+            std::mem::size_of::<crate::qwen4_prep::Qwen4QsaAppendAndSelectArgs>() as u64,
+            args as *const _ as *const _,
+        );
+        enc.set_buffer(2, Some(scr), 0);
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize {
+                width: args.s as u64,
+                height: 1,
+                depth: 1,
+            },
+            crate::mtl::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+}
+
+pub(crate) fn encode_qwen4_kv_quantize_q8(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    arena: &crate::mtl::Buffer,
+    args: &crate::qwen4_prep::Qwen4KvQuantizeQ8Args,
+) {
+    if args.s == 0 || args.n_kv == 0 || args.group_size == 0 {
+        return;
+    }
+    let groups = (args.head_dim / args.group_size.max(1)).max(1);
+    enc.set_compute_pipeline_state(&k.qwen4_kv_quantize_q8);
+    enc.set_buffer(0, Some(arena), 0);
+    enc.set_bytes(
+        1,
+        std::mem::size_of::<crate::qwen4_prep::Qwen4KvQuantizeQ8Args>() as u64,
+        args as *const _ as *const _,
+    );
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: args.n_kv as u64,
+            height: (groups * args.s) as u64,
+            depth: 2,
+        },
+        crate::mtl::MTLSize {
+            width: args.group_size as u64,
+            height: 1,
+            depth: 1,
+        },
+    );
+}
+
+pub(crate) fn encode_qwen4_kv_q8_attend(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    arena: &crate::mtl::Buffer,
+    args: &crate::qwen4_prep::Qwen4KvQ8AttendArgs,
+) {
+    let total_rows = args.heads * args.seq_q;
+    if total_rows == 0 || args.head_dim == 0 {
+        return;
+    }
+    if crate::qwen4_prep::qwen4_kv_attend_use_split(args.seq_q, args.max_cells, args.head_dim) {
+        let tg = if args.head_dim > 256 { 128u64 } else { 256u64 };
+        enc.set_compute_pipeline_state(&k.qwen4_kv_attend_q8_split);
+        enc.set_buffer(0, Some(arena), 0);
+        enc.set_bytes(
+            1,
+            std::mem::size_of::<crate::qwen4_prep::Qwen4KvQ8AttendArgs>() as u64,
+            args as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize {
+                width: total_rows as u64,
+                height: 1,
+                depth: 1,
+            },
+            crate::mtl::MTLSize {
+                width: tg,
+                height: 1,
+                depth: 1,
+            },
+        );
+    } else {
+        enc.set_compute_pipeline_state(&k.qwen4_kv_attend_q8_warp);
+        enc.set_buffer(0, Some(arena), 0);
+        enc.set_bytes(
+            1,
+            std::mem::size_of::<crate::qwen4_prep::Qwen4KvQ8AttendArgs>() as u64,
+            args as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize {
+                width: (total_rows as u64).div_ceil(4),
+                height: 1,
+                depth: 1,
+            },
+            crate::mtl::MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_qwen4_hc_collapse(
     enc: &crate::mtl::ComputeCommandEncoderRef,

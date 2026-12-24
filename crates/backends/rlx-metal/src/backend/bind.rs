@@ -169,8 +169,13 @@ impl MetalExecutable {
             if cap == 0 {
                 return false;
             }
+            let elem_bytes = self.graph.node(id).shape.dtype().size_bytes().max(1);
             unsafe {
-                std::ptr::write_bytes((sb.contents() as *mut u8).add(shared_off), 0, cap * 4);
+                std::ptr::write_bytes(
+                    (sb.contents() as *mut u8).add(shared_off),
+                    0,
+                    cap * elem_bytes,
+                );
             }
             self.gpu_handle_resident.insert(name.to_string());
             self.gpu_handles.insert(name.to_string(), Vec::new());

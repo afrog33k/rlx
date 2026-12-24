@@ -7706,6 +7706,28 @@ impl MetalExecutable {
                     );
                 }
 
+                Thunk::Qwen4QsaAppendAndSelect { args, k_gain_off } => {
+                    let k_gain_buf = if crate::thunk::is_weight_off(*k_gain_off) {
+                        self.weight_buffer
+                            .as_ref()
+                            .expect("weight_buffer required for tagged k_gain offset")
+                    } else {
+                        &self.arena.buffer
+                    };
+                    let enc = e!();
+                    encode_qwen4_qsa_append_and_select(enc, k, &self.arena.buffer, k_gain_buf, args);
+                }
+
+                Thunk::Qwen4KvQuantizeQ8 { args } => {
+                    let enc = e!();
+                    encode_qwen4_kv_quantize_q8(enc, k, &self.arena.buffer, args);
+                }
+
+                Thunk::Qwen4KvQ8Attend { args, .. } => {
+                    let enc = e!();
+                    encode_qwen4_kv_q8_attend(enc, k, &self.arena.buffer, args);
+                }
+
                 Thunk::SelectiveScan {
                     x,
                     delta,

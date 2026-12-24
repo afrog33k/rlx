@@ -186,6 +186,31 @@ impl ExecutableGraph for MetalExecutableWrapper {
         self.inner
             .copy_outputs_to_handles_from(&src_wrap.inner, items)
     }
+    fn commit_kv_q8_batch(
+        &mut self,
+        items: &[(usize, &str, &str, &str, &str)],
+        pos: usize,
+        commit: usize,
+        s: usize,
+        kv_w: usize,
+        scale_b: usize,
+    ) -> bool {
+        self.inner
+            .commit_kv_q8_batch(items, pos, commit, s, kv_w, scale_b)
+    }
+    fn commit_qsa_batch(
+        &mut self,
+        items: &[(usize, usize, &str, &str)],
+        pos: usize,
+        commit: usize,
+        s: usize,
+        r: usize,
+        hd_idx: usize,
+        sel_stride: usize,
+    ) -> bool {
+        self.inner
+            .commit_qsa_batch(items, pos, commit, s, r, hd_idx, sel_stride)
+    }
     fn read_gpu_handle(&self, name: &str) -> Option<Vec<f32>> {
         self.inner.read_gpu_handle(name)
     }

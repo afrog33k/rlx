@@ -19356,6 +19356,12 @@ pub struct Kernels {
     pub qwen4_hc_mix_q8_0_m8_mma_sk: LazyPipeline,
     pub qwen4_hc_mix_q8_0_m16_mma_sk: LazyPipeline,
     pub qwen4_hc_mix_q8_0_m8_reduce: LazyPipeline,
+    pub qwen4_qsa_pool_blocks: LazyPipeline,
+    pub qwen4_qsa_score_blocks: LazyPipeline,
+    pub qwen4_qsa_select_topk: LazyPipeline,
+    pub qwen4_kv_quantize_q8: LazyPipeline,
+    pub qwen4_kv_attend_q8_warp: LazyPipeline,
+    pub qwen4_kv_attend_q8_split: LazyPipeline,
     pub gated_delta_net_backward: LazyPipeline,
     pub selective_scan: LazyPipeline,
     pub lstm: LazyPipeline,
@@ -20543,6 +20549,12 @@ impl Kernels {
             qwen4_hc_mix_q8_0_m8_mma_sk: pipeline("qwen4_hc_mix_q8_0_m8_mma_sk"),
             qwen4_hc_mix_q8_0_m16_mma_sk: pipeline("qwen4_hc_mix_q8_0_m16_mma_sk"),
             qwen4_hc_mix_q8_0_m8_reduce: pipeline("qwen4_hc_mix_q8_0_m8_reduce"),
+            qwen4_qsa_pool_blocks: pipeline("qwen4_qsa_pool_blocks"),
+            qwen4_qsa_score_blocks: pipeline("qwen4_qsa_score_blocks"),
+            qwen4_qsa_select_topk: pipeline("qwen4_qsa_select_topk"),
+            qwen4_kv_quantize_q8: pipeline("qwen4_kv_quantize_q8"),
+            qwen4_kv_attend_q8_warp: pipeline("qwen4_kv_attend_q8_warp"),
+            qwen4_kv_attend_q8_split: pipeline("qwen4_kv_attend_q8_split"),
             gated_delta_net_backward: pipeline("gated_delta_net_backward"),
             selective_scan: pipeline("selective_scan"),
             lstm: pipeline("lstm"),
@@ -20890,6 +20902,22 @@ impl Kernels {
     pub(crate) const MPS_F16_X_BYTES: usize = 8 * 1024 * 1024;
     pub(crate) const MPS_F16_W_BYTES: usize = 32 * 1024 * 1024;
     pub(crate) const GDN_CHUNK_SCRATCH_BYTES: usize = 24 * 1024 * 1024;
+    pub(crate) const QSA_SCORES_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
+
+    pub(crate) fn qsa_scores_scratch(&self) -> Result<&'static crate::mtl::Buffer, String> {
+        static SCRATCH: std::sync::OnceLock<Option<crate::mtl::Buffer>> =
+            std::sync::OnceLock::new();
+        SCRATCH
+            .get_or_init(|| {
+                let dev = crate::device::metal_device()?;
+                Some(dev.device.new_buffer(
+                    Self::QSA_SCORES_SCRATCH_BYTES as u64,
+                    crate::mtl::MTLResourceOptions::StorageModePrivate,
+                ))
+            })
+            .as_ref()
+            .ok_or_else(|| "rlx-metal: no device for qsa_scores_scratch".to_string())
+    }
 
     pub(crate) fn gdn_chunk_scratch(&self) -> Result<&'static crate::mtl::Buffer, String> {
         static SCRATCH: std::sync::OnceLock<Option<crate::mtl::Buffer>> =

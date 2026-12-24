@@ -1466,6 +1466,22 @@ pub enum Thunk {
         w0_q: usize,
         w1_q: usize,
     },
+    /// Qwen4 QSA long-context block pooling + block scoring + radix Top-K selection.
+    Qwen4QsaAppendAndSelect {
+        args: crate::qwen4_prep::Qwen4QsaAppendAndSelectArgs,
+        k_gain_off: usize,
+    },
+    /// Qwen4 symmetric group-64 Int8 KV + IEEE-F16 scale staging quantizer.
+    Qwen4KvQuantizeQ8 {
+        args: crate::qwen4_prep::Qwen4KvQuantizeQ8Args,
+    },
+    /// Qwen4 unified QSA/dense F32/Int8 KV attention (warp + split variants, ICB-safe).
+    Qwen4KvQ8Attend {
+        args: crate::qwen4_prep::Qwen4KvQ8AttendArgs,
+        past_kv_bytes: usize,
+        aux_bytes: usize,
+        stage_bytes: usize,
+    },
 
     GatedDeltaNet {
         q: usize,
@@ -2798,6 +2814,9 @@ pub fn thunk_name(t: &Thunk) -> &'static str {
         Thunk::Qwen4GdnGatedRmsNorm { .. } => "qwen4_gdn_gated_rms_norm",
         Thunk::Qwen4HcCollapse { .. } => "qwen4_hc_collapse",
         Thunk::Qwen4HcCombineRmsNormMix { .. } => "qwen4_hc_combine_rms_norm_mix",
+        Thunk::Qwen4QsaAppendAndSelect { .. } => "qwen4_qsa_append_and_select",
+        Thunk::Qwen4KvQuantizeQ8 { .. } => "qwen4_kv_quantize_q8",
+        Thunk::Qwen4KvQ8Attend { .. } => "qwen4_kv_q8_attend",
         Thunk::GatedDeltaNetBackward { .. } => "gated_delta_net_backward",
         Thunk::SelectiveScan { .. } => "selective_scan",
         Thunk::Sample { .. } => "sample",
@@ -2940,6 +2959,9 @@ impl Thunk {
             | Thunk::Qwen4GdnGatedRmsNorm { .. }
             | Thunk::Qwen4HcCollapse { .. }
             | Thunk::Qwen4HcCombineRmsNormMix { .. }
+            | Thunk::Qwen4QsaAppendAndSelect { .. }
+            | Thunk::Qwen4KvQuantizeQ8 { .. }
+            | Thunk::Qwen4KvQ8Attend { .. }
             | Thunk::SelectiveScan { .. }
             | Thunk::Sample { .. }
             | Thunk::Reverse { .. }
@@ -4383,6 +4405,87 @@ pub(crate) fn hazard_io(
                 ByteRange::new(args.gamma_off as usize * 4, gb),
             ],
             vec![ByteRange::new(args.dst_off as usize * 4, b)],
+        ));
+    }
+    if let Thunk::Qwen4QsaAppendAndSelect { args, k_gain_off } = t {
+        let hd = args.hd_idx as usize;
+        let mut reads = vec![
+            ByteRange::new(
+                args.idx_pooled_byte_off as usize,
+                args.max_blocks_past.max(1) as usize * hd * 4,
+            ),
+            ByteRange::new(
+                args.idx_tail_byte_off as usize,
+                args.r.saturating_sub(1).max(1) as usize * hd * 4,
+            ),
+            ByteRange::new(
+                args.q_idx_byte_off as usize,
+                args.s as usize * args.nh_idx as usize * hd * 4,
+            ),
+            ByteRange::new(args.k_raw_byte_off as usize, args.s as usize * hd * 4),
+            ByteRange::new(
+                args.cos_b_byte_off as usize,
+                args.b_new_max.max(1) as usize * args.rope_half as usize * 4,
+            ),
+            ByteRange::new(
+                args.sin_b_byte_off as usize,
+                args.b_new_max.max(1) as usize * args.rope_half as usize * 4,
+            ),
+            ByteRange::new(args.ctrl_byte_off as usize, 16),
+        ];
+        if !is_weight_off(*k_gain_off) && !is_shared_input_off(*k_gain_off) {
+            reads.push(ByteRange::new(args.k_gain_byte_off as usize, hd * 4));
+        }
+        let out_bytes =
+            (args.s as usize * args.sel_stride as usize + args.b_new_max as usize * hd) * 4;
+        return Some((
+            reads,
+            vec![ByteRange::new(args.out_byte_off as usize, out_bytes)],
+        ));
+    }
+    if let Thunk::Qwen4KvQuantizeQ8 { args } = t {
+        let kv_bytes = args.s as usize * args.n_kv as usize * args.head_dim as usize * 4;
+        let groups = (args.head_dim / args.group_size.max(1)).max(1) as usize;
+        let q_blk = (args.s as usize * args.n_kv as usize * args.head_dim as usize).div_ceil(16) * 16;
+        let s_blk = (args.s as usize * args.n_kv as usize * groups * 2).div_ceil(16) * 16;
+        let stage_bytes = 2 * q_blk + 2 * s_blk;
+        return Some((
+            vec![
+                ByteRange::new(args.k_cur_byte_off as usize, kv_bytes),
+                ByteRange::new(args.v_cur_byte_off as usize, kv_bytes),
+            ],
+            vec![ByteRange::new(args.stage_byte_off as usize, stage_bytes)],
+        ));
+    }
+    if let Thunk::Qwen4KvQ8Attend {
+        args,
+        past_kv_bytes,
+        aux_bytes,
+        stage_bytes,
+    } = t
+    {
+        let q_bytes = args.seq_q as usize * args.heads as usize * args.head_dim as usize * 4;
+        let o_bytes = q_bytes;
+        let mut reads = vec![
+            ByteRange::new(args.q_byte_off as usize, q_bytes),
+            ByteRange::new(args.past_k_byte_off as usize, *past_kv_bytes),
+            ByteRange::new(args.past_v_byte_off as usize, *past_kv_bytes),
+            ByteRange::new(args.k_aux_byte_off as usize, *aux_bytes),
+            ByteRange::new(args.v_aux_byte_off as usize, *aux_bytes),
+            ByteRange::new(args.ctrl_byte_off as usize, 16),
+        ];
+        if args.is_int8 != 0 && *stage_bytes > 0 {
+            reads.push(ByteRange::new(args.stage_byte_off as usize, *stage_bytes));
+        }
+        if args.has_qsa != 0 {
+            reads.push(ByteRange::new(
+                args.sel_byte_off as usize,
+                args.seq_q as usize * args.sel_stride as usize * 4,
+            ));
+        }
+        return Some((
+            reads,
+            vec![ByteRange::new(args.out_byte_off as usize, o_bytes)],
         ));
     }
     if let Thunk::TopK {

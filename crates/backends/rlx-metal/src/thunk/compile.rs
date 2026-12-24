@@ -5336,6 +5336,121 @@ impl ThunkSchedule {
                     }
                 }
 
+                Op::Custom { name, attrs, .. }
+                    if name == crate::qwen4_prep::OP_QWEN4_QSA_APPEND_AND_SELECT =>
+                {
+                    let s = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                    let r = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                    let nh_idx = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                    let hd_idx = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                    let rot_half = u32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                    let k_sel = u32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                    let max_blocks_past = u32::from_le_bytes(attrs[24..28].try_into().unwrap());
+                    let b_new_max = u32::from_le_bytes(attrs[28..32].try_into().unwrap());
+                    let eps = f32::from_le_bytes(attrs[32..36].try_into().unwrap());
+                    let rope_half = graph
+                        .node(node.inputs[5])
+                        .shape
+                        .dims()
+                        .last()
+                        .map(|d| d.unwrap_static() as u32)
+                        .unwrap_or(rot_half);
+                    let max_sel = k_sel * r + r.saturating_sub(1);
+                    let sel_stride = (1 + max_sel).div_ceil(4) * 4;
+                    let k_gain_off = off(node.inputs[4]);
+                    Thunk::Qwen4QsaAppendAndSelect {
+                        args: crate::qwen4_prep::Qwen4QsaAppendAndSelectArgs {
+                            idx_pooled_byte_off: off(node.inputs[0]) as u64,
+                            idx_tail_byte_off: off(node.inputs[1]) as u64,
+                            q_idx_byte_off: off(node.inputs[2]) as u64,
+                            k_raw_byte_off: off(node.inputs[3]) as u64,
+                            k_gain_byte_off: crate::thunk::raw_off(k_gain_off) as u64,
+                            cos_b_byte_off: off(node.inputs[5]) as u64,
+                            sin_b_byte_off: off(node.inputs[6]) as u64,
+                            ctrl_byte_off: off(node.inputs[7]) as u64,
+                            out_byte_off: off(node.id) as u64,
+                            s,
+                            r,
+                            nh_idx,
+                            hd_idx,
+                            rope_half,
+                            rot_half,
+                            k_sel,
+                            max_blocks_past,
+                            b_new_max,
+                            sel_stride,
+                            out_pool_elem_off: s * sel_stride,
+                            eps,
+                        },
+                        k_gain_off,
+                    }
+                }
+
+                Op::Custom { name, attrs, .. }
+                    if name == crate::qwen4_prep::OP_QWEN4_KV_Q8_QUANTIZE =>
+                {
+                    let s = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                    let n_kv = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                    let head_dim = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                    let group_size = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                    Thunk::Qwen4KvQuantizeQ8 {
+                        args: crate::qwen4_prep::Qwen4KvQuantizeQ8Args {
+                            k_cur_byte_off: off(node.inputs[0]) as u64,
+                            v_cur_byte_off: off(node.inputs[1]) as u64,
+                            stage_byte_off: off(node.id) as u64,
+                            s,
+                            n_kv,
+                            head_dim,
+                            group_size,
+                        },
+                    }
+                }
+
+                Op::Custom { name, attrs, .. }
+                    if name == crate::qwen4_prep::OP_QWEN4_KV_Q8_ATTEND =>
+                {
+                    let heads = u32::from_le_bytes(attrs[0..4].try_into().unwrap());
+                    let n_kv = u32::from_le_bytes(attrs[4..8].try_into().unwrap());
+                    let seq_q = u32::from_le_bytes(attrs[8..12].try_into().unwrap());
+                    let head_dim = u32::from_le_bytes(attrs[12..16].try_into().unwrap());
+                    let group_size = u32::from_le_bytes(attrs[16..20].try_into().unwrap());
+                    let sel_stride = u32::from_le_bytes(attrs[20..24].try_into().unwrap());
+                    let has_qsa = u32::from_le_bytes(attrs[24..28].try_into().unwrap());
+                    let is_int8 = u32::from_le_bytes(attrs[28..32].try_into().unwrap());
+                    let max_cells = u32::from_le_bytes(attrs[32..36].try_into().unwrap());
+                    let scale_bits = u32::from_le_bytes(attrs[36..40].try_into().unwrap());
+                    let node_bytes = |nid: rlx_ir::NodeId| -> usize {
+                        let n = graph.node(nid);
+                        n.shape.num_elements().unwrap_or(0) * n.shape.dtype().size_bytes().max(1)
+                    };
+                    Thunk::Qwen4KvQ8Attend {
+                        args: crate::qwen4_prep::Qwen4KvQ8AttendArgs {
+                            q_byte_off: off(node.inputs[0]) as u64,
+                            past_k_byte_off: off(node.inputs[1]) as u64,
+                            past_v_byte_off: off(node.inputs[2]) as u64,
+                            k_aux_byte_off: off(node.inputs[3]) as u64,
+                            v_aux_byte_off: off(node.inputs[4]) as u64,
+                            stage_byte_off: off(node.inputs[5]) as u64,
+                            sel_byte_off: off(node.inputs[6]) as u64,
+                            ctrl_byte_off: off(node.inputs[7]) as u64,
+                            out_byte_off: off(node.id) as u64,
+                            heads,
+                            n_kv,
+                            seq_q,
+                            head_dim,
+                            group_size,
+                            sel_stride,
+                            has_qsa,
+                            is_int8,
+                            max_cells,
+                            scale_bits,
+                        },
+                        past_kv_bytes: node_bytes(node.inputs[1]),
+                        aux_bytes: node_bytes(node.inputs[3]),
+                        stage_bytes: node_bytes(node.inputs[5]),
+                    }
+                }
+
                 // Fused VQ has a native on-GPU MSL kernel — bypass the (slow,
                 // copy-bound) host-callback custom-op path.
                 Op::Custom { name, attrs, .. } if name == "rlx.vq_assign" => {

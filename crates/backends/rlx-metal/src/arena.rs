@@ -180,6 +180,14 @@ impl Arena {
                     let src = std::slice::from_raw_parts(base as *const half::f16, len);
                     src.iter().map(|h| h.to_f32()).collect()
                 }
+                DType::I8 => {
+                    let src = std::slice::from_raw_parts(base as *const i8, len);
+                    src.iter().map(|&b| b as f32).collect()
+                }
+                DType::U8 => {
+                    let src = std::slice::from_raw_parts(base, len);
+                    src.iter().map(|&b| b as f32).collect()
+                }
                 // Host f32-lane interface for interleaved complex storage:
                 // C64 = 2 lanes/elem, C128 = 4 lanes/elem.
                 DType::C64 | DType::C128 => {

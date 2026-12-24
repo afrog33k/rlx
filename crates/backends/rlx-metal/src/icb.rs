@@ -105,6 +105,12 @@ pub struct IcbKernels {
     pub qwen4_hc_mix_q8_0_m8_mma_sk: ComputePipelineState,
     pub qwen4_hc_mix_q8_0_m16_mma_sk: ComputePipelineState,
     pub qwen4_hc_mix_q8_0_m8_reduce: ComputePipelineState,
+    pub qwen4_qsa_pool_blocks: ComputePipelineState,
+    pub qwen4_qsa_score_blocks: ComputePipelineState,
+    pub qwen4_qsa_select_topk: ComputePipelineState,
+    pub qwen4_kv_quantize_q8: ComputePipelineState,
+    pub qwen4_kv_attend_q8_warp: ComputePipelineState,
+    pub qwen4_kv_attend_q8_split: ComputePipelineState,
     pub sdpa_verify_m8_partial_d256: ComputePipelineState,
     pub sdpa_verify_m8_partial_d256_h4: ComputePipelineState,
     pub sdpa_verify_m8_combine_d256: ComputePipelineState,
@@ -161,6 +167,12 @@ impl IcbKernels {
             qwen4_hc_mix_q8_0_m8_mma_sk: make("qwen4_hc_mix_q8_0_m8_mma_sk"),
             qwen4_hc_mix_q8_0_m16_mma_sk: make("qwen4_hc_mix_q8_0_m16_mma_sk"),
             qwen4_hc_mix_q8_0_m8_reduce: make("qwen4_hc_mix_q8_0_m8_reduce"),
+            qwen4_qsa_pool_blocks: make("qwen4_qsa_pool_blocks"),
+            qwen4_qsa_score_blocks: make("qwen4_qsa_score_blocks"),
+            qwen4_qsa_select_topk: make("qwen4_qsa_select_topk"),
+            qwen4_kv_quantize_q8: make("qwen4_kv_quantize_q8"),
+            qwen4_kv_attend_q8_warp: make("qwen4_kv_attend_q8_warp"),
+            qwen4_kv_attend_q8_split: make("qwen4_kv_attend_q8_split"),
             sdpa_verify_m8_partial_d256: make("sdpa_verify_m8_partial_d256"),
             sdpa_verify_m8_partial_d256_h4: make("sdpa_verify_m8_partial_d256_h4"),
             sdpa_verify_m8_combine_d256: make("sdpa_verify_m8_combine_d256"),
@@ -446,6 +458,9 @@ fn thunk_kind(t: &Thunk) -> &'static str {
         Thunk::Qwen4GdnGatedRmsNorm { .. } => "Qwen4GdnGatedRmsNorm",
         Thunk::Qwen4HcCollapse { .. } => "Qwen4HcCollapse",
         Thunk::Qwen4HcCombineRmsNormMix { .. } => "Qwen4HcCombineRmsNormMix",
+        Thunk::Qwen4QsaAppendAndSelect { .. } => "Qwen4QsaAppendAndSelect",
+        Thunk::Qwen4KvQuantizeQ8 { .. } => "Qwen4KvQuantizeQ8",
+        Thunk::Qwen4KvQ8Attend { .. } => "Qwen4KvQ8Attend",
         Thunk::MoeGateUpSwiGluGguf { .. } => "MoeGateUpSwiGluGguf",
         Thunk::Q8_0GateUpSwiGluM8 { .. } => "Q8_0GateUpSwiGluM8",
         _ => "Other",
@@ -777,6 +792,36 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
         } else {
             2
         }),
+        Thunk::Qwen4QsaAppendAndSelect { args, k_gain_off } => {
+            let total_blocks = args.max_blocks_past + args.b_new_max;
+            let has_pool = args.b_new_max > 0;
+            let has_score = args.s > 0 && total_blocks > 0;
+            let n_cmds = u64::from(has_pool) + if has_score { 2 } else { 0 };
+            let need_bytes = (args.s as usize)
+                .saturating_mul(total_blocks as usize)
+                .saturating_mul(4);
+            (n_cmds > 0
+                && weight_ok(k_gain_off)
+                && args.hd_idx <= 256
+                && (!has_score
+                    || (need_bytes <= crate::kernels::Kernels::QSA_SCORES_SCRATCH_BYTES
+                        && crate::kernels::kernels().qsa_scores_scratch().is_ok()))
+                && crate::qwen4_prep::Qwen4MetalKernelKind::QsaPoolBlocks.is_apple8_safe()
+                && crate::qwen4_prep::Qwen4MetalKernelKind::QsaSelectTopk.is_apple8_safe())
+            .then_some(n_cmds)
+        }
+        Thunk::Qwen4KvQuantizeQ8 { args } => (args.s > 0
+            && args.n_kv > 0
+            && args.group_size > 0
+            && args.group_size <= 64
+            && crate::qwen4_prep::Qwen4MetalKernelKind::KvQuantizeQ8.is_apple8_safe())
+        .then_some(1),
+        Thunk::Qwen4KvQ8Attend { args, .. } => (args.heads > 0
+            && args.seq_q > 0
+            && args.head_dim > 0
+            && args.head_dim <= 512
+            && crate::qwen4_prep::Qwen4MetalKernelKind::KvAttendQ8Split.is_apple8_safe())
+        .then_some(1),
         // Raw-GPU custom ops (the whole `ink2.*` set and fused elementwise
         // regions) delegate: the kernel knows its own pipeline, binds and grid.
         Thunk::CustomGpuOp {
@@ -2063,6 +2108,9 @@ fn encode_icb_commands(
             Thunk::Qwen4HcCombineRmsNormMix { args, .. } => {
                 args.m > 1 && crate::backend::encode::ops::hc_mix_m8_mma() && args.n0 + args.n1 > 0
             }
+            Thunk::Qwen4QsaAppendAndSelect { args, .. } => {
+                args.s > 0 && (args.max_blocks_past + args.b_new_max) > 0
+            }
             Thunk::TopK {
                 outer, axis_dim, k, ..
             } => {
@@ -2089,6 +2137,12 @@ fn encode_icb_commands(
         }
         if let Thunk::CustomGpuOp { kernel, attrs, .. } = t {
             fenced += kernel.icb_internal_barriers(attrs) as usize;
+        } else if let Thunk::Qwen4QsaAppendAndSelect { args, .. } = t
+            && args.b_new_max > 0
+            && args.s > 0
+            && (args.max_blocks_past + args.b_new_max) > 0
+        {
+            fenced += 1;
         }
         let cmds_used = if small_moe_key.is_some() {
             last_small_moe_route = small_moe_key;
@@ -4122,6 +4176,158 @@ fn encode_thunk_into_icb(
                         },
                     );
                 }
+            }
+        }
+        Thunk::Qwen4QsaAppendAndSelect { args, k_gain_off } => {
+            unsafe {
+                let p = constants_buf.contents() as *mut u8;
+                std::ptr::write(
+                    p.add(cb_off) as *mut crate::qwen4_prep::Qwen4QsaAppendAndSelectArgs,
+                    *args,
+                );
+            }
+            let (k_gain_buf, _) = icb_resolve_off(*k_gain_off, arena, weight_buffer);
+            let mut step = 0usize;
+            if args.b_new_max > 0 {
+                cmd.set_compute_pipeline_state(&k.qwen4_qsa_pool_blocks);
+                cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+                cmd.set_kernel_buffer(2, Some(&**k_gain_buf), 0);
+                cmd.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: args.b_new_max as u64,
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 256,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+                step += 1;
+            }
+            let total_blocks = args.max_blocks_past + args.b_new_max;
+            if args.s > 0 && total_blocks > 0 {
+                let scr = crate::kernels::kernels()
+                    .qsa_scores_scratch()
+                    .expect("qsa_scores_scratch validated");
+                let c_score = if step == 0 {
+                    cmd
+                } else {
+                    let c = icb.indirect_compute_command_at_index((cmd_idx + step) as u64);
+                    c.set_barrier();
+                    c
+                };
+                c_score.set_compute_pipeline_state(&k.qwen4_qsa_score_blocks);
+                c_score.set_kernel_buffer(0, Some(&**arena), 0);
+                c_score.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+                c_score.set_kernel_buffer(2, Some(scr), 0);
+                c_score.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: (total_blocks as u64).div_ceil(4),
+                        height: args.s as u64,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 128,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+                step += 1;
+                let c_sel = icb.indirect_compute_command_at_index((cmd_idx + step) as u64);
+                c_sel.set_barrier();
+                c_sel.set_compute_pipeline_state(&k.qwen4_qsa_select_topk);
+                c_sel.set_kernel_buffer(0, Some(&**arena), 0);
+                c_sel.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+                c_sel.set_kernel_buffer(2, Some(scr), 0);
+                c_sel.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: args.s as u64,
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 256,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+                resources.borrow_mut().push(scr);
+            }
+        }
+        Thunk::Qwen4KvQuantizeQ8 { args } => {
+            unsafe {
+                let p = constants_buf.contents() as *mut u8;
+                std::ptr::write(
+                    p.add(cb_off) as *mut crate::qwen4_prep::Qwen4KvQuantizeQ8Args,
+                    *args,
+                );
+            }
+            let groups = (args.head_dim / args.group_size.max(1)).max(1);
+            cmd.set_compute_pipeline_state(&k.qwen4_kv_quantize_q8);
+            cmd.set_kernel_buffer(0, Some(&**arena), 0);
+            cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+            cmd.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: args.n_kv as u64,
+                    height: (groups * args.s) as u64,
+                    depth: 2,
+                },
+                MTLSize {
+                    width: args.group_size as u64,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        }
+        Thunk::Qwen4KvQ8Attend { args, .. } => {
+            unsafe {
+                let p = constants_buf.contents() as *mut u8;
+                std::ptr::write(
+                    p.add(cb_off) as *mut crate::qwen4_prep::Qwen4KvQ8AttendArgs,
+                    *args,
+                );
+            }
+            let total_rows = args.heads * args.seq_q;
+            if crate::qwen4_prep::qwen4_kv_attend_use_split(
+                args.seq_q,
+                args.max_cells,
+                args.head_dim,
+            ) {
+                let tg = if args.head_dim > 256 { 128u64 } else { 256u64 };
+                cmd.set_compute_pipeline_state(&k.qwen4_kv_attend_q8_split);
+                cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+                cmd.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: total_rows as u64,
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: tg,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            } else {
+                cmd.set_compute_pipeline_state(&k.qwen4_kv_attend_q8_warp);
+                cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+                cmd.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: (total_rows as u64).div_ceil(4),
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 128,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
             }
         }
         // ── Inkling-2 decode set ────────────────────────────────────────────

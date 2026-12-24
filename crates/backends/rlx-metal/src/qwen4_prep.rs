@@ -44,6 +44,11 @@ pub const OP_METAL_HC_COMBINE_RMS_NORM_MIX: &str = "rlx.metal.qwen4_hc_combine_r
 pub const OP_QWEN4_CARRIED_CONV1D_RING: &str = "rlx.qwen4_carried_conv1d_ring";
 pub const OP_QWEN4_GDN_LAZY: &str = "rlx.qwen4_gdn_lazy";
 
+/// Upstream custom op names emitted by `rlx-qwen4exp` in GPU-lowered QSA / Int8 KV mode.
+pub const OP_QWEN4_QSA_APPEND_AND_SELECT: &str = "rlx.qwen4_qsa_append_and_select";
+pub const OP_QWEN4_KV_Q8_QUANTIZE: &str = "rlx.qwen4_kv_q8_quantize";
+pub const OP_QWEN4_KV_Q8_ATTEND: &str = "rlx.qwen4_kv_q8_attend";
+
 /// Apple8-safe MSL kernels for Qwen4 GDN + HC fusion.
 pub const QWEN4_KERNELS_MSL: &str = include_str!("qwen4_kernels.msl");
 
@@ -153,6 +158,77 @@ pub struct Qwen4HcCombineMixArgs {
     pub m: u32,
 }
 
+/// Packed argument buffer matching `struct Qwen4QsaAppendAndSelectArgs` in `qwen4_kernels.msl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Qwen4QsaAppendAndSelectArgs {
+    pub idx_pooled_byte_off: u64,
+    pub idx_tail_byte_off: u64,
+    pub q_idx_byte_off: u64,
+    pub k_raw_byte_off: u64,
+    pub k_gain_byte_off: u64,
+    pub cos_b_byte_off: u64,
+    pub sin_b_byte_off: u64,
+    pub ctrl_byte_off: u64,
+    pub out_byte_off: u64,
+    pub s: u32,
+    pub r: u32,
+    pub nh_idx: u32,
+    pub hd_idx: u32,
+    pub rope_half: u32,
+    pub rot_half: u32,
+    pub k_sel: u32,
+    pub max_blocks_past: u32,
+    pub b_new_max: u32,
+    pub sel_stride: u32,
+    pub out_pool_elem_off: u32,
+    pub eps: f32,
+}
+
+/// Packed argument buffer matching `struct Qwen4KvQuantizeQ8Args` in `qwen4_kernels.msl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Qwen4KvQuantizeQ8Args {
+    pub k_cur_byte_off: u64,
+    pub v_cur_byte_off: u64,
+    pub stage_byte_off: u64,
+    pub s: u32,
+    pub n_kv: u32,
+    pub head_dim: u32,
+    pub group_size: u32,
+}
+
+/// Packed argument buffer matching `struct Qwen4KvQ8AttendArgs` in `qwen4_kernels.msl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Qwen4KvQ8AttendArgs {
+    pub q_byte_off: u64,
+    pub past_k_byte_off: u64,
+    pub past_v_byte_off: u64,
+    pub k_aux_byte_off: u64,
+    pub v_aux_byte_off: u64,
+    pub stage_byte_off: u64,
+    pub sel_byte_off: u64,
+    pub ctrl_byte_off: u64,
+    pub out_byte_off: u64,
+    pub heads: u32,
+    pub n_kv: u32,
+    pub seq_q: u32,
+    pub head_dim: u32,
+    pub group_size: u32,
+    pub sel_stride: u32,
+    pub has_qsa: u32,
+    pub is_int8: u32,
+    pub max_cells: u32,
+    pub scale_bits: u32,
+}
+
+/// Select `qwen4_kv_attend_q8_split` over `qwen4_kv_attend_q8_warp` for long-context decode/verify.
+#[inline]
+pub const fn qwen4_kv_attend_use_split(seq_q: u32, max_cells: u32, head_dim: u32) -> bool {
+    max_cells >= 256 && seq_q > 0 && seq_q <= 16 && head_dim > 0 && head_dim <= 512
+}
+
 /// Metal kernel family metadata for Qwen4 GDN + HC offline validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Qwen4MetalKernelKind {
@@ -170,6 +246,12 @@ pub enum Qwen4MetalKernelKind {
     HcMixQ8_0M8MmaSk,
     HcMixQ8_0M16MmaSk,
     HcMixQ8_0M8Reduce,
+    QsaPoolBlocks,
+    QsaScoreBlocks,
+    QsaSelectTopk,
+    KvQuantizeQ8,
+    KvAttendQ8Warp,
+    KvAttendQ8Split,
 }
 
 impl Qwen4MetalKernelKind {
@@ -190,13 +272,22 @@ impl Qwen4MetalKernelKind {
             Self::HcMixQ8_0M8MmaSk => "qwen4_hc_mix_q8_0_m8_mma_sk",
             Self::HcMixQ8_0M16MmaSk => "qwen4_hc_mix_q8_0_m16_mma_sk",
             Self::HcMixQ8_0M8Reduce => "qwen4_hc_mix_q8_0_m8_reduce",
+            Self::QsaPoolBlocks => "qwen4_qsa_pool_blocks",
+            Self::QsaScoreBlocks => "qwen4_qsa_score_blocks",
+            Self::QsaSelectTopk => "qwen4_qsa_select_topk",
+            Self::KvQuantizeQ8 => "qwen4_kv_quantize_q8",
+            Self::KvAttendQ8Warp => "qwen4_kv_attend_q8_warp",
+            Self::KvAttendQ8Split => "qwen4_kv_attend_q8_split",
         }
     }
 
     /// Static threadgroup shared-memory footprint in bytes.
     pub const fn tg_smem_bytes(self) -> usize {
         match self {
-            Self::GatedDeltaNetSg | Self::GdnGatedRmsNorm => 0,
+            Self::GatedDeltaNetSg
+            | Self::GdnGatedRmsNorm
+            | Self::QsaScoreBlocks
+            | Self::KvAttendQ8Warp => 0,
             // 3 * 16 * 128 * 4 + 3 * 16 * 4 = 24,768 bytes
             Self::GdnLazyFused3 | Self::GdnLazyRingFused3 => {
                 3 * QWEN4_GDN_FUSED3_MAX_SEQ * QWEN4_GDN_STATE_SIZE * 4
@@ -221,6 +312,14 @@ impl Qwen4MetalKernelKind {
             // 16 * 136 * 2 + 4 * 8 * 40 * 2 + 4 * 128 * 4 = 8,960 bytes
             Self::HcMixQ8_0M16MmaSk => 16 * 136 * 2 + 4 * 8 * 40 * 2 + 4 * 128 * 4,
             Self::HcMixQ8_0M8Reduce => 0,
+            // 16 * 4 + 256 * 4 = 1,088 bytes
+            Self::QsaPoolBlocks => 16 * 4 + 256 * 4,
+            // 256 * 4 + 256 * 4 + 256 * 4 + 8 = 3,080 bytes
+            Self::QsaSelectTopk => 3 * 256 * 4 + 8,
+            // 2 * 4 = 8 bytes
+            Self::KvQuantizeQ8 => 2 * 4,
+            // (2 * 8 + 8 * 256) * 4 = 8,256 bytes
+            Self::KvAttendQ8Split => (2 * 8 + 8 * 256) * 4,
         }
     }
 
@@ -2654,10 +2753,16 @@ mod tests {
         assert!(size_of::<Qwen4GdnGatedRmsNormArgs>() <= 128);
         assert!(size_of::<Qwen4HcCollapseArgs>() <= 128);
         assert!(size_of::<Qwen4HcCombineMixArgs>() <= 128);
+        assert!(size_of::<Qwen4QsaAppendAndSelectArgs>() <= 256);
+        assert!(size_of::<Qwen4KvQuantizeQ8Args>() <= 256);
+        assert!(size_of::<Qwen4KvQ8AttendArgs>() <= 256);
         assert_eq!(align_of::<Qwen4GdnFused3Args>(), 8);
         assert_eq!(align_of::<Qwen4GdnGatedRmsNormArgs>(), 8);
         assert_eq!(align_of::<Qwen4HcCollapseArgs>(), 8);
         assert_eq!(align_of::<Qwen4HcCombineMixArgs>(), 8);
+        assert_eq!(align_of::<Qwen4QsaAppendAndSelectArgs>(), 8);
+        assert_eq!(align_of::<Qwen4KvQuantizeQ8Args>(), 8);
+        assert_eq!(align_of::<Qwen4KvQ8AttendArgs>(), 8);
 
         assert!(gdn_supports_icb(128, false));
         assert!(!gdn_supports_icb(64, false));

@@ -1485,6 +1485,196 @@ impl MetalExecutable {
         true
     }
 
+    /// Commit `commit` rows of GPU-quantized Int8 K/V + IEEE-F16 scale staging
+    /// outputs into resident `past_k_q` / `past_v_q` / `past_k_scale` / `past_v_scale`
+    /// handles in unified memory (no D2H/H2D bounce).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_kv_q8_batch(
+        &mut self,
+        items: &[(usize, &str, &str, &str, &str)],
+        pos: usize,
+        commit: usize,
+        s: usize,
+        kv_w: usize,
+        scale_b: usize,
+    ) -> bool {
+        if items.is_empty() || commit == 0 || commit > s || kv_w == 0 || scale_b == 0 {
+            return false;
+        }
+        let q_blk = (s * kv_w).div_ceil(16) * 16;
+        let s_blk = (s * scale_b).div_ceil(16) * 16;
+        let stage_need = 2 * q_blk + 2 * s_blk;
+        let copy_q = commit * kv_w;
+        let copy_s = commit * scale_b;
+        let mut copies: Vec<(usize, usize, usize)> = Vec::with_capacity(items.len() * 4);
+        let mut touch_names: Vec<String> = Vec::with_capacity(items.len() * 4);
+        for &(out_idx, kq_name, vq_name, ks_name, vs_name) in items {
+            let Some(&out_id) = self.graph.outputs.get(out_idx) else {
+                return false;
+            };
+            let out_bytes = self.arena.slot_bytes.get(&out_id).copied().unwrap_or(0);
+            if !self.arena.has_buffer(out_id) || out_bytes < stage_need {
+                return false;
+            }
+            let stage_off = self.arena.byte_offset(out_id);
+            for (name, src_off, dst_off, len) in [
+                (kq_name, 0usize, pos * kv_w, copy_q),
+                (vq_name, q_blk, pos * kv_w, copy_q),
+                (ks_name, 2 * q_blk, pos * scale_b, copy_s),
+                (vs_name, 2 * q_blk + s_blk, pos * scale_b, copy_s),
+            ] {
+                let Some(&in_id) = self.input_ids.get(name) else {
+                    return false;
+                };
+                let in_bytes = self.arena.slot_bytes.get(&in_id).copied().unwrap_or(0);
+                if !self.arena.has_buffer(in_id) || dst_off + len > in_bytes {
+                    return false;
+                }
+                copies.push((
+                    self.arena.byte_offset(in_id) + dst_off,
+                    stage_off + src_off,
+                    len,
+                ));
+                touch_names.push(name.to_string());
+            }
+        }
+        let base = self.arena.buffer.contents() as *mut u8;
+        unsafe {
+            for (dst_off, src_off, len) in copies {
+                std::ptr::copy_nonoverlapping(base.add(src_off), base.add(dst_off), len);
+            }
+        }
+        for name in touch_names {
+            self.gpu_handle_resident.insert(name.clone());
+            self.gpu_handles.insert(name, Vec::new());
+        }
+        true
+    }
+
+    /// Commit `commit` tokens of QSA indexer pooled blocks and right-aligned
+    /// unpooled tail keys directly in unified memory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_qsa_batch(
+        &mut self,
+        items: &[(usize, usize, &str, &str)],
+        pos: usize,
+        commit: usize,
+        s: usize,
+        r: usize,
+        hd_idx: usize,
+        sel_stride: usize,
+    ) -> bool {
+        if items.is_empty() || commit == 0 || commit > s || r == 0 || hd_idx == 0 {
+            return false;
+        }
+        let p_past = pos / r;
+        let p_new = (pos + commit) / r;
+        let n_blocks = p_new - p_past;
+        let new_pooled_elem_off = s * sel_stride;
+        let mut block_copies: Vec<(usize, usize, usize)> = Vec::new();
+        let mut tail_ops: Vec<(usize, usize)> = Vec::new();
+        let mut touch_names: Vec<String> = Vec::new();
+        for &(qsa_out_idx, k_raw_out_idx, pooled_name, tail_name) in items {
+            let Some(&qsa_out_id) = self.graph.outputs.get(qsa_out_idx) else {
+                return false;
+            };
+            if !self.arena.has_buffer(qsa_out_id) {
+                return false;
+            }
+            if n_blocks > 0 {
+                let Some(&pooled_id) = self.input_ids.get(pooled_name) else {
+                    return false;
+                };
+                let copy_bytes = n_blocks * hd_idx * 4;
+                let dst_byte = p_past * hd_idx * 4;
+                let src_byte = new_pooled_elem_off * 4;
+                let pooled_bytes = self.arena.slot_bytes.get(&pooled_id).copied().unwrap_or(0);
+                let qsa_out_bytes = self.arena.slot_bytes.get(&qsa_out_id).copied().unwrap_or(0);
+                if !self.arena.has_buffer(pooled_id)
+                    || dst_byte + copy_bytes > pooled_bytes
+                    || src_byte + copy_bytes > qsa_out_bytes
+                {
+                    return false;
+                }
+                block_copies.push((
+                    self.arena.byte_offset(pooled_id) + dst_byte,
+                    self.arena.byte_offset(qsa_out_id) + src_byte,
+                    copy_bytes,
+                ));
+                touch_names.push(pooled_name.to_string());
+            }
+            if r > 1 {
+                let Some(&tail_id) = self.input_ids.get(tail_name) else {
+                    return false;
+                };
+                let Some(&k_raw_id) = self.graph.outputs.get(k_raw_out_idx) else {
+                    return false;
+                };
+                let tail_bytes = self.arena.slot_bytes.get(&tail_id).copied().unwrap_or(0);
+                let k_raw_bytes = self.arena.slot_bytes.get(&k_raw_id).copied().unwrap_or(0);
+                if !self.arena.has_buffer(tail_id)
+                    || !self.arena.has_buffer(k_raw_id)
+                    || tail_bytes < (r - 1) * hd_idx * 4
+                    || k_raw_bytes < commit * hd_idx * 4
+                {
+                    return false;
+                }
+                tail_ops.push((
+                    self.arena.byte_offset(tail_id),
+                    self.arena.byte_offset(k_raw_id),
+                ));
+                touch_names.push(tail_name.to_string());
+            }
+        }
+        let base = self.arena.buffer.contents() as *mut u8;
+        unsafe {
+            for (dst_off, src_off, len) in block_copies {
+                std::ptr::copy_nonoverlapping(base.add(src_off), base.add(dst_off), len);
+            }
+            if !tail_ops.is_empty() {
+                let old_tail_len = pos % r;
+                let new_tail_len = (pos + commit) % r;
+                if new_tail_len > 0 {
+                    let slots = r - 1;
+                    let new_start = slots - new_tail_len;
+                    let old_start = slots - old_tail_len;
+                    let from_old = if commit < new_tail_len {
+                        new_tail_len - commit
+                    } else {
+                        0
+                    };
+                    let from_new = new_tail_len - from_old;
+                    let new_src_off = commit - from_new;
+                    let row_bytes = hd_idx * 4;
+                    for (tail_off, kraw_off) in tail_ops {
+                        let tail_ptr = base.add(tail_off);
+                        let kraw_ptr = base.add(kraw_off);
+                        if from_old > 0 {
+                            let old_keep_off = old_tail_len - from_old;
+                            std::ptr::copy(
+                                tail_ptr.add((old_start + old_keep_off) * row_bytes),
+                                tail_ptr.add(new_start * row_bytes),
+                                from_old * row_bytes,
+                            );
+                        }
+                        if from_new > 0 {
+                            std::ptr::copy_nonoverlapping(
+                                kraw_ptr.add(new_src_off * row_bytes),
+                                tail_ptr.add((new_start + from_old) * row_bytes),
+                                from_new * row_bytes,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for name in touch_names {
+            self.gpu_handle_resident.insert(name.clone());
+            self.gpu_handles.insert(name, Vec::new());
+        }
+        true
+    }
+
     /// Share `other`'s external weight buffer instead of allocating + uploading
     /// our own — one GPU copy of the (large, read-only) packed weights backs
     /// both executables. Only valid when the weight-slot layout matches EXACTLY
