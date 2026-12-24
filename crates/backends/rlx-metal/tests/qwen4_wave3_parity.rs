@@ -8520,3 +8520,580 @@ fn wave35_q5k_wide_and_q6k_bn64_parity() {
         }
     }
 }
+
+#[test]
+fn wave35b_gdn_lazy_ring_fused3_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let f = DType::F32;
+    let (nk, nv, n) = (2usize, 4usize, 128usize);
+    let key_dim = nk * n;
+    let val_dim = nv * n;
+    let conv_dim = 2 * key_dim + val_dim;
+    let seq = 8usize;
+    let conv_slots = 32usize;
+    let ring_slots = 24usize;
+    let ring_stride = 2 * nv * n + nv;
+
+    // 1. Reference graph: stacked checkpoint GdnLazyFused3.
+    let mut g_ref = Graph::new("wave35b_gdn_ckpt_ref");
+    let rx = g_ref.input("x", Shape::new(&[1, seq, conv_dim], f));
+    let rconv_in = g_ref.input("conv_in", Shape::new(&[1, 3, conv_dim], f));
+    let rconv_w = g_ref.param("conv_w", Shape::new(&[conv_dim, 4], f));
+    let ralpha = g_ref.input("alpha", Shape::new(&[seq, nv], f));
+    let rbeta = g_ref.input("beta", Shape::new(&[seq, nv], f));
+    let rssm_a = g_ref.param("ssm_a", Shape::new(&[nv], f));
+    let rdt_bias = g_ref.param("dt_bias", Shape::new(&[nv], f));
+    let rscan = g_ref.input("scan_state", Shape::new(&[1, nv, n, n], f));
+    let rones = g_ref.param("l2_ones", Shape::new(&[n], f));
+    let rzeros = g_ref.param("l2_zeros", Shape::new(&[n], f));
+    let rinv = g_ref.param("gdn.q_l2.inv_sqrt_n", Shape::new(&[1], f));
+
+    let rw2 = g_ref.add_node(
+        Op::Reshape {
+            new_shape: vec![conv_dim as i64, 4],
+        },
+        vec![rconv_w],
+        Shape::new(&[conv_dim, 4], f),
+    );
+    let rpadded = g_ref.add_node(
+        Op::Concat { axis: 1 },
+        vec![rconv_in, rx],
+        Shape::new(&[1, 3 + seq, conv_dim], f),
+    );
+    let mut racc: Option<NodeId> = None;
+    for j in 0..4usize {
+        let tap = g_ref.add_node(
+            Op::Narrow {
+                axis: 1,
+                start: j,
+                len: 1,
+            },
+            vec![rw2],
+            Shape::new(&[conv_dim, 1], f),
+        );
+        let tap3 = g_ref.add_node(
+            Op::Reshape {
+                new_shape: vec![1, 1, conv_dim as i64],
+            },
+            vec![tap],
+            Shape::new(&[1, 1, conv_dim], f),
+        );
+        let sl = g_ref.add_node(
+            Op::Narrow {
+                axis: 1,
+                start: j,
+                len: seq,
+            },
+            vec![rpadded],
+            Shape::new(&[1, seq, conv_dim], f),
+        );
+        let term = g_ref.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![sl, tap3],
+            Shape::new(&[1, seq, conv_dim], f),
+        );
+        racc = Some(match racc {
+            Some(a) => g_ref.add_node(
+                Op::Binary(BinaryOp::Add),
+                vec![a, term],
+                Shape::new(&[1, seq, conv_dim], f),
+            ),
+            None => term,
+        });
+    }
+    let rsilu = g_ref.add_node(
+        Op::Activation(Activation::Silu),
+        vec![racc.unwrap()],
+        Shape::new(&[1, seq, conv_dim], f),
+    );
+    let rq_p = g_ref.add_node(
+        Op::Narrow {
+            axis: 2,
+            start: 0,
+            len: key_dim,
+        },
+        vec![rsilu],
+        Shape::new(&[1, seq, key_dim], f),
+    );
+    let rk_p = g_ref.add_node(
+        Op::Narrow {
+            axis: 2,
+            start: key_dim,
+            len: key_dim,
+        },
+        vec![rsilu],
+        Shape::new(&[1, seq, key_dim], f),
+    );
+    let rv_p = g_ref.add_node(
+        Op::Narrow {
+            axis: 2,
+            start: 2 * key_dim,
+            len: val_dim,
+        },
+        vec![rsilu],
+        Shape::new(&[1, seq, val_dim], f),
+    );
+    let l2 = |g: &mut Graph, inp: NodeId, o: NodeId, z: NodeId, inv_n: NodeId| {
+        let r = g.add_node(
+            Op::Reshape {
+                new_shape: vec![1, seq as i64, nk as i64, n as i64],
+            },
+            vec![inp],
+            Shape::new(&[1, seq, nk, n], f),
+        );
+        let rn = g.add_node(
+            Op::RmsNorm {
+                axis: -1,
+                eps: 1e-6 / n as f32,
+            },
+            vec![r, o, z],
+            Shape::new(&[1, seq, nk, n], f),
+        );
+        g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![rn, inv_n],
+            Shape::new(&[1, seq, nk, n], f),
+        )
+    };
+    let rq_l2 = l2(&mut g_ref, rq_p, rones, rzeros, rinv);
+    let rk_l2 = l2(&mut g_ref, rk_p, rones, rzeros, rinv);
+    let rq_rep = g_ref.add_node(
+        Op::Concat { axis: 2 },
+        vec![rq_l2; nv / nk],
+        Shape::new(&[1, seq, nv, n], f),
+    );
+    let rk_rep = g_ref.add_node(
+        Op::Concat { axis: 2 },
+        vec![rk_l2; nv / nk],
+        Shape::new(&[1, seq, nv, n], f),
+    );
+    let rv4 = g_ref.add_node(
+        Op::Reshape {
+            new_shape: vec![1, seq as i64, nv as i64, n as i64],
+        },
+        vec![rv_p],
+        Shape::new(&[1, seq, nv, n], f),
+    );
+    let rbiased = g_ref.add_node(
+        Op::Binary(BinaryOp::Add),
+        vec![ralpha, rdt_bias],
+        Shape::new(&[seq, nv], f),
+    );
+    let rsp = g_ref.add_node(
+        Op::Activation(Activation::Softplus),
+        vec![rbiased],
+        Shape::new(&[seq, nv], f),
+    );
+    let rg_raw = g_ref.add_node(
+        Op::Binary(BinaryOp::Mul),
+        vec![rssm_a, rsp],
+        Shape::new(&[seq, nv], f),
+    );
+    let rb_raw = g_ref.add_node(
+        Op::Activation(Activation::Sigmoid),
+        vec![rbeta],
+        Shape::new(&[seq, nv], f),
+    );
+    let rg = g_ref.add_node(
+        Op::Reshape {
+            new_shape: vec![1, seq as i64, nv as i64],
+        },
+        vec![rg_raw],
+        Shape::new(&[1, seq, nv], f),
+    );
+    let rb = g_ref.add_node(
+        Op::Reshape {
+            new_shape: vec![1, seq as i64, nv as i64],
+        },
+        vec![rb_raw],
+        Shape::new(&[1, seq, nv], f),
+    );
+    let out_elems = seq * nv * n;
+    let ckpt_elems = out_elems * n;
+    let rpacked = g_ref.add_node(
+        Op::GatedDeltaNet {
+            state_size: n,
+            carry_state: true,
+            gate_per_channel: false,
+        },
+        vec![rq_rep, rk_rep, rv4, rg, rb, rscan],
+        Shape::new(&[out_elems + ckpt_elems], f),
+    );
+    g_ref.set_outputs(vec![rpacked, rpadded]);
+
+    // 2. Test graph: deferred lazy ring GdnLazyRingFused3.
+    let mut g_ring = Graph::new("wave35b_gdn_lazy_ring");
+    let lx = g_ring.input("x", Shape::new(&[1, seq, conv_dim], f));
+    let lconv_ring = g_ring.input("conv_in", Shape::new(&[1, conv_slots, conv_dim], f));
+    let lconv_w = g_ring.param("conv_w", Shape::new(&[conv_dim, 4], f));
+    let lalpha = g_ring.input("alpha", Shape::new(&[seq, nv], f));
+    let lbeta = g_ring.input("beta", Shape::new(&[seq, nv], f));
+    let lssm_a = g_ring.param("ssm_a", Shape::new(&[nv], f));
+    let ldt_bias = g_ring.param("dt_bias", Shape::new(&[nv], f));
+    let lscan = g_ring.input("scan_state", Shape::new(&[1, nv, n, n], f));
+    let lring = g_ring.input("gdn_ring", Shape::new(&[ring_slots, ring_stride], f));
+    let lctrl = g_ring.input("gdn_ring_ctrl", Shape::new(&[5], f));
+    let lones = g_ring.param("l2_ones", Shape::new(&[n], f));
+    let lzeros = g_ring.param("l2_zeros", Shape::new(&[n], f));
+    let linv = g_ring.param("gdn.q_l2.inv_sqrt_n", Shape::new(&[1], f));
+
+    let mut conv_attrs = Vec::with_capacity(24);
+    conv_attrs.extend_from_slice(&(seq as u32).to_le_bytes());
+    conv_attrs.extend_from_slice(&(conv_dim as u32).to_le_bytes());
+    conv_attrs.extend_from_slice(&4u32.to_le_bytes());
+    conv_attrs.extend_from_slice(&1u32.to_le_bytes());
+    conv_attrs.extend_from_slice(&0u32.to_le_bytes()); // apply_silu = false
+    conv_attrs.extend_from_slice(&(conv_slots as u32).to_le_bytes());
+    let lconv = g_ring.add_node(
+        Op::Custom {
+            name: rlx_metal::qwen4_prep::OP_QWEN4_CARRIED_CONV1D_RING.to_string(),
+            num_inputs: 4,
+            attrs: conv_attrs,
+        },
+        vec![lx, lconv_ring, lconv_w, lctrl],
+        Shape::new(&[1, seq, conv_dim], f),
+    );
+    let lsilu = g_ring.add_node(
+        Op::Activation(Activation::Silu),
+        vec![lconv],
+        Shape::new(&[1, seq, conv_dim], f),
+    );
+    let lq_p = g_ring.add_node(
+        Op::Narrow {
+            axis: 2,
+            start: 0,
+            len: key_dim,
+        },
+        vec![lsilu],
+        Shape::new(&[1, seq, key_dim], f),
+    );
+    let lk_p = g_ring.add_node(
+        Op::Narrow {
+            axis: 2,
+            start: key_dim,
+            len: key_dim,
+        },
+        vec![lsilu],
+        Shape::new(&[1, seq, key_dim], f),
+    );
+    let lv_p = g_ring.add_node(
+        Op::Narrow {
+            axis: 2,
+            start: 2 * key_dim,
+            len: val_dim,
+        },
+        vec![lsilu],
+        Shape::new(&[1, seq, val_dim], f),
+    );
+    let lq_l2 = l2(&mut g_ring, lq_p, lones, lzeros, linv);
+    let lk_l2 = l2(&mut g_ring, lk_p, lones, lzeros, linv);
+    let lq_rep = g_ring.add_node(
+        Op::Concat { axis: 2 },
+        vec![lq_l2; nv / nk],
+        Shape::new(&[1, seq, nv, n], f),
+    );
+    let lk_rep = g_ring.add_node(
+        Op::Concat { axis: 2 },
+        vec![lk_l2; nv / nk],
+        Shape::new(&[1, seq, nv, n], f),
+    );
+    let lv4 = g_ring.add_node(
+        Op::Reshape {
+            new_shape: vec![1, seq as i64, nv as i64, n as i64],
+        },
+        vec![lv_p],
+        Shape::new(&[1, seq, nv, n], f),
+    );
+    let lbiased = g_ring.add_node(
+        Op::Binary(BinaryOp::Add),
+        vec![lalpha, ldt_bias],
+        Shape::new(&[seq, nv], f),
+    );
+    let lsp = g_ring.add_node(
+        Op::Activation(Activation::Softplus),
+        vec![lbiased],
+        Shape::new(&[seq, nv], f),
+    );
+    let lg_raw = g_ring.add_node(
+        Op::Binary(BinaryOp::Mul),
+        vec![lssm_a, lsp],
+        Shape::new(&[seq, nv], f),
+    );
+    let lb_raw = g_ring.add_node(
+        Op::Activation(Activation::Sigmoid),
+        vec![lbeta],
+        Shape::new(&[seq, nv], f),
+    );
+    let lg = g_ring.add_node(
+        Op::Reshape {
+            new_shape: vec![1, seq as i64, nv as i64],
+        },
+        vec![lg_raw],
+        Shape::new(&[1, seq, nv], f),
+    );
+    let lb = g_ring.add_node(
+        Op::Reshape {
+            new_shape: vec![1, seq as i64, nv as i64],
+        },
+        vec![lb_raw],
+        Shape::new(&[1, seq, nv], f),
+    );
+    let mut lazy_attrs = Vec::with_capacity(12);
+    lazy_attrs.extend_from_slice(&(n as u32).to_le_bytes());
+    lazy_attrs.extend_from_slice(&0u32.to_le_bytes());
+    lazy_attrs.extend_from_slice(&(ring_slots as u32).to_le_bytes());
+    let ly = g_ring.add_node(
+        Op::Custom {
+            name: rlx_metal::qwen4_prep::OP_QWEN4_GDN_LAZY.to_string(),
+            num_inputs: 8,
+            attrs: lazy_attrs,
+        },
+        vec![lq_rep, lk_rep, lv4, lg, lb, lscan, lring, lctrl],
+        Shape::new(&[1, seq, nv, n], f),
+    );
+    g_ring.set_outputs(vec![ly]);
+
+    let matches = rlx_metal::qwen4_prep::pure_ir_match(&g_ring);
+    assert_eq!(matches.gdn_lazy_ring_fused3.len(), 1);
+    assert!(rlx_metal::qwen4_prep::graph_has_icb_native_gdn(
+        &rlx_metal::qwen4_prep::lower_qwen4_pure_ir(g_ring.clone())
+    ));
+
+    let cw_v: Vec<f32> = (0..conv_dim * 4)
+        .map(|i| (((i * 5 + 2) % 29) as f32 - 14.0) * 0.04)
+        .collect();
+    let ssm_a_v: Vec<f32> = (0..nv).map(|i| -0.08 * (i as f32 + 1.0)).collect();
+    let dt_b_v: Vec<f32> = (0..nv).map(|i| 0.1 * (i as f32 - 1.5)).collect();
+    let ones_v = vec![1.0f32; n];
+    let zeros_v = vec![0.0f32; n];
+    let inv_v = vec![1.0f32 / (n as f32).sqrt()];
+    let init_conv: Vec<f32> = (0..3 * conv_dim)
+        .map(|i| (((i * 11 + 1) % 37) as f32 - 18.0) * 0.03)
+        .collect();
+    let init_scan: Vec<f32> = (0..nv * n * n)
+        .map(|i| (((i * 3 + 1) % 53) as f32 - 26.0) * 0.004)
+        .collect();
+
+    let commits = [8usize, 3, 5, 1, 7, 8];
+    for icb_flag in ["0", "1"] {
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+        let mut c_ref = Session::new(Device::Metal).compile(g_ref.clone());
+        c_ref.set_param("conv_w", &cw_v);
+        c_ref.set_param("ssm_a", &ssm_a_v);
+        c_ref.set_param("dt_bias", &dt_b_v);
+        c_ref.set_param("l2_ones", &ones_v);
+        c_ref.set_param("l2_zeros", &zeros_v);
+        c_ref.set_param("gdn.q_l2.inv_sqrt_n", &inv_v);
+
+        let mut c_ring = Session::new(Device::Metal).compile(g_ring.clone());
+        c_ring.set_param("conv_w", &cw_v);
+        c_ring.set_param("ssm_a", &ssm_a_v);
+        c_ring.set_param("dt_bias", &dt_b_v);
+        c_ring.set_param("l2_ones", &ones_v);
+        c_ring.set_param("l2_zeros", &zeros_v);
+        c_ring.set_param("gdn.q_l2.inv_sqrt_n", &inv_v);
+
+        let mut conv_ring_init = vec![0.0f32; conv_slots * conv_dim];
+        conv_ring_init[..init_conv.len()].copy_from_slice(&init_conv);
+        assert!(c_ring.bind_gpu_handle("conv_in", &conv_ring_init));
+        assert!(c_ring.bind_gpu_handle("scan_state", &init_scan));
+        assert!(c_ring.bind_gpu_handle("gdn_ring", &vec![0.0f32; ring_slots * ring_stride]));
+
+        let mut ref_conv = init_conv.clone();
+        let mut ref_scan = init_scan.clone();
+        let mut state_base = 0usize;
+        let mut unflushed = 0usize;
+        let mut conv_write = 3usize;
+        let flush_at = ring_slots.saturating_sub(seq * 2).max(1);
+
+        for (step, &commit) in commits.iter().enumerate() {
+            let x_v: Vec<f32> = (0..seq * conv_dim)
+                .map(|i| (((i * 7 + step * 13 + 3) % 41) as f32 - 20.0) * 0.03)
+                .collect();
+            let a_v: Vec<f32> = (0..seq * nv)
+                .map(|i| (((i * 13 + step * 5 + 7) % 31) as f32 - 15.0) * 0.05)
+                .collect();
+            let b_v: Vec<f32> = (0..seq * nv)
+                .map(|i| (((i * 17 + step * 3 + 9) % 23) as f32 - 11.0) * 0.06)
+                .collect();
+
+            let ref_outs = c_ref.run(&[
+                ("x", &x_v),
+                ("conv_in", &ref_conv),
+                ("alpha", &a_v),
+                ("beta", &b_v),
+                ("scan_state", &ref_scan),
+            ]);
+            let ref_y = &ref_outs[0][..out_elems];
+            let ref_ckpts = &ref_outs[0][out_elems..];
+            let ref_padded = &ref_outs[1];
+
+            let replay_start = state_base;
+            let replay_count = unflushed;
+            let write_start = (state_base + unflushed) % ring_slots;
+            let flush = usize::from(unflushed >= flush_at);
+            let ctrl = [
+                replay_start as f32,
+                replay_count as f32,
+                write_start as f32,
+                flush as f32,
+                conv_write as f32,
+            ];
+            let ring_outs = c_ring.run(&[
+                ("x", &x_v),
+                ("alpha", &a_v),
+                ("beta", &b_v),
+                ("gdn_ring_ctrl", &ctrl),
+            ]);
+            let max_abs = ref_y
+                .iter()
+                .zip(&ring_outs[0])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "wave35b_gdn_lazy_ring step={step} commit={commit} flush={flush} icb={icb_flag}: max_abs={max_abs:.6e}"
+            );
+            assert!(
+                max_abs <= 1e-4,
+                "wave35b_gdn_lazy_ring step={step} flush={flush} icb={icb_flag}: {max_abs} > 1e-4"
+            );
+
+            if flush != 0 {
+                state_base = write_start;
+                unflushed = 0;
+            }
+            unflushed += commit;
+            conv_write = (conv_write + commit) % conv_slots;
+
+            let scan_len = nv * n * n;
+            let ck_start = (commit - 1) * scan_len;
+            ref_scan.copy_from_slice(&ref_ckpts[ck_start..ck_start + scan_len]);
+            let conv_start = commit * conv_dim;
+            ref_conv.copy_from_slice(&ref_padded[conv_start..conv_start + 3 * conv_dim]);
+        }
+    }
+}
+
+#[test]
+fn wave35b_q8_0_gate_up_swiglu_m8_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _f16 = rlx_ir::env::scoped("RLX_METAL_F16_MMA", "1");
+    let f = DType::F32;
+    let (m, k, n) = (8usize, 2048usize, 512usize);
+
+    let w_gate_row: Vec<f32> = (0..n * k)
+        .map(|i| (((i * 31 + 7) % 241) as f32 - 120.0) * 0.004)
+        .collect();
+    let w_up_row: Vec<f32> = (0..n * k)
+        .map(|i| (((i * 19 + 11) % 233) as f32 - 116.0) * 0.004)
+        .collect();
+    let w_other_row: Vec<f32> = (0..64 * k)
+        .map(|i| (((i * 13 + 3) % 199) as f32 - 99.0) * 0.004)
+        .collect();
+    let x_v: Vec<f32> = (0..m * k)
+        .map(|i| (((i * 17 + 5) % 193) as f32 - 96.0) * 0.008)
+        .collect();
+
+    let pg = rlx_gguf::quantize(&w_gate_row, rlx_gguf::GgmlType::Q8_0).expect("q8_0 gate");
+    let pu = rlx_gguf::quantize(&w_up_row, rlx_gguf::GgmlType::Q8_0).expect("q8_0 up");
+    let po = rlx_gguf::quantize(&w_other_row, rlx_gguf::GgmlType::Q8_0).expect("q8_0 other");
+
+    // Mirror moe.rs ordering: gate_shexp + up_shexp BEFORE an intervening matmul, then Silu*Mul AFTER it.
+    let mut g = Graph::new("wave35b_q8_gate_up_swiglu_m8");
+    let x_in = g.input("x", Shape::new(&[m, k], f));
+    let wg = g.param("wg", Shape::new(&[pg.len()], DType::U8));
+    let wu = g.param("wu", Shape::new(&[pu.len()], DType::U8));
+    let wo = g.param("wo", Shape::new(&[po.len()], DType::U8));
+
+    let g_lin = g.add_node(
+        Op::DequantMatMul {
+            scheme: QuantScheme::GgufQ8_0,
+        },
+        vec![x_in, wg],
+        Shape::new(&[m, n], f),
+    );
+    let u_lin = g.add_node(
+        Op::DequantMatMul {
+            scheme: QuantScheme::GgufQ8_0,
+        },
+        vec![x_in, wu],
+        Shape::new(&[m, n], f),
+    );
+    let router_logits = g.add_node(
+        Op::DequantMatMul {
+            scheme: QuantScheme::GgufQ8_0,
+        },
+        vec![x_in, wo],
+        Shape::new(&[m, 64], f),
+    );
+    let g_silu = g.add_node(
+        Op::Activation(Activation::Silu),
+        vec![g_lin],
+        Shape::new(&[m, n], f),
+    );
+    let sh_mul = g.add_node(
+        Op::Binary(BinaryOp::Mul),
+        vec![g_silu, u_lin],
+        Shape::new(&[m, n], f),
+    );
+    g.set_outputs(vec![sh_mul, router_logits]);
+
+    // Verify fusion actually fired on the Metal thunk schedule.
+    let exe = rlx_metal::backend::MetalExecutable::compile(g.clone());
+    assert!(
+        exe.thunk_names().contains(&"q8_0_gate_up_swiglu_m8"),
+        "expected Q8_0GateUpSwiGluM8 fusion across intervening op; got {:?}",
+        exe.thunk_names()
+    );
+
+    let ref_out = {
+        let _off = rlx_ir::env::scoped("RLX_Q8_GATE_UP_FUSE", "0");
+        let mut c_unfused = Session::new(Device::Metal).compile(g.clone());
+        c_unfused.set_param_typed("wg", &pg, DType::U8);
+        c_unfused.set_param_typed("wu", &pu, DType::U8);
+        c_unfused.set_param_typed("wo", &po, DType::U8);
+        c_unfused.run(&[("x", &x_v)])
+    };
+
+    for icb_flag in ["0", "1"] {
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+        let mut c_fused = Session::new(Device::Metal).compile(g.clone());
+        c_fused.set_param_typed("wg", &pg, DType::U8);
+        c_fused.set_param_typed("wu", &pu, DType::U8);
+        c_fused.set_param_typed("wo", &po, DType::U8);
+        let out = c_fused.run(&[("x", &x_v)]);
+        let max_sh = ref_out[0]
+            .iter()
+            .zip(&out[0])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_r = ref_out[1]
+            .iter()
+            .zip(&out[1])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "wave35b_q8_gate_up_swiglu_m8 icb={icb_flag}: max_sh={max_sh:.6e} max_router={max_r:.6e}"
+        );
+        assert!(max_sh <= 1e-4, "icb={icb_flag}: max_sh={max_sh} > 1e-4");
+        assert_eq!(max_r, 0.0);
+    }
+}

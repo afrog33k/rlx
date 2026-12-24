@@ -25,19 +25,24 @@ pub const QWEN4_GDN_FUSED3_MAX_SEQ: usize = 16;
 /// GatedDeltaNet recurrent state size supported by `gated_delta_net_sg` / `GdnLazyFused3`.
 pub const QWEN4_GDN_STATE_SIZE: usize = 128;
 /// Maximum `m` rows supported by `qwen4_hc_collapse_*`.
-pub const QWEN4_HC_COLLAPSE_MAX_M: usize = 8;
+pub const QWEN4_HC_COLLAPSE_MAX_M: usize = 16;
 /// Maximum `m` rows supported by tiled prefill `qwen4_hc_collapse_prefill_*`.
 pub const QWEN4_HC_COLLAPSE_PREFILL_MAX_M: usize = 4096;
 /// Maximum `m` rows supported by `qwen4_hc_combine_rms_norm_mix`.
-pub const QWEN4_HC_COMBINE_MAX_M: usize = 8;
+pub const QWEN4_HC_COMBINE_MAX_M: usize = 16;
 /// Fixed inner width `hc * lowrank` supported by `qwen4_hc_collapse_*`.
 pub const QWEN4_HC_COLLAPSE_K: usize = 256;
 
 /// Custom op names emitted by [`lower_qwen4_pure_ir`].
 pub const OP_METAL_GDN_LAZY_FUSED3: &str = "rlx.metal.qwen4_gdn_lazy_fused3";
+pub const OP_METAL_GDN_LAZY_RING_FUSED3: &str = "rlx.metal.qwen4_gdn_lazy_ring_fused3";
 pub const OP_METAL_GDN_GATED_RMS_NORM: &str = "rlx.metal.qwen4_gdn_gated_rms_norm";
 pub const OP_METAL_HC_COLLAPSE: &str = "rlx.metal.qwen4_hc_collapse";
 pub const OP_METAL_HC_COMBINE_RMS_NORM_MIX: &str = "rlx.metal.qwen4_hc_combine_rms_norm_mix";
+
+/// Upstream custom op names emitted by `rlx-qwen4exp` in lazy-ring mode.
+pub const OP_QWEN4_CARRIED_CONV1D_RING: &str = "rlx.qwen4_carried_conv1d_ring";
+pub const OP_QWEN4_GDN_LAZY: &str = "rlx.qwen4_gdn_lazy";
 
 /// Apple8-safe MSL kernels for Qwen4 GDN + HC fusion.
 pub const QWEN4_KERNELS_MSL: &str = include_str!("qwen4_kernels.msl");
@@ -67,6 +72,32 @@ pub struct Qwen4GdnFused3Args {
     pub has_pad: u32,
     pub eps: f32,
     pub save_checkpoints: u32,
+    pub _pad: u32,
+}
+
+/// Packed argument buffer matching `struct Qwen4GdnLazyRingFused3Args` in `qwen4_kernels.msl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Qwen4GdnLazyRingFused3Args {
+    pub x_off: u64,
+    pub conv_ring_off: u64,
+    pub conv_w_off: u64,
+    pub ctrl_off: u64,
+    pub alpha_off: u64,
+    pub beta_off: u64,
+    pub ssm_a_off: u64,
+    pub dt_bias_off: u64,
+    pub pad_off: u64,
+    pub state_off: u64,
+    pub ring_off: u64,
+    pub dst_off: u64,
+    pub seq: u32,
+    pub nk: u32,
+    pub nv: u32,
+    pub conv_ring_slots: u32,
+    pub ring_slots: u32,
+    pub has_pad: u32,
+    pub eps: f32,
     pub _pad: u32,
 }
 
@@ -127,12 +158,18 @@ pub struct Qwen4HcCombineMixArgs {
 pub enum Qwen4MetalKernelKind {
     GatedDeltaNetSg,
     GdnLazyFused3,
+    GdnLazyRingFused3,
     GdnGatedRmsNorm,
     HcCollapseQ8_0,
+    HcCollapseQ8_0Mma,
+    HcCollapseQ8_0MmaM16,
     HcCollapseQ6K,
     HcCombineRmsNormMixQ8_0,
     HcCombineRmsNormM8,
     HcMixQ8_0M8,
+    HcMixQ8_0M8MmaSk,
+    HcMixQ8_0M16MmaSk,
+    HcMixQ8_0M8Reduce,
 }
 
 impl Qwen4MetalKernelKind {
@@ -141,12 +178,18 @@ impl Qwen4MetalKernelKind {
         match self {
             Self::GatedDeltaNetSg => "gated_delta_net_sg",
             Self::GdnLazyFused3 => "qwen4_gdn_lazy_fused3",
+            Self::GdnLazyRingFused3 => "qwen4_gdn_lazy_ring_fused3",
             Self::GdnGatedRmsNorm => "qwen4_gdn_gated_rms_norm",
             Self::HcCollapseQ8_0 => "qwen4_hc_collapse_q8_0",
+            Self::HcCollapseQ8_0Mma => "qwen4_hc_collapse_q8_0_mma",
+            Self::HcCollapseQ8_0MmaM16 => "qwen4_hc_collapse_q8_0_mma_m16",
             Self::HcCollapseQ6K => "qwen4_hc_collapse_q6_k",
             Self::HcCombineRmsNormMixQ8_0 => "qwen4_hc_combine_rms_norm_mix_q8_0",
             Self::HcCombineRmsNormM8 => "qwen4_hc_combine_rms_norm_m8",
             Self::HcMixQ8_0M8 => "qwen4_hc_mix_q8_0_m8",
+            Self::HcMixQ8_0M8MmaSk => "qwen4_hc_mix_q8_0_m8_mma_sk",
+            Self::HcMixQ8_0M16MmaSk => "qwen4_hc_mix_q8_0_m16_mma_sk",
+            Self::HcMixQ8_0M8Reduce => "qwen4_hc_mix_q8_0_m8_reduce",
         }
     }
 
@@ -155,20 +198,29 @@ impl Qwen4MetalKernelKind {
         match self {
             Self::GatedDeltaNetSg | Self::GdnGatedRmsNorm => 0,
             // 3 * 16 * 128 * 4 + 3 * 16 * 4 = 24,768 bytes
-            Self::GdnLazyFused3 => {
+            Self::GdnLazyFused3 | Self::GdnLazyRingFused3 => {
                 3 * QWEN4_GDN_FUSED3_MAX_SEQ * QWEN4_GDN_STATE_SIZE * 4
                     + 3 * QWEN4_GDN_FUSED3_MAX_SEQ * 4
             }
-            // 8 * 256 * 4 = 8,192 bytes
+            // 16 * 256 * 4 = 16,384 bytes
             Self::HcCollapseQ8_0 | Self::HcCollapseQ6K => {
                 QWEN4_HC_COLLAPSE_MAX_M * QWEN4_HC_COLLAPSE_K * 4
             }
+            // 8*264*2 + 4*16*40*2 + 4*64*4 = 10,368 bytes
+            Self::HcCollapseQ8_0Mma => 8 * 264 * 2 + 4 * 16 * 40 * 2 + 4 * 64 * 4,
+            // 16*256*2 + 4*8*40*2 + 4*128*4 = 12,800 bytes
+            Self::HcCollapseQ8_0MmaM16 => 16 * 256 * 2 + 4 * 8 * 40 * 2 + 4 * 128 * 4,
             // 8,192 * 2 = 16,384 bytes
             Self::HcCombineRmsNormMixQ8_0 => 4 * 2048 * 2,
             // 16 floats = 64 bytes
             Self::HcCombineRmsNormM8 => 16 * 4,
-            // 4 * 8 floats = 128 bytes
+            // 4 * 16 floats = 256 bytes
             Self::HcMixQ8_0M8 => 4 * QWEN4_HC_COMBINE_MAX_M * 4,
+            // 4 * 8 * 40 * 2 + 4 * 8 * 40 * 2 + 4 * 64 * 4 = 6,144 bytes
+            Self::HcMixQ8_0M8MmaSk => 4 * 8 * 40 * 2 + 4 * 8 * 40 * 2 + 4 * 64 * 4,
+            // 16 * 136 * 2 + 4 * 8 * 40 * 2 + 4 * 128 * 4 = 8,960 bytes
+            Self::HcMixQ8_0M16MmaSk => 16 * 136 * 2 + 4 * 8 * 40 * 2 + 4 * 128 * 4,
+            Self::HcMixQ8_0M8Reduce => 0,
         }
     }
 
@@ -192,7 +244,11 @@ pub fn gdn_supports_icb(state_size: usize, is_f16: bool) -> bool {
 /// `Op::GatedDeltaNet`) that run cleanly on the unified ICB/thunk schedule without MPSGraph splits.
 pub fn graph_has_icb_native_gdn(graph: &Graph) -> bool {
     graph.nodes().iter().any(|node| match &node.op {
-        Op::Custom { name, .. } if name == OP_METAL_GDN_LAZY_FUSED3 => true,
+        Op::Custom { name, .. }
+            if name == OP_METAL_GDN_LAZY_FUSED3 || name == OP_METAL_GDN_LAZY_RING_FUSED3 =>
+        {
+            true
+        }
         Op::GatedDeltaNet {
             state_size,
             gate_per_channel,
@@ -222,6 +278,49 @@ pub struct GdnLazyFused3Spec {
     pub has_pad: bool,
     pub eps: f32,
     pub save_checkpoints: bool,
+}
+
+/// Metadata decoded from `OP_METAL_GDN_LAZY_RING_FUSED3` attributes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GdnLazyRingFused3Spec {
+    pub seq: usize,
+    pub nk: usize,
+    pub nv: usize,
+    pub conv_ring_slots: usize,
+    pub ring_slots: usize,
+    pub has_pad: bool,
+    pub eps: f32,
+}
+
+impl GdnLazyRingFused3Spec {
+    pub fn to_attrs(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(28);
+        out.extend_from_slice(&(self.seq as u32).to_le_bytes());
+        out.extend_from_slice(&(self.nk as u32).to_le_bytes());
+        out.extend_from_slice(&(self.nv as u32).to_le_bytes());
+        out.extend_from_slice(&(self.conv_ring_slots as u32).to_le_bytes());
+        out.extend_from_slice(&(self.ring_slots as u32).to_le_bytes());
+        out.extend_from_slice(&u32::from(self.has_pad).to_le_bytes());
+        out.extend_from_slice(&self.eps.to_le_bytes());
+        out
+    }
+
+    pub fn from_attrs(attrs: &[u8]) -> Option<Self> {
+        if attrs.len() != 28 {
+            return None;
+        }
+        let u = |off: usize| u32::from_le_bytes(attrs[off..off + 4].try_into().unwrap());
+        let f = |off: usize| f32::from_le_bytes(attrs[off..off + 4].try_into().unwrap());
+        Some(Self {
+            seq: u(0) as usize,
+            nk: u(4) as usize,
+            nv: u(8) as usize,
+            conv_ring_slots: u(12) as usize,
+            ring_slots: u(16) as usize,
+            has_pad: u(20) != 0,
+            eps: f(24),
+        })
+    }
 }
 
 impl GdnLazyFused3Spec {
@@ -394,6 +493,25 @@ pub struct GdnLazyFused3Match {
     pub internal_nodes: Vec<NodeId>,
 }
 
+/// Matched pure-IR `GdnLazyRingFused3` subgraph.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GdnLazyRingFused3Match {
+    pub gdn_node: NodeId,
+    pub x: NodeId,
+    pub conv_ring: NodeId,
+    pub conv_w: NodeId,
+    pub ctrl: NodeId,
+    pub alpha: NodeId,
+    pub beta_pre: NodeId,
+    pub ssm_a: NodeId,
+    pub dt_bias: NodeId,
+    pub scan_state: NodeId,
+    pub gdn_ring: NodeId,
+    pub pad_mask: Option<NodeId>,
+    pub spec: GdnLazyRingFused3Spec,
+    pub internal_nodes: Vec<NodeId>,
+}
+
 /// Matched pure-IR `GdnGatedRmsNorm` subgraph.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GdnGatedRmsNormMatch {
@@ -436,6 +554,7 @@ pub struct HcCombineRmsNormMixMatch {
 #[derive(Clone, Debug, Default)]
 pub struct Qwen4PureIrMatches {
     pub gdn_lazy_fused3: Vec<GdnLazyFused3Match>,
+    pub gdn_lazy_ring_fused3: Vec<GdnLazyRingFused3Match>,
     pub gdn_gated_rms_norm: Vec<GdnGatedRmsNormMatch>,
     pub hc_collapse: Vec<HcCollapseMatch>,
     pub hc_combine_rms_norm_mix: Vec<HcCombineRmsNormMixMatch>,
@@ -742,6 +861,103 @@ fn match_gdn_beta(
     Some((graph.node(cur).inputs[0], pad_mask))
 }
 
+struct GdnPreConvBranch {
+    alpha: NodeId,
+    beta_pre: NodeId,
+    ssm_a: NodeId,
+    dt_bias: NodeId,
+    pad_mask: Option<NodeId>,
+    conv_raw: NodeId,
+    eps: f32,
+    nk: usize,
+    conv_dim: usize,
+}
+
+fn match_gdn_pre_conv_branch(
+    graph: &Graph,
+    q_in: NodeId,
+    k_in: NodeId,
+    v_in: NodeId,
+    g_in: NodeId,
+    beta_in: NodeId,
+    nv: usize,
+    internal: &mut Vec<NodeId>,
+) -> Option<GdnPreConvBranch> {
+    let (alpha, ssm_a, dt_bias, pad_g) = match_gdn_gate_alpha(graph, g_in, internal)?;
+    let (beta_pre, pad_b) = match_gdn_beta(graph, beta_in, internal)?;
+    if pad_g != pad_b {
+        return None;
+    }
+
+    // V branch: `Reshape(Narrow(Silu(conv), 2, 2*key_dim, value_dim))`
+    let v_narrow_id = strip_reshapes(graph, v_in, internal);
+    let Op::Narrow {
+        axis: 2,
+        start: v_start,
+        len: v_len,
+    } = &graph.node(v_narrow_id).op
+    else {
+        return None;
+    };
+    let value_dim = nv * QWEN4_GDN_STATE_SIZE;
+    if *v_len != value_dim || *v_start == 0 || !v_start.is_multiple_of(2 * QWEN4_GDN_STATE_SIZE) {
+        return None;
+    }
+    let key_dim = *v_start / 2;
+    let nk = key_dim / QWEN4_GDN_STATE_SIZE;
+    if nk == 0 || !nv.is_multiple_of(nk) {
+        return None;
+    }
+    internal.push(v_narrow_id);
+    let silu_v = graph.node(v_narrow_id).inputs[0];
+
+    let (q_narrow_id, eps_q) = match_l2_norm_and_tile(graph, q_in, nk, nv, internal)?;
+    let (k_narrow_id, _eps_k) = match_l2_norm_and_tile(graph, k_in, nk, nv, internal)?;
+
+    let Op::Narrow {
+        axis: 2,
+        start: 0,
+        len: q_len,
+    } = &graph.node(q_narrow_id).op
+    else {
+        return None;
+    };
+    let Op::Narrow {
+        axis: 2,
+        start: k_start,
+        len: k_len,
+    } = &graph.node(k_narrow_id).op
+    else {
+        return None;
+    };
+    if *q_len != key_dim || *k_start != key_dim || *k_len != key_dim {
+        return None;
+    }
+    let silu_q = graph.node(q_narrow_id).inputs[0];
+    let silu_k = graph.node(k_narrow_id).inputs[0];
+    if silu_q != silu_v || silu_k != silu_v {
+        return None;
+    }
+    let Op::Activation(Activation::Silu) = &graph.node(silu_v).op else {
+        return None;
+    };
+    internal.push(q_narrow_id);
+    internal.push(k_narrow_id);
+    internal.push(silu_v);
+
+    Some(GdnPreConvBranch {
+        alpha,
+        beta_pre,
+        ssm_a,
+        dt_bias,
+        pad_mask: pad_g,
+        conv_raw: graph.node(silu_v).inputs[0],
+        eps: eps_q,
+        nk,
+        conv_dim: 2 * key_dim + value_dim,
+    })
+}
+
 /// Match pure-IR Qwen4 GDN chains (`Conv1d` + `SiLU` + `L2Norm` + `Prep` + `GatedDeltaNet`).
 pub fn pure_ir_match_gdn_lazy_fused3(graph: &Graph) -> Vec<GdnLazyFused3Match> {
     let mut matches = Vec::new();
@@ -800,83 +1016,30 @@ pub fn pure_ir_match_gdn_lazy_fused3(graph: &Graph) -> Vec<GdnLazyFused3Match> {
         };
 
         let mut internal = Vec::new();
-        let Some((alpha, ssm_a, dt_bias, pad_g)) = match_gdn_gate_alpha(graph, g_in, &mut internal)
-        else {
+        let Some(pre) = match_gdn_pre_conv_branch(
+            graph,
+            q_in,
+            k_in,
+            v_in,
+            g_in,
+            beta_in,
+            nv,
+            &mut internal,
+        ) else {
             continue;
         };
-        let Some((beta_pre, pad_b)) = match_gdn_beta(graph, beta_in, &mut internal) else {
-            continue;
-        };
-        if pad_g != pad_b {
-            continue;
-        }
-
-        // V branch: `Reshape(Narrow(Silu(conv), 2, 2*key_dim, value_dim))`
-        let v_narrow_id = strip_reshapes(graph, v_in, &mut internal);
-        let Op::Narrow {
-            axis: 2,
-            start: v_start,
-            len: v_len,
-        } = &graph.node(v_narrow_id).op
-        else {
-            continue;
-        };
-        let value_dim = nv * QWEN4_GDN_STATE_SIZE;
-        if *v_len != value_dim || *v_start == 0 || !v_start.is_multiple_of(2 * QWEN4_GDN_STATE_SIZE)
-        {
-            continue;
-        }
-        let key_dim = *v_start / 2;
-        let nk = key_dim / QWEN4_GDN_STATE_SIZE;
-        if nk == 0 || !nv.is_multiple_of(nk) {
-            continue;
-        }
-        internal.push(v_narrow_id);
-        let silu_v = graph.node(v_narrow_id).inputs[0];
-
-        let Some((q_narrow_id, eps_q)) = match_l2_norm_and_tile(graph, q_in, nk, nv, &mut internal)
-        else {
-            continue;
-        };
-        let Some((k_narrow_id, _eps_k)) =
-            match_l2_norm_and_tile(graph, k_in, nk, nv, &mut internal)
-        else {
-            continue;
-        };
-
-        let Op::Narrow {
-            axis: 2,
-            start: 0,
-            len: q_len,
-        } = &graph.node(q_narrow_id).op
-        else {
-            continue;
-        };
-        let Op::Narrow {
-            axis: 2,
-            start: k_start,
-            len: k_len,
-        } = &graph.node(k_narrow_id).op
-        else {
-            continue;
-        };
-        if *q_len != key_dim || *k_start != key_dim || *k_len != key_dim {
-            continue;
-        }
-        let silu_q = graph.node(q_narrow_id).inputs[0];
-        let silu_k = graph.node(k_narrow_id).inputs[0];
-        if silu_q != silu_v || silu_k != silu_v {
-            continue;
-        }
-        let Op::Activation(Activation::Silu) = &graph.node(silu_v).op else {
-            continue;
-        };
-        internal.push(q_narrow_id);
-        internal.push(k_narrow_id);
-        internal.push(silu_v);
-
-        let conv_raw = graph.node(silu_v).inputs[0];
-        let conv_dim = 2 * key_dim + value_dim;
+        let GdnPreConvBranch {
+            alpha,
+            beta_pre,
+            ssm_a,
+            dt_bias,
+            pad_mask: pad_g,
+            conv_raw,
+            eps: eps_q,
+            nk,
+            conv_dim,
+            ..
+        } = pre;
 
         // Try carried conv1d (`k == 4`) first, then stateless `Op::Conv` (`k == 4`).
         let mut next_conv_node: Option<NodeId> = None;
@@ -1000,6 +1163,147 @@ pub fn pure_ir_match_gdn_lazy_fused3(graph: &Graph) -> Vec<GdnLazyFused3Match> {
             pad_mask: pad_g,
             scan_state,
             spec,
+            internal_nodes: internal,
+        });
+    }
+    matches
+}
+
+/// Match pure-IR Qwen4 deferred lazy-ring GDN chains
+/// (`rlx.qwen4_carried_conv1d_ring` + `SiLU` + `L2Norm` + `Prep` + `rlx.qwen4_gdn_lazy`).
+pub fn pure_ir_match_gdn_lazy_ring_fused3(graph: &Graph) -> Vec<GdnLazyRingFused3Match> {
+    let mut matches = Vec::new();
+    let outputs_set: HashSet<NodeId> = graph.outputs.iter().copied().collect();
+    for node in graph.nodes() {
+        let Op::Custom { name, attrs, .. } = &node.op else {
+            continue;
+        };
+        if name != OP_QWEN4_GDN_LAZY || node.inputs.len() != 8 || attrs.len() < 12 {
+            continue;
+        }
+        let state_size = u32::from_le_bytes(attrs[0..4].try_into().unwrap()) as usize;
+        let ring_slots = u32::from_le_bytes(attrs[8..12].try_into().unwrap()) as usize;
+        if state_size != QWEN4_GDN_STATE_SIZE || ring_slots == 0 {
+            continue;
+        }
+        let Some(q_dims) = static_dims(graph.shape(node.inputs[0])) else {
+            continue;
+        };
+        if q_dims.len() != 4 || q_dims[0] != 1 || q_dims[3] != QWEN4_GDN_STATE_SIZE {
+            continue;
+        }
+        if !matches!(graph.shape(node.inputs[0]).dtype(), DType::F32)
+            || !matches!(node.shape.dtype(), DType::F32)
+        {
+            continue;
+        }
+        let seq = q_dims[1];
+        let nv = q_dims[2];
+        if !(1..=QWEN4_GDN_FUSED3_MAX_SEQ).contains(&seq) || nv == 0 {
+            continue;
+        }
+        if static_dims(&node.shape).as_deref() != Some(&[1, seq, nv, QWEN4_GDN_STATE_SIZE]) {
+            continue;
+        }
+        let (q_in, k_in, v_in, g_in, beta_in, scan_state, gdn_ring, ctrl) = (
+            node.inputs[0],
+            node.inputs[1],
+            node.inputs[2],
+            node.inputs[3],
+            node.inputs[4],
+            node.inputs[5],
+            node.inputs[6],
+            node.inputs[7],
+        );
+
+        let mut internal = Vec::new();
+        let Some(pre) = match_gdn_pre_conv_branch(
+            graph,
+            q_in,
+            k_in,
+            v_in,
+            g_in,
+            beta_in,
+            nv,
+            &mut internal,
+        ) else {
+            continue;
+        };
+        let GdnPreConvBranch {
+            alpha,
+            beta_pre,
+            ssm_a,
+            dt_bias,
+            pad_mask,
+            conv_raw,
+            eps,
+            nk,
+            conv_dim,
+            ..
+        } = pre;
+
+        let Op::Custom {
+            name: conv_name,
+            attrs: conv_attrs,
+            ..
+        } = &graph.node(conv_raw).op
+        else {
+            continue;
+        };
+        let conv_ins = &graph.node(conv_raw).inputs;
+        if conv_name != OP_QWEN4_CARRIED_CONV1D_RING
+            || conv_ins.len() != 4
+            || conv_attrs.len() < 24
+            || outputs_set.contains(&conv_raw)
+        {
+            continue;
+        }
+        let conv_seq = u32::from_le_bytes(conv_attrs[0..4].try_into().unwrap()) as usize;
+        let conv_ch = u32::from_le_bytes(conv_attrs[4..8].try_into().unwrap()) as usize;
+        let conv_k = u32::from_le_bytes(conv_attrs[8..12].try_into().unwrap()) as usize;
+        let conv_dil = u32::from_le_bytes(conv_attrs[12..16].try_into().unwrap()) as usize;
+        let conv_flags = u32::from_le_bytes(conv_attrs[16..20].try_into().unwrap());
+        let conv_ring_slots = u32::from_le_bytes(conv_attrs[20..24].try_into().unwrap()) as usize;
+        if conv_seq != seq
+            || conv_ch != conv_dim
+            || conv_k != 4
+            || conv_dil != 1
+            || (conv_flags & 1) != 0
+            || conv_ring_slots < 3 + seq
+            || conv_ins[3] != ctrl
+        {
+            continue;
+        }
+        if !Qwen4MetalKernelKind::GdnLazyRingFused3.is_apple8_safe() {
+            continue;
+        }
+        internal.push(conv_raw);
+        let x = strip_reshapes(graph, conv_ins[0], &mut internal);
+        let conv_ring = conv_ins[1];
+        let conv_w = conv_ins[2];
+
+        matches.push(GdnLazyRingFused3Match {
+            gdn_node: node.id,
+            x,
+            conv_ring,
+            conv_w,
+            ctrl,
+            alpha,
+            beta_pre,
+            ssm_a,
+            dt_bias,
+            scan_state,
+            gdn_ring,
+            pad_mask,
+            spec: GdnLazyRingFused3Spec {
+                seq,
+                nk,
+                nv,
+                conv_ring_slots,
+                ring_slots,
+                has_pad: pad_mask.is_some(),
+                eps,
+            },
             internal_nodes: internal,
         });
     }
@@ -1572,6 +1876,7 @@ pub fn pure_ir_match_hc_combine_rms_norm_mix(graph: &Graph) -> Vec<HcCombineRmsN
 pub fn pure_ir_match(graph: &Graph) -> Qwen4PureIrMatches {
     Qwen4PureIrMatches {
         gdn_lazy_fused3: pure_ir_match_gdn_lazy_fused3(graph),
+        gdn_lazy_ring_fused3: pure_ir_match_gdn_lazy_ring_fused3(graph),
         gdn_gated_rms_norm: pure_ir_match_gdn_gated_rms_norm(graph),
         hc_collapse: pure_ir_match_hc_collapse(graph),
         hc_combine_rms_norm_mix: pure_ir_match_hc_combine_rms_norm_mix(graph),
@@ -1612,6 +1917,7 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
         }
     }
     if found.gdn_lazy_fused3.is_empty()
+        && found.gdn_lazy_ring_fused3.is_empty()
         && found.gdn_gated_rms_norm.is_empty()
         && found.hc_collapse.is_empty()
         && found.hc_combine_rms_norm_mix.is_empty()
@@ -1623,6 +1929,10 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
     let mut gdn_by_anchor: HashMap<NodeId, &GdnLazyFused3Match> = HashMap::new();
     for m in &found.gdn_lazy_fused3 {
         gdn_by_anchor.insert(m.gdn_node, m);
+    }
+    let mut gdn_ring_by_anchor: HashMap<NodeId, &GdnLazyRingFused3Match> = HashMap::new();
+    for m in &found.gdn_lazy_ring_fused3 {
+        gdn_ring_by_anchor.insert(m.gdn_node, m);
     }
     let mut gated_norm_by_anchor: HashMap<NodeId, &GdnGatedRmsNormMatch> = HashMap::new();
     for m in &found.gdn_gated_rms_norm {
@@ -1768,6 +2078,35 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
                 }
             }
             id_map.insert(node.id, dst_node);
+            continue;
+        }
+
+        if let Some(m) = gdn_ring_by_anchor.get(&node.id) {
+            let mut inputs = vec![
+                id_map[&m.x],
+                id_map[&m.conv_w],
+                id_map[&m.alpha],
+                id_map[&m.beta_pre],
+                id_map[&m.ssm_a],
+                id_map[&m.dt_bias],
+                id_map[&m.conv_ring],
+                id_map[&m.scan_state],
+                id_map[&m.gdn_ring],
+                id_map[&m.ctrl],
+            ];
+            if let Some(pm) = m.pad_mask {
+                inputs.push(id_map[&pm]);
+            }
+            let fused = out.add_node(
+                Op::Custom {
+                    name: OP_METAL_GDN_LAZY_RING_FUSED3.to_string(),
+                    num_inputs: inputs.len() as u32,
+                    attrs: m.spec.to_attrs(),
+                },
+                inputs,
+                node.shape.clone(),
+            );
+            id_map.insert(node.id, fused);
             continue;
         }
 
@@ -2281,11 +2620,17 @@ mod tests {
         for kind in [
             Qwen4MetalKernelKind::GatedDeltaNetSg,
             Qwen4MetalKernelKind::GdnLazyFused3,
+            Qwen4MetalKernelKind::GdnLazyRingFused3,
             Qwen4MetalKernelKind::HcCollapseQ8_0,
+            Qwen4MetalKernelKind::HcCollapseQ8_0Mma,
+            Qwen4MetalKernelKind::HcCollapseQ8_0MmaM16,
             Qwen4MetalKernelKind::HcCollapseQ6K,
             Qwen4MetalKernelKind::HcCombineRmsNormMixQ8_0,
             Qwen4MetalKernelKind::HcCombineRmsNormM8,
             Qwen4MetalKernelKind::HcMixQ8_0M8,
+            Qwen4MetalKernelKind::HcMixQ8_0M8MmaSk,
+            Qwen4MetalKernelKind::HcMixQ8_0M16MmaSk,
+            Qwen4MetalKernelKind::HcMixQ8_0M8Reduce,
         ] {
             assert!(
                 kind.supports_icb(),

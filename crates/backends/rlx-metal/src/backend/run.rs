@@ -61,6 +61,9 @@ fn thunk_shape_key(t: &crate::thunk::Thunk, name: &str) -> String {
         } => {
             format!("moe_gate_up_swiglu({scheme:?}, m={m}, k={k_dim}, n={n}, e={num_experts})")
         }
+        crate::thunk::Thunk::Q8_0GateUpSwiGluM8 { m, k_dim, n, .. } => {
+            format!("q8_0_gate_up_swiglu_m8(m={m}, k={k_dim}, n={n})")
+        }
         crate::thunk::Thunk::MoeGateUpSwiGluSteelGguf {
             m,
             k_dim,
@@ -69,7 +72,9 @@ fn thunk_shape_key(t: &crate::thunk::Thunk, name: &str) -> String {
             scheme,
             ..
         } => {
-            format!("moe_gate_up_swiglu_steel({scheme:?}, m={m}, k={k_dim}, n={n}, e={num_experts})")
+            format!(
+                "moe_gate_up_swiglu_steel({scheme:?}, m={m}, k={k_dim}, n={n}, e={num_experts})"
+            )
         }
         crate::thunk::Thunk::MoeSteelGroupedGguf {
             m,
@@ -477,8 +482,8 @@ impl MetalExecutable {
             }
             let seq_hit = print_seq && non_nop_seen >= seq_skip && seq_printed < seq_limit;
             non_nop_seen += 1;
-            let key = (shapes_on || seq_hit)
-                .then(|| thunk_shape_key(&self.schedule.thunks[i], name));
+            let key =
+                (shapes_on || seq_hit).then(|| thunk_shape_key(&self.schedule.thunks[i], name));
             if seq_hit && let Some(ref k) = key {
                 eprintln!("[thunk-seq] n={n} i={i} {k}");
                 seq_printed += 1;

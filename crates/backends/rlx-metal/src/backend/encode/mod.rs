@@ -7641,6 +7641,11 @@ impl MetalExecutable {
                     encode_qwen4_gdn_lazy_fused3(enc, k, &self.arena.buffer, args);
                 }
 
+                Thunk::Qwen4GdnLazyRingFused3 { args } => {
+                    let enc = e!();
+                    encode_qwen4_gdn_lazy_ring_fused3(enc, k, &self.arena.buffer, args);
+                }
+
                 Thunk::Qwen4GdnGatedRmsNorm { args } => {
                     let enc = e!();
                     encode_qwen4_gdn_gated_rms_norm(enc, k, &self.arena.buffer, args);
@@ -8767,7 +8772,7 @@ impl MetalExecutable {
                     };
                     let kquant_m8 = crate::backend::encode::ops::kquant_m8_mma()
                         && use_gpu_dequant
-                        && (2..=8).contains(&m_u)
+                        && (2..=16).contains(&m_u)
                         && k_u.is_multiple_of(256);
                     let use_q4k_mm_m8 = kquant_m8
                         && matches!(scheme, rlx_ir::QuantScheme::GgufQ4K)
@@ -8870,14 +8875,25 @@ impl MetalExecutable {
                     // (`RLX_METAL_F16_MMA=1`): same shapes, half staging.
                     let f16_mma = crate::backend::encode::ops::f16_mma();
                     let m8_mma = crate::backend::encode::ops::m8_mma();
+                    let q8_m16_ok = use_gpu_dequant
+                        && (9..=16).contains(&m_u)
+                        && k_u.is_multiple_of(128)
+                        && m8_mma
+                        && (1..16384).contains(&n_u)
+                        && matches!(scheme, rlx_ir::QuantScheme::GgufQ8_0)
+                        && !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_DISABLE")
+                        && !rlx_ir::env::flag("RLX_METAL_Q8_0_GEMM_SG_DISABLE")
+                        && rlx_ir::env::var("RLX_METAL_Q8_M8_K4").as_deref() != Some("0");
+                    let use_q8_0_mm_sg = use_q8_0_mm_sg && !q8_m16_ok;
                     let use_q8_0_mm_f16 = use_q8_0_mm_sg && f16_mma;
                     let use_nvfp4_mm_f16 = use_nvfp4_mm_sg && f16_mma;
                     let use_q8_0_mm_f16_m8 = use_q8_0_mm_sg_small && m8_mma && n_u >= 16384;
-                    let use_q8_0_mm_f16_m8_k4 = use_q8_0_mm_sg_small
+                    let use_q8_0_mm_f16_m8_k4 = (use_q8_0_mm_sg_small
                         && m8_mma
                         && (1..16384).contains(&n_u)
                         && k_u.is_multiple_of(128)
-                        && rlx_ir::env::var("RLX_METAL_Q8_M8_K4").as_deref() != Some("0");
+                        && rlx_ir::env::var("RLX_METAL_Q8_M8_K4").as_deref() != Some("0"))
+                        || q8_m16_ok;
                     let use_nvfp4_mm_f16_m8 = use_nvfp4_mm_small && m8_mma && n_u >= 16384;
                     // Steel `2×2` warp tiles (`RLX_METAL_STEEL_GEMM=1`): the
                     // same shapes, but a 32×32 sub-tile per warp and padded
@@ -9772,17 +9788,25 @@ impl MetalExecutable {
                             n_u,
                         );
                     } else if use_kquant_m8 {
-                        let wide = n_u >= 16384;
+                        let m16 = m_u > 8;
+                        let wide = !m16
+                            && n_u >= crate::backend::encode::ops::kquant_m8_wide_min() as usize;
                         let enc = e!();
-                        let pipe = match (scheme, wide) {
-                            (rlx_ir::QuantScheme::GgufQ4K, true) => &k.q4k_mm_f16_m8,
-                            (rlx_ir::QuantScheme::GgufQ5K, true) => &k.q5k_mm_f16_m8,
-                            (rlx_ir::QuantScheme::GgufQ6K, true) => &k.q6k_mm_f16_m8,
-                            (rlx_ir::QuantScheme::GgufIQ4XS, true) => &k.iq4_xs_mm_f16_m8,
-                            (rlx_ir::QuantScheme::GgufQ4K, false) => &k.q4k_mm_f16_m8_k4,
-                            (rlx_ir::QuantScheme::GgufQ5K, false) => &k.q5k_mm_f16_m8_k4,
-                            (rlx_ir::QuantScheme::GgufQ6K, false) => &k.q6k_mm_f16_m8_k4,
-                            (rlx_ir::QuantScheme::GgufIQ4XS, false) => &k.iq4_xs_mm_f16_m8_k4,
+                        let pipe = match (scheme, wide, m16) {
+                            (rlx_ir::QuantScheme::GgufQ4K, true, false) => &k.q4k_mm_f16_m8,
+                            (rlx_ir::QuantScheme::GgufQ5K, true, false) => &k.q5k_mm_f16_m8,
+                            (rlx_ir::QuantScheme::GgufQ6K, true, false) => &k.q6k_mm_f16_m8,
+                            (rlx_ir::QuantScheme::GgufIQ4XS, true, false) => &k.iq4_xs_mm_f16_m8,
+                            (rlx_ir::QuantScheme::GgufQ4K, false, true) => &k.q4k_mm_f16_m16_k4,
+                            (rlx_ir::QuantScheme::GgufQ5K, false, true) => &k.q5k_mm_f16_m16_k4,
+                            (rlx_ir::QuantScheme::GgufQ6K, false, true) => &k.q6k_mm_f16_m16_k4,
+                            (rlx_ir::QuantScheme::GgufIQ4XS, false, true) => {
+                                &k.iq4_xs_mm_f16_m16_k4
+                            }
+                            (rlx_ir::QuantScheme::GgufQ4K, false, false) => &k.q4k_mm_f16_m8_k4,
+                            (rlx_ir::QuantScheme::GgufQ5K, false, false) => &k.q5k_mm_f16_m8_k4,
+                            (rlx_ir::QuantScheme::GgufQ6K, false, false) => &k.q6k_mm_f16_m8_k4,
+                            (rlx_ir::QuantScheme::GgufIQ4XS, false, false) => &k.iq4_xs_mm_f16_m8_k4,
                             _ => unreachable!("kquant_m8 scheme guard"),
                         };
                         if wide {
@@ -11161,6 +11185,32 @@ impl MetalExecutable {
                         *scheme,
                         sg,
                         su,
+                    );
+                }
+
+                Thunk::Q8_0GateUpSwiGluM8 {
+                    x,
+                    gate_w,
+                    up_w,
+                    dst,
+                    m,
+                    k_dim,
+                    n,
+                } => {
+                    let (w_buf, gate_w_raw) = self.resolve_off(*gate_w);
+                    let (_, up_w_raw) = self.resolve_off(*up_w);
+                    encode_q8_0_mm_gate_up_swiglu_m8_wb(
+                        e!(),
+                        k,
+                        &self.arena.buffer,
+                        w_buf,
+                        *x,
+                        gate_w_raw,
+                        up_w_raw,
+                        *dst,
+                        *m as usize,
+                        *k_dim as usize,
+                        *n as usize,
                     );
                 }
 

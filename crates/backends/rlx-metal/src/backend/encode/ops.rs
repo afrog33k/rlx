@@ -6824,6 +6824,65 @@ pub(crate) fn encode_nvfp4_mm_f16_sg_wb(
     )
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Q8_0GateUpSwiGluM8Args {
+    pub x_off: u64,
+    pub gate_w_off: u64,
+    pub up_w_off: u64,
+    pub dst_off: u64,
+    pub m_dim: u32,
+    pub k_dim: u32,
+    pub n_dim: u32,
+    pub _pad: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_q8_0_mm_gate_up_swiglu_m8_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    gate_w_raw: usize,
+    up_w_raw: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    let args = Q8_0GateUpSwiGluM8Args {
+        x_off: x as u64,
+        gate_w_off: gate_w_raw as u64,
+        up_w_off: up_w_raw as u64,
+        dst_off: dst as u64,
+        m_dim: m_dim as u32,
+        k_dim: k_dim as u32,
+        n_dim: n_dim as u32,
+        _pad: 0,
+    };
+    enc.set_compute_pipeline_state(&k.q8_0_mm_gate_up_swiglu_m8);
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_bytes(
+        1,
+        std::mem::size_of::<Q8_0GateUpSwiGluM8Args>() as u64,
+        &args as *const _ as *const _,
+    );
+    enc.set_buffer(2, Some(w_buffer), 0);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (n_dim as u64).div_ceil(8),
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 128,
+            height: 1,
+            depth: 1,
+        },
+    );
+}
+
 /// Small-M (`2..=8`) medium-N (`n < 16384`) Q8_0 4-way split-K MMA (`BM=8, BN=8, BK=128`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_q8_0_mm_f16_m8_k4_wb(
@@ -11007,6 +11066,34 @@ pub(crate) fn encode_qwen4_gdn_lazy_fused3(
     enc.set_bytes(
         1,
         std::mem::size_of::<crate::qwen4_prep::Qwen4GdnFused3Args>() as u64,
+        args as *const _ as *const _,
+    );
+    let tiles_per_head = gdn_fused3_tiles_per_head(args.seq);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: args.nv as u64 * tiles_per_head,
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+}
+
+pub(crate) fn encode_qwen4_gdn_lazy_ring_fused3(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    arena: &crate::mtl::Buffer,
+    args: &crate::qwen4_prep::Qwen4GdnLazyRingFused3Args,
+) {
+    enc.set_compute_pipeline_state(&k.qwen4_gdn_lazy_ring_fused3);
+    enc.set_buffer(0, Some(arena), 0);
+    enc.set_bytes(
+        1,
+        std::mem::size_of::<crate::qwen4_prep::Qwen4GdnLazyRingFused3Args>() as u64,
         args as *const _ as *const _,
     );
     let tiles_per_head = gdn_fused3_tiles_per_head(args.seq);

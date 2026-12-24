@@ -4135,7 +4135,9 @@ impl ThunkSchedule {
                     step,
                 } => {
                     let in_shape = &graph.node(node.inputs[0]).shape;
-                    if *step == 1 && matches!(in_shape.dtype(), rlx_ir::DType::F32 | rlx_ir::DType::F16) {
+                    if *step == 1
+                        && matches!(in_shape.dtype(), rlx_ir::DType::F32 | rlx_ir::DType::F16)
+                    {
                         let rank = in_shape.rank();
                         let outer: usize = (0..*axis)
                             .map(|i| in_shape.dim(i).unwrap_static())
@@ -5167,7 +5169,8 @@ impl ThunkSchedule {
                     };
                     let dst_byte = off(node.id);
                     let dst_off = (dst_byte / 4) as u64;
-                    let out_elems = (spec.seq * spec.nv * crate::qwen4_prep::QWEN4_GDN_STATE_SIZE) as u64;
+                    let out_elems =
+                        (spec.seq * spec.nv * crate::qwen4_prep::QWEN4_GDN_STATE_SIZE) as u64;
                     let ckpt_elems = if spec.save_checkpoints {
                         out_elems * crate::qwen4_prep::QWEN4_GDN_STATE_SIZE as u64
                     } else {
@@ -5200,6 +5203,42 @@ impl ThunkSchedule {
                             has_pad: u32::from(spec.has_pad),
                             eps: spec.eps,
                             save_checkpoints: u32::from(spec.save_checkpoints),
+                            _pad: 0,
+                        },
+                    }
+                }
+
+                Op::Custom { name, attrs, .. }
+                    if name == crate::qwen4_prep::OP_METAL_GDN_LAZY_RING_FUSED3 =>
+                {
+                    let spec = crate::qwen4_prep::GdnLazyRingFused3Spec::from_attrs(attrs)
+                        .expect("valid Qwen4GdnLazyRingFused3 attrs");
+                    let pad_off = if spec.has_pad {
+                        (off(node.inputs[10]) / 4) as u64
+                    } else {
+                        0
+                    };
+                    Thunk::Qwen4GdnLazyRingFused3 {
+                        args: crate::qwen4_prep::Qwen4GdnLazyRingFused3Args {
+                            x_off: (off(node.inputs[0]) / 4) as u64,
+                            conv_w_off: (off(node.inputs[1]) / 4) as u64,
+                            alpha_off: (off(node.inputs[2]) / 4) as u64,
+                            beta_off: (off(node.inputs[3]) / 4) as u64,
+                            ssm_a_off: (off(node.inputs[4]) / 4) as u64,
+                            dt_bias_off: (off(node.inputs[5]) / 4) as u64,
+                            conv_ring_off: (off(node.inputs[6]) / 4) as u64,
+                            state_off: (off(node.inputs[7]) / 4) as u64,
+                            ring_off: (off(node.inputs[8]) / 4) as u64,
+                            ctrl_off: (off(node.inputs[9]) / 4) as u64,
+                            pad_off,
+                            dst_off: (off(node.id) / 4) as u64,
+                            seq: spec.seq as u32,
+                            nk: spec.nk as u32,
+                            nv: spec.nv as u32,
+                            conv_ring_slots: spec.conv_ring_slots as u32,
+                            ring_slots: spec.ring_slots as u32,
+                            has_pad: u32::from(spec.has_pad),
+                            eps: spec.eps,
                             _pad: 0,
                         },
                     }
@@ -5575,6 +5614,7 @@ impl ThunkSchedule {
         fuse_decode_swiglu_combined(&mut thunks, &values);
         crate::thunk::fuse_moe_steel(&mut thunks, &values);
         crate::thunk::fuse_moe_iq4xs_gate_up_swiglu(&mut thunks, &values);
+        crate::thunk::fuse_q8_0_gate_up_swiglu_m8(&mut thunks, &values);
         crate::pure_ir_match::fuse_moe_decode(&mut thunks, &values);
         fuse_narrow_clusters(&mut thunks);
 

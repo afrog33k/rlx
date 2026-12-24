@@ -89,7 +89,9 @@ pub struct IcbKernels {
     pub narrow_lastax: ComputePipelineState,
     pub rope: ComputePipelineState,
     pub gated_delta_net_sg: ComputePipelineState,
+    pub q8_0_mm_gate_up_swiglu_m8: ComputePipelineState,
     pub qwen4_gdn_lazy_fused3: ComputePipelineState,
+    pub qwen4_gdn_lazy_ring_fused3: ComputePipelineState,
     pub qwen4_gdn_gated_rms_norm: ComputePipelineState,
     pub qwen4_hc_collapse_q8_0: ComputePipelineState,
     pub qwen4_hc_collapse_q8_0_mma: ComputePipelineState,
@@ -143,7 +145,9 @@ impl IcbKernels {
             narrow_lastax: make("narrow_lastax"),
             rope: make("rope"),
             gated_delta_net_sg: make("gated_delta_net_sg"),
+            q8_0_mm_gate_up_swiglu_m8: make("q8_0_mm_gate_up_swiglu_m8"),
             qwen4_gdn_lazy_fused3: make("qwen4_gdn_lazy_fused3"),
+            qwen4_gdn_lazy_ring_fused3: make("qwen4_gdn_lazy_ring_fused3"),
             qwen4_gdn_gated_rms_norm: make("qwen4_gdn_gated_rms_norm"),
             qwen4_hc_collapse_q8_0: make("qwen4_hc_collapse_q8_0"),
             qwen4_hc_collapse_q8_0_mma: make("qwen4_hc_collapse_q8_0_mma"),
@@ -438,10 +442,12 @@ fn thunk_kind(t: &Thunk) -> &'static str {
         Thunk::FusedResidualLN { .. } => "FusedResidualLN",
         Thunk::GatedDeltaNet { .. } => "GatedDeltaNet",
         Thunk::Qwen4GdnLazyFused3 { .. } => "Qwen4GdnLazyFused3",
+        Thunk::Qwen4GdnLazyRingFused3 { .. } => "Qwen4GdnLazyRingFused3",
         Thunk::Qwen4GdnGatedRmsNorm { .. } => "Qwen4GdnGatedRmsNorm",
         Thunk::Qwen4HcCollapse { .. } => "Qwen4HcCollapse",
         Thunk::Qwen4HcCombineRmsNormMix { .. } => "Qwen4HcCombineRmsNormMix",
         Thunk::MoeGateUpSwiGluGguf { .. } => "MoeGateUpSwiGluGguf",
+        Thunk::Q8_0GateUpSwiGluM8 { .. } => "Q8_0GateUpSwiGluM8",
         _ => "Other",
     }
 }
@@ -725,6 +731,12 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
             <= crate::qwen4_prep::QWEN4_GDN_FUSED3_MAX_SEQ
             && crate::qwen4_prep::Qwen4MetalKernelKind::GdnLazyFused3.is_apple8_safe())
         .then_some(1),
+        Thunk::Qwen4GdnLazyRingFused3 { args } => ((args.seq as usize)
+            <= crate::qwen4_prep::QWEN4_GDN_FUSED3_MAX_SEQ
+            && args.conv_ring_slots > 0
+            && args.ring_slots > 0
+            && crate::qwen4_prep::Qwen4MetalKernelKind::GdnLazyRingFused3.is_apple8_safe())
+        .then_some(1),
         Thunk::Qwen4GdnGatedRmsNorm { args } => (args.n as usize
             == crate::qwen4_prep::QWEN4_GDN_STATE_SIZE
             && args.rows > 0
@@ -975,6 +987,22 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                 *num_experts as usize,
             ))
         .then_some(2),
+        Thunk::Q8_0GateUpSwiGluM8 {
+            gate_w,
+            up_w,
+            m,
+            k_dim,
+            n,
+            ..
+        } => (weight_ok(gate_w)
+            && weight_ok(up_w)
+            && crate::thunk::is_weight_off(*gate_w) == crate::thunk::is_weight_off(*up_w)
+            && (1..=8).contains(m)
+            && (*k_dim as usize).is_multiple_of(128)
+            && *n > 0
+            && (*n as usize).is_multiple_of(8)
+            && crate::backend::encode::ops::m8_mma())
+        .then_some(1),
         Thunk::MoeGateUpSwiGluSteelGguf {
             w_gate,
             w_up,
@@ -3803,6 +3831,76 @@ fn encode_thunk_into_icb(
                 },
                 MTLSize {
                     width: 256,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        }
+        Thunk::Qwen4GdnLazyRingFused3 { args } => {
+            unsafe {
+                let p = constants_buf.contents() as *mut u8;
+                std::ptr::write(
+                    p.add(cb_off) as *mut crate::qwen4_prep::Qwen4GdnLazyRingFused3Args,
+                    *args,
+                );
+            }
+            cmd.set_compute_pipeline_state(&k.qwen4_gdn_lazy_ring_fused3);
+            cmd.set_kernel_buffer(0, Some(&**arena), 0);
+            cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+            let tiles_per_head = crate::backend::encode::ops::gdn_fused3_tiles_per_head(args.seq);
+            cmd.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: args.nv as u64 * tiles_per_head,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 256,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        }
+        Thunk::Q8_0GateUpSwiGluM8 {
+            x,
+            gate_w,
+            up_w,
+            dst,
+            m,
+            k_dim,
+            n,
+        } => {
+            let (w_buf, gate_raw) = icb_resolve_off(*gate_w, arena, weight_buffer);
+            let (_, up_raw) = icb_resolve_off(*up_w, arena, weight_buffer);
+            let args = crate::backend::encode::ops::Q8_0GateUpSwiGluM8Args {
+                x_off: *x as u64,
+                gate_w_off: gate_raw as u64,
+                up_w_off: up_raw as u64,
+                dst_off: *dst as u64,
+                m_dim: *m,
+                k_dim: *k_dim,
+                n_dim: *n,
+                _pad: 0,
+            };
+            unsafe {
+                let p = constants_buf.contents() as *mut u8;
+                std::ptr::write(
+                    p.add(cb_off) as *mut crate::backend::encode::ops::Q8_0GateUpSwiGluM8Args,
+                    args,
+                );
+            }
+            cmd.set_compute_pipeline_state(&k.q8_0_mm_gate_up_swiglu_m8);
+            cmd.set_kernel_buffer(0, Some(&**arena), 0);
+            cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+            cmd.set_kernel_buffer(2, Some(&**w_buf), 0);
+            cmd.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: (*n as u64).div_ceil(8),
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 128,
                     height: 1,
                     depth: 1,
                 },

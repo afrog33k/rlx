@@ -1,5 +1,6 @@
 // Qwen4 Apple8-safe MSL kernels (Wave M2U-3):
 // - qwen4_gdn_lazy_fused3: 3-into-1 fused Conv1d + GDN prep + GatedDeltaNet (TG <= 24.2 KB)
+// - qwen4_gdn_lazy_ring_fused3: 3-into-1 deferred GDN ring-tape Conv1dRing + Prep + LazyGDN (TG <= 24.2 KB)
 // - qwen4_gdn_gated_rms_norm: fused GDN post-scan RMSNorm(scan) * SiLU/Sigmoid(z) (TG == 0 B)
 // - qwen4_hc_collapse_q8_0 / qwen4_hc_collapse_q6_k: HC collapse (TG <= 8 KB)
 // - qwen4_hc_combine_rms_norm_mix_q8_0: HC combine + grouped RMSNorm + mix (m == 1, TG == 16 KB)
@@ -28,6 +29,29 @@ struct Qwen4GdnFused3Args {
     uint has_pad;
     float eps;
     uint save_checkpoints;
+    uint _pad;
+};
+
+struct Qwen4GdnLazyRingFused3Args {
+    ulong x_off;
+    ulong conv_ring_off;
+    ulong conv_w_off;
+    ulong ctrl_off;
+    ulong alpha_off;
+    ulong beta_off;
+    ulong ssm_a_off;
+    ulong dt_bias_off;
+    ulong pad_off;
+    ulong state_off;
+    ulong ring_off;
+    ulong dst_off;
+    uint seq;
+    uint nk;
+    uint nv;
+    uint conv_ring_slots;
+    uint ring_slots;
+    uint has_pad;
+    float eps;
     uint _pad;
 };
 
@@ -551,6 +575,446 @@ kernel void qwen4_gdn_lazy_fused3(
                 q4m_cf_xpose_4x4(c0, c1, c2, c3, ql);
                 *(device float4*)(state_rw + ulong(st_row) * n + col_base) =
                     float4(c0, c1, c2, c3);
+            }
+        }
+    }
+}
+
+// 3-into-1 deferred GDN ring-tape kernel: Conv1dRing + GDN prep + LazyGDN (s <= 16, k == 4, state == 128).
+// Threadgroup memory: 3 * 16 * 128 * 4 + 3 * 16 * 4 = 24,768 bytes <= 32 KB (Apple8-safe).
+// Grid: (nv * tiles_per_head, 1, 1) with tiles_per_head in {1, 2, 4}, threads: (256, 1, 1).
+kernel void qwen4_gdn_lazy_ring_fused3(
+    device float* arena                         [[buffer(0)]],
+    constant Qwen4GdnLazyRingFused3Args& args   [[buffer(1)]],
+    uint3 tgpig                                 [[threadgroup_position_in_grid]],
+    uint3 tpg                                   [[threadgroups_per_grid]],
+    ushort sgid                                 [[simdgroup_index_in_threadgroup]],
+    ushort lane                                 [[thread_index_in_simdgroup]]
+) {
+    threadgroup float k_sh[Q4M_GDN_CHUNK * Q4M_GDN_MAX_N];
+    threadgroup float q_sh[Q4M_GDN_CHUNK * Q4M_GDN_MAX_N];
+    threadgroup float v_sh[Q4M_GDN_CHUNK * Q4M_GDN_MAX_N];
+    threadgroup float g_exp_sh[Q4M_GDN_CHUNK];
+    threadgroup float beta_sh[Q4M_GDN_CHUNK];
+    threadgroup float pad_sh[Q4M_GDN_CHUNK];
+
+    const uint seq = args.seq;
+    const uint nk = args.nk;
+    const uint heads = args.nv;
+    const uint conv_ring_slots = args.conv_ring_slots;
+    const uint ring_slots = args.ring_slots;
+    const uint n = Q4M_GDN_MAX_N;
+    if (seq == 0u || seq > Q4M_GDN_CHUNK || heads == 0u || nk == 0u || (heads % nk) != 0u) return;
+    if (conv_ring_slots == 0u || ring_slots == 0u) return;
+
+    uint tiles_per_head = tpg.x / heads;
+    if (tiles_per_head == 0u) tiles_per_head = 1u;
+    const uint hi = tgpig.x / tiles_per_head;
+    const uint tile = tgpig.x % tiles_per_head;
+    if (hi >= heads) return;
+
+    const uint replay_start = uint(arena[args.ctrl_off + 0ul]);
+    const uint replay_count = uint(arena[args.ctrl_off + 1ul]);
+    const uint write_start  = uint(arena[args.ctrl_off + 2ul]);
+    const uint flush_flag   = uint(arena[args.ctrl_off + 3ul]);
+    const uint conv_write   = uint(arena[args.ctrl_off + 4ul]);
+
+    const float scale = rsqrt(float(n));
+    const uint key_dim = nk * n;
+    const uint conv_dim = 2u * key_dim + heads * n;
+    const uint kh = hi % nk;
+    const uint hs_n = heads * n;
+    const ulong slot_stride = 2ul * ulong(hs_n) + ulong(heads);
+
+    // Phase 1: 8-simdgroup role-split Conv1dRing (k=4) + SiLU + L2-norm + prep.
+    if ((sgid & 3u) == 0u) {
+        const uint r_start = sgid >> 2u;
+        for (uint row = r_start; row < seq; row += 2u) {
+            const uint w_slot = (conv_write + row) % conv_ring_slots;
+            float val[4];
+            float sum_sq = 0.0f;
+            #pragma unroll
+            for (uint m = 0u; m < 4u; ++m) {
+                const uint idx = m * 32u + uint(lane);
+                const uint c = kh * n + idx;
+                float conv_val = 0.0f;
+                #pragma unroll
+                for (uint jj = 0u; jj < 4u; ++jj) {
+                    const uint p_t = jj + row;
+                    float pv;
+                    if (p_t < 3u) {
+                        const uint rel = 3u - p_t;
+                        const uint r_slot = (conv_write + conv_ring_slots - (rel % conv_ring_slots)) % conv_ring_slots;
+                        pv = arena[args.conv_ring_off + ulong(r_slot) * conv_dim + c];
+                    } else {
+                        pv = arena[args.x_off + ulong(p_t - 3u) * conv_dim + c];
+                    }
+                    conv_val = fma(pv, arena[args.conv_w_off + ulong(c) * 4ul + jj], conv_val);
+                }
+                if (hi < nk && tile == 0u) {
+                    arena[args.conv_ring_off + ulong(w_slot) * conv_dim + c] =
+                        arena[args.x_off + ulong(row) * conv_dim + c];
+                }
+                const float nx = clamp(-conv_val, -88.0f, 88.0f);
+                val[m] = conv_val / (1.0f + exp(nx));
+                sum_sq = fma(val[m], val[m], sum_sq);
+            }
+            const float inv_l2 = rsqrt(simd_sum(sum_sq) + args.eps) * scale;
+            #pragma unroll
+            for (uint m = 0u; m < 4u; ++m) {
+                q_sh[row * Q4M_GDN_MAX_N + m * 32u + uint(lane)] = val[m] * inv_l2;
+            }
+        }
+    } else if ((sgid & 3u) == 1u) {
+        const uint r_start = sgid >> 2u;
+        for (uint row = r_start; row < seq; row += 2u) {
+            const uint w_slot = (conv_write + row) % conv_ring_slots;
+            float val[4];
+            float sum_sq = 0.0f;
+            #pragma unroll
+            for (uint m = 0u; m < 4u; ++m) {
+                const uint idx = m * 32u + uint(lane);
+                const uint c = key_dim + kh * n + idx;
+                float conv_val = 0.0f;
+                #pragma unroll
+                for (uint jj = 0u; jj < 4u; ++jj) {
+                    const uint p_t = jj + row;
+                    float pv;
+                    if (p_t < 3u) {
+                        const uint rel = 3u - p_t;
+                        const uint r_slot = (conv_write + conv_ring_slots - (rel % conv_ring_slots)) % conv_ring_slots;
+                        pv = arena[args.conv_ring_off + ulong(r_slot) * conv_dim + c];
+                    } else {
+                        pv = arena[args.x_off + ulong(p_t - 3u) * conv_dim + c];
+                    }
+                    conv_val = fma(pv, arena[args.conv_w_off + ulong(c) * 4ul + jj], conv_val);
+                }
+                if (hi < nk && tile == 0u) {
+                    arena[args.conv_ring_off + ulong(w_slot) * conv_dim + c] =
+                        arena[args.x_off + ulong(row) * conv_dim + c];
+                }
+                const float nx = clamp(-conv_val, -88.0f, 88.0f);
+                val[m] = conv_val / (1.0f + exp(nx));
+                sum_sq = fma(val[m], val[m], sum_sq);
+            }
+            const float inv_l2 = rsqrt(simd_sum(sum_sq) + args.eps);
+            #pragma unroll
+            for (uint m = 0u; m < 4u; ++m) {
+                k_sh[row * Q4M_GDN_MAX_N + m * 32u + uint(lane)] = val[m] * inv_l2;
+            }
+        }
+    } else if ((sgid & 3u) == 2u) {
+        const uint r_start = sgid >> 2u;
+        for (uint row = r_start; row < seq; row += 2u) {
+            const uint w_slot = (conv_write + row) % conv_ring_slots;
+            #pragma unroll
+            for (uint m = 0u; m < 4u; ++m) {
+                const uint idx = m * 32u + uint(lane);
+                const uint c = 2u * key_dim + hi * n + idx;
+                float conv_val = 0.0f;
+                #pragma unroll
+                for (uint jj = 0u; jj < 4u; ++jj) {
+                    const uint p_t = jj + row;
+                    float pv;
+                    if (p_t < 3u) {
+                        const uint rel = 3u - p_t;
+                        const uint r_slot = (conv_write + conv_ring_slots - (rel % conv_ring_slots)) % conv_ring_slots;
+                        pv = arena[args.conv_ring_off + ulong(r_slot) * conv_dim + c];
+                    } else {
+                        pv = arena[args.x_off + ulong(p_t - 3u) * conv_dim + c];
+                    }
+                    conv_val = fma(pv, arena[args.conv_w_off + ulong(c) * 4ul + jj], conv_val);
+                }
+                if (tile == 0u) {
+                    arena[args.conv_ring_off + ulong(w_slot) * conv_dim + c] =
+                        arena[args.x_off + ulong(row) * conv_dim + c];
+                }
+                const float nx = clamp(-conv_val, -88.0f, 88.0f);
+                v_sh[row * Q4M_GDN_MAX_N + idx] = conv_val / (1.0f + exp(nx));
+            }
+        }
+    } else if (sgid == 3u && uint(lane) < seq) {
+        const uint ti = uint(lane);
+        const uint gb_idx = ti * heads + hi;
+        const float a = arena[args.alpha_off + gb_idx] + arena[args.dt_bias_off + hi];
+        const float sp = (a > 20.0f) ? a : log(1.0f + exp(a));
+        float g_val = arena[args.ssm_a_off + hi] * sp;
+        const float bv = arena[args.beta_off + gb_idx];
+        const float nx = clamp(-bv, -88.0f, 88.0f);
+        float b_val = 1.0f / (1.0f + exp(nx));
+        float keep = 1.0f;
+        if (args.has_pad != 0u) {
+            keep = arena[args.pad_off + ti];
+            g_val *= keep;
+            b_val *= keep;
+        }
+        pad_sh[ti] = keep;
+        g_exp_sh[ti] = exp(g_val);
+        beta_sh[ti] = b_val;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Phase 2: replay deferred ring updates, flush state when due, step seq tokens, append new deltas to ring.
+    const ulong state_base = args.state_off + ulong(hi) * n * n;
+    device float* state_rw = arena + state_base;
+    device float* out_dst = arena + args.dst_off;
+
+    if (tiles_per_head == 4u) {
+        const uint r_g = uint(lane) >> 2u;
+        const uint ql = uint(lane) & 3u;
+        const uint col_base = tile * 32u + uint(sgid) * 4u;
+        const uint col = col_base + ql;
+        float s_col[16];
+
+        #pragma unroll
+        for (uint blk = 0u; blk < 4u; ++blk) {
+            const uint ld_row = blk * 32u + uint(lane);
+            const float4 sv = *(device const float4*)(state_rw + ulong(ld_row) * n + col_base);
+            float c0 = sv.x, c1 = sv.y, c2 = sv.z, c3 = sv.w;
+            q4m_cf_xpose_4x4(c0, c1, c2, c3, ql);
+            s_col[blk * 4u + 0u] = c0;
+            s_col[blk * 4u + 1u] = c1;
+            s_col[blk * 4u + 2u] = c2;
+            s_col[blk * 4u + 3u] = c3;
+        }
+
+        for (uint p = 0u; p < replay_count; ++p) {
+            uint slot = replay_start + p;
+            if (slot >= ring_slots) slot %= ring_slots;
+            const ulong slot_base = args.ring_off + ulong(slot) * slot_stride;
+            const ulong k_slot = slot_base + ulong(hi) * n;
+            const ulong d_slot = slot_base + ulong(hs_n) + ulong(hi) * n;
+            const ulong g_slot = slot_base + 2ul * ulong(hs_n) + ulong(hi);
+            const float g_exp = arena[g_slot];
+            const float delta_c = arena[d_slot + col];
+            #pragma unroll
+            for (uint blk = 0u; blk < 4u; ++blk) {
+                const uint r0 = blk * 32u + r_g * 4u;
+                #pragma unroll
+                for (uint sub = 0u; sub < 4u; ++sub) {
+                    const float s = s_col[blk * 4u + sub] * g_exp;
+                    s_col[blk * 4u + sub] = fma(arena[k_slot + r0 + sub], delta_c, s);
+                }
+            }
+        }
+
+        if (flush_flag != 0u) {
+            #pragma unroll
+            for (uint blk = 0u; blk < 4u; ++blk) {
+                const uint st_row = blk * 32u + uint(lane);
+                float c0 = s_col[blk * 4u + 0u];
+                float c1 = s_col[blk * 4u + 1u];
+                float c2 = s_col[blk * 4u + 2u];
+                float c3 = s_col[blk * 4u + 3u];
+                q4m_cf_xpose_4x4(c0, c1, c2, c3, ql);
+                *(device float4*)(state_rw + ulong(st_row) * n + col_base) =
+                    float4(c0, c1, c2, c3);
+            }
+        }
+
+        for (uint ti = 0u; ti < seq; ++ti) {
+            if (args.has_pad != 0u && pad_sh[ti] < 0.5f) {
+                threadgroup const float* q_ptr = q_sh + ti * Q4M_GDN_MAX_N;
+                float q_acc = 0.0f;
+                #pragma unroll
+                for (uint blk = 0u; blk < 4u; ++blk) {
+                    const uint r0 = blk * 32u + r_g * 4u;
+                    #pragma unroll
+                    for (uint sub = 0u; sub < 4u; ++sub) {
+                        q_acc = fma(s_col[blk * 4u + sub], q_ptr[r0 + sub], q_acc);
+                    }
+                }
+                q_acc += simd_shuffle_xor(q_acc, 4);
+                q_acc += simd_shuffle_xor(q_acc, 8);
+                q_acc += simd_shuffle_xor(q_acc, 16);
+                if (r_g == 0u) {
+                    out_dst[ulong(ti) * hs_n + hi * n + col] = q_acc;
+                }
+                continue;
+            }
+            threadgroup const float* k_ptr = k_sh + ti * Q4M_GDN_MAX_N;
+            threadgroup const float* q_ptr = q_sh + ti * Q4M_GDN_MAX_N;
+            uint w_slot = write_start + ti;
+            if (w_slot >= ring_slots) w_slot %= ring_slots;
+            const ulong w_base = args.ring_off + ulong(w_slot) * slot_stride;
+            const ulong wk_slot = w_base + ulong(hi) * n;
+            const ulong wd_slot = w_base + ulong(hs_n) + ulong(hi) * n;
+            const ulong wg_slot = w_base + 2ul * ulong(hs_n) + ulong(hi);
+
+            const float g_exp = g_exp_sh[ti];
+            const float beta_t = beta_sh[ti];
+            float sk = 0.0f;
+            #pragma unroll
+            for (uint blk = 0u; blk < 4u; ++blk) {
+                const uint r0 = blk * 32u + r_g * 4u;
+                #pragma unroll
+                for (uint sub = 0u; sub < 4u; ++sub) {
+                    const float s = s_col[blk * 4u + sub] * g_exp;
+                    s_col[blk * 4u + sub] = s;
+                    sk = fma(s, k_ptr[r0 + sub], sk);
+                }
+            }
+            sk += simd_shuffle_xor(sk, 4);
+            sk += simd_shuffle_xor(sk, 8);
+            sk += simd_shuffle_xor(sk, 16);
+
+            const float delta = (v_sh[ti * Q4M_GDN_MAX_N + col] - sk) * beta_t;
+            float q_acc = 0.0f;
+            #pragma unroll
+            for (uint blk = 0u; blk < 4u; ++blk) {
+                const uint r0 = blk * 32u + r_g * 4u;
+                #pragma unroll
+                for (uint sub = 0u; sub < 4u; ++sub) {
+                    const float s_new = fma(k_ptr[r0 + sub], delta, s_col[blk * 4u + sub]);
+                    s_col[blk * 4u + sub] = s_new;
+                    q_acc = fma(s_new, q_ptr[r0 + sub], q_acc);
+                }
+            }
+            q_acc += simd_shuffle_xor(q_acc, 4);
+            q_acc += simd_shuffle_xor(q_acc, 8);
+            q_acc += simd_shuffle_xor(q_acc, 16);
+            if (r_g == 0u) {
+                arena[wd_slot + col] = delta;
+                out_dst[ulong(ti) * hs_n + hi * n + col] = q_acc;
+            }
+            if (tile == 0u && uint(sgid) < 4u) {
+                const uint k_idx = uint(sgid) * 32u + uint(lane);
+                arena[wk_slot + k_idx] = k_ptr[k_idx];
+                if (sgid == 0u && lane == 0u) {
+                    arena[wg_slot] = g_exp;
+                }
+            }
+        }
+        return;
+    }
+
+    const uint half_w = uint(lane) >> 4u;
+    const uint h_lane = uint(lane) & 15u;
+    const uint r_g = h_lane >> 2u;
+    const uint ql = h_lane & 3u;
+
+    const uint pass_start = (tiles_per_head >= 2u) ? tile : 0u;
+    const uint pass_end = (tiles_per_head >= 2u) ? (tile + 1u) : 2u;
+    for (uint pass = pass_start; pass < pass_end; ++pass) {
+        const uint col_base = pass * 64u + uint(sgid) * 8u + half_w * 4u;
+        const uint col = col_base + ql;
+        float s_col[32];
+
+        #pragma unroll
+        for (uint blk = 0u; blk < 8u; ++blk) {
+            const uint ld_row = blk * 16u + h_lane;
+            const float4 sv = *(device const float4*)(state_rw + ulong(ld_row) * n + col_base);
+            float c0 = sv.x, c1 = sv.y, c2 = sv.z, c3 = sv.w;
+            q4m_cf_xpose_4x4(c0, c1, c2, c3, ql);
+            s_col[blk * 4u + 0u] = c0;
+            s_col[blk * 4u + 1u] = c1;
+            s_col[blk * 4u + 2u] = c2;
+            s_col[blk * 4u + 3u] = c3;
+        }
+
+        for (uint p = 0u; p < replay_count; ++p) {
+            uint slot = replay_start + p;
+            if (slot >= ring_slots) slot %= ring_slots;
+            const ulong slot_base = args.ring_off + ulong(slot) * slot_stride;
+            const ulong k_slot = slot_base + ulong(hi) * n;
+            const ulong d_slot = slot_base + ulong(hs_n) + ulong(hi) * n;
+            const ulong g_slot = slot_base + 2ul * ulong(hs_n) + ulong(hi);
+            const float g_exp = arena[g_slot];
+            const float delta_c = arena[d_slot + col];
+            #pragma unroll
+            for (uint blk = 0u; blk < 8u; ++blk) {
+                const uint r0 = blk * 16u + r_g * 4u;
+                #pragma unroll
+                for (uint sub = 0u; sub < 4u; ++sub) {
+                    const float s = s_col[blk * 4u + sub] * g_exp;
+                    s_col[blk * 4u + sub] = fma(arena[k_slot + r0 + sub], delta_c, s);
+                }
+            }
+        }
+
+        if (flush_flag != 0u) {
+            #pragma unroll
+            for (uint blk = 0u; blk < 8u; ++blk) {
+                const uint st_row = blk * 16u + h_lane;
+                float c0 = s_col[blk * 4u + 0u];
+                float c1 = s_col[blk * 4u + 1u];
+                float c2 = s_col[blk * 4u + 2u];
+                float c3 = s_col[blk * 4u + 3u];
+                q4m_cf_xpose_4x4(c0, c1, c2, c3, ql);
+                *(device float4*)(state_rw + ulong(st_row) * n + col_base) =
+                    float4(c0, c1, c2, c3);
+            }
+        }
+
+        for (uint ti = 0u; ti < seq; ++ti) {
+            if (args.has_pad != 0u && pad_sh[ti] < 0.5f) {
+                threadgroup const float* q_ptr = q_sh + ti * Q4M_GDN_MAX_N;
+                float q_acc = 0.0f;
+                #pragma unroll
+                for (uint blk = 0u; blk < 8u; ++blk) {
+                    const uint r0 = blk * 16u + r_g * 4u;
+                    #pragma unroll
+                    for (uint sub = 0u; sub < 4u; ++sub) {
+                        q_acc = fma(s_col[blk * 4u + sub], q_ptr[r0 + sub], q_acc);
+                    }
+                }
+                q_acc += simd_shuffle_xor(q_acc, 4);
+                q_acc += simd_shuffle_xor(q_acc, 8);
+                if (r_g == 0u) {
+                    out_dst[ulong(ti) * hs_n + hi * n + col] = q_acc;
+                }
+                continue;
+            }
+            threadgroup const float* k_ptr = k_sh + ti * Q4M_GDN_MAX_N;
+            threadgroup const float* q_ptr = q_sh + ti * Q4M_GDN_MAX_N;
+            uint w_slot = write_start + ti;
+            if (w_slot >= ring_slots) w_slot %= ring_slots;
+            const ulong w_base = args.ring_off + ulong(w_slot) * slot_stride;
+            const ulong wk_slot = w_base + ulong(hi) * n;
+            const ulong wd_slot = w_base + ulong(hs_n) + ulong(hi) * n;
+            const ulong wg_slot = w_base + 2ul * ulong(hs_n) + ulong(hi);
+
+            const float g_exp = g_exp_sh[ti];
+            const float beta_t = beta_sh[ti];
+            float sk = 0.0f;
+            #pragma unroll
+            for (uint blk = 0u; blk < 8u; ++blk) {
+                const uint r0 = blk * 16u + r_g * 4u;
+                #pragma unroll
+                for (uint sub = 0u; sub < 4u; ++sub) {
+                    const float s = s_col[blk * 4u + sub] * g_exp;
+                    s_col[blk * 4u + sub] = s;
+                    sk = fma(s, k_ptr[r0 + sub], sk);
+                }
+            }
+            sk += simd_shuffle_xor(sk, 4);
+            sk += simd_shuffle_xor(sk, 8);
+
+            const float delta = (v_sh[ti * Q4M_GDN_MAX_N + col] - sk) * beta_t;
+            float q_acc = 0.0f;
+            #pragma unroll
+            for (uint blk = 0u; blk < 8u; ++blk) {
+                const uint r0 = blk * 16u + r_g * 4u;
+                #pragma unroll
+                for (uint sub = 0u; sub < 4u; ++sub) {
+                    const float s_new = fma(k_ptr[r0 + sub], delta, s_col[blk * 4u + sub]);
+                    s_col[blk * 4u + sub] = s_new;
+                    q_acc = fma(s_new, q_ptr[r0 + sub], q_acc);
+                }
+            }
+            q_acc += simd_shuffle_xor(q_acc, 4);
+            q_acc += simd_shuffle_xor(q_acc, 8);
+            if (r_g == 0u) {
+                arena[wd_slot + col] = delta;
+                out_dst[ulong(ti) * hs_n + hi * n + col] = q_acc;
+            }
+            if (pass == 0u && uint(sgid) < 4u) {
+                const uint k_idx = uint(sgid) * 32u + uint(lane);
+                arena[wk_slot + k_idx] = k_ptr[k_idx];
+                if (sgid == 0u && lane == 0u) {
+                    arena[wg_slot] = g_exp;
+                }
             }
         }
     }

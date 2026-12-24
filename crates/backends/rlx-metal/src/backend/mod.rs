@@ -556,11 +556,7 @@ impl MetalExecutable {
             let ku = *k as usize;
             let nu = *n as usize;
             let shape_ok = if use_f16_mma {
-                (2..=16).contains(&mu)
-                    && ku >= 512
-                    && ku.is_multiple_of(32)
-                    && nu >= 256
-                    && nu.is_multiple_of(32)
+                (2..=16).contains(&mu) && ku >= 512 && ku.is_multiple_of(32) && nu >= 256
             } else {
                 (1..=8).contains(&mu) && ku >= 512 && nu >= 512 && nu.is_multiple_of(16)
             };
@@ -903,6 +899,14 @@ impl MetalExecutable {
             mpsgraph: self.mps_plan.is_some(),
             mpsgraph_hybrid: self.mps_hybrid.is_some(),
         }
+    }
+
+    pub fn thunk_names(&self) -> Vec<&'static str> {
+        self.schedule
+            .thunks
+            .iter()
+            .map(crate::thunk::thunk_name)
+            .collect()
     }
 }
 
@@ -1347,11 +1351,13 @@ impl MetalExecutable {
 
     /// Copy named resident GPU handles from another `MetalExecutable` in unified
     /// memory, avoiding any D2H+H2D round-trip when switching chunk/verify shapes.
+    /// Uses a single batched Metal blit encoder for handles totaling `>= 64 KiB`.
     pub fn copy_gpu_handles_from(&mut self, src: &Self, names: &[&str]) -> bool {
         if names.is_empty() {
             return false;
         }
-        let mut pairs: Vec<(NodeId, NodeId, &str)> = Vec::with_capacity(names.len());
+        let mut pairs: Vec<(NodeId, NodeId, &str, usize)> = Vec::with_capacity(names.len());
+        let mut total_bytes: u64 = 0;
         for &name in names {
             if !src.gpu_handle_resident.contains(name) {
                 return false;
@@ -1373,10 +1379,47 @@ impl MetalExecutable {
             if src_cap == 0 || src_cap != dst_cap {
                 return false;
             }
-            pairs.push((src_id, dst_id, name));
+            let elem_size = self.arena.dtype(dst_id).size_bytes().max(1);
+            let bytes = dst_cap * elem_size;
+            total_bytes = total_bytes.saturating_add(bytes as u64);
+            pairs.push((src_id, dst_id, name, bytes));
         }
-        for (src_id, dst_id, name) in pairs {
-            self.arena.copy_node_bytes_from(dst_id, &src.arena, src_id);
+        if total_bytes >= 65_536
+            && let Some(dev) = crate::device::metal_device()
+        {
+            let cb = dev.queue.new_command_buffer();
+            let blit = cb.new_blit_command_encoder();
+            let same_buf = std::ptr::eq(src.arena.buffer.as_ptr(), self.arena.buffer.as_ptr());
+            let mut encoded = 0usize;
+            for &(src_id, dst_id, _, bytes) in &pairs {
+                if bytes == 0 {
+                    continue;
+                }
+                let src_off = src.arena.byte_offset(src_id) as u64;
+                let dst_off = self.arena.byte_offset(dst_id) as u64;
+                if same_buf && src_off == dst_off {
+                    continue;
+                }
+                blit.copy_from_buffer(
+                    &src.arena.buffer,
+                    src_off,
+                    &self.arena.buffer,
+                    dst_off,
+                    bytes as u64,
+                );
+                encoded += 1;
+            }
+            blit.end_encoding();
+            if encoded > 0 {
+                cb.commit();
+                cb.wait_until_completed();
+            }
+        } else {
+            for &(src_id, dst_id, _, _) in &pairs {
+                self.arena.copy_node_bytes_from(dst_id, &src.arena, src_id);
+            }
+        }
+        for (_, _, name, _) in pairs {
             self.gpu_handle_resident.insert(name.to_string());
             self.gpu_handles.insert(name.to_string(), Vec::new());
         }

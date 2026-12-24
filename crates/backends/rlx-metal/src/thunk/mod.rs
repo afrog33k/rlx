@@ -1085,6 +1085,16 @@ pub enum Thunk {
         scale_gate: Option<usize>,
         scale_up: Option<usize>,
     },
+    /// Fused Q8_0 `gate + up + SwiGLU` MMA kernel (`m in 1..=8, k % 128 == 0, n % 8 == 0`).
+    Q8_0GateUpSwiGluM8 {
+        x: usize,
+        gate_w: usize,
+        up_w: usize,
+        dst: usize,
+        m: u32,
+        k_dim: u32,
+        n: u32,
+    },
     /// Fused Rung B `w13 + SwiGLU -> half` grouped steel MoE (`BM=32, BN=64`).
     MoeW13SwiGluGguf {
         input: usize,
@@ -1429,6 +1439,10 @@ pub enum Thunk {
     /// Qwen4 3-into-1 fused Conv1d + GDN prep + GatedDeltaNet (`<= 24.2 KiB` TG SMEM, ICB-safe).
     Qwen4GdnLazyFused3 {
         args: crate::qwen4_prep::Qwen4GdnFused3Args,
+    },
+    /// Qwen4 3-into-1 deferred GDN ring-tape Conv1dRing + GDN prep + LazyGDN (`<= 24.2 KiB` TG SMEM, ICB-safe).
+    Qwen4GdnLazyRingFused3 {
+        args: crate::qwen4_prep::Qwen4GdnLazyRingFused3Args,
     },
     /// Qwen4 fused GDN post-scan RMSNorm(scan, gamma, eps) * SiLU/Sigmoid(z) (`0 B` TG SMEM, ICB-safe).
     Qwen4GdnGatedRmsNorm {
@@ -2780,6 +2794,7 @@ pub fn thunk_name(t: &Thunk) -> &'static str {
         Thunk::RngUniform { .. } => "rng_uniform",
         Thunk::GatedDeltaNet { .. } => "gated_delta_net",
         Thunk::Qwen4GdnLazyFused3 { .. } => "qwen4_gdn_lazy_fused3",
+        Thunk::Qwen4GdnLazyRingFused3 { .. } => "qwen4_gdn_lazy_ring_fused3",
         Thunk::Qwen4GdnGatedRmsNorm { .. } => "qwen4_gdn_gated_rms_norm",
         Thunk::Qwen4HcCollapse { .. } => "qwen4_hc_collapse",
         Thunk::Qwen4HcCombineRmsNormMix { .. } => "qwen4_hc_combine_rms_norm_mix",
@@ -2809,6 +2824,7 @@ pub fn thunk_name(t: &Thunk) -> &'static str {
         Thunk::SplineActivationBackwardCoeff { .. } => "spline_activation_backward_coeff",
         Thunk::DequantGroupedMatMulGguf { .. } => "dequant_grouped_matmul_gguf",
         Thunk::MoeGateUpSwiGluGguf { .. } => "moe_gate_up_swiglu_gguf",
+        Thunk::Q8_0GateUpSwiGluM8 { .. } => "q8_0_gate_up_swiglu_m8",
         Thunk::MoeGateUpSwiGluSteelGguf { .. } => "moe_gate_up_swiglu_steel_gguf",
         Thunk::MoeW13SwiGluGguf { .. } => "moe_w13_swiglu_gguf",
         Thunk::MoeSteelGroupedGguf { .. } => "moe_steel_grouped_gguf",
@@ -2920,6 +2936,7 @@ impl Thunk {
             // safe lets bucketed decode bypass whole-graph MPSGraph.
             Thunk::GatedDeltaNet { .. }
             | Thunk::Qwen4GdnLazyFused3 { .. }
+            | Thunk::Qwen4GdnLazyRingFused3 { .. }
             | Thunk::Qwen4GdnGatedRmsNorm { .. }
             | Thunk::Qwen4HcCollapse { .. }
             | Thunk::Qwen4HcCombineRmsNormMix { .. }
@@ -2936,6 +2953,7 @@ impl Thunk {
             | Thunk::DequantMatMulGguf { .. }
             | Thunk::DequantGroupedMatMulGguf { .. }
             | Thunk::MoeGateUpSwiGluGguf { .. }
+            | Thunk::Q8_0GateUpSwiGluM8 { .. }
             | Thunk::MoeGateUpSwiGluSteelGguf { .. }
             | Thunk::MoeW13SwiGluGguf { .. }
             | Thunk::MoeSteelGroupedGguf { .. }
@@ -3643,6 +3661,13 @@ fn mlp_io(t: &Thunk) -> Option<(Vec<usize>, Vec<usize>)> {
             }
             (reads, vec![*dst])
         }
+        Q8_0GateUpSwiGluM8 {
+            x,
+            gate_w,
+            up_w,
+            dst,
+            ..
+        } => (vec![*x, *gate_w, *up_w], vec![*dst]),
         SynthMatMul {
             x,
             indices,
@@ -3953,6 +3978,28 @@ pub(crate) fn hazard_io(
         ];
         return Some((reads, writes));
     }
+    if let Thunk::Q8_0GateUpSwiGluM8 {
+        x,
+        gate_w,
+        up_w,
+        dst,
+        m,
+        k_dim,
+        n,
+    } = t
+    {
+        let mut reads = vec![ByteRange::new(*x, *m as usize * *k_dim as usize * 4)];
+        if !is_weight_off(*gate_w) {
+            reads.push(ByteRange::new(*gate_w, 0));
+        }
+        if !is_weight_off(*up_w) {
+            reads.push(ByteRange::new(*up_w, 0));
+        }
+        return Some((
+            reads,
+            vec![ByteRange::new(*dst, *m as usize * *n as usize * 4)],
+        ));
+    }
     if matches!(
         t,
         Thunk::MoeGateUpSwiGluSteelGguf { .. }
@@ -4038,7 +4085,10 @@ pub(crate) fn hazard_io(
     {
         let rb = *outer as usize * *src_axis as usize * hf(*dt);
         let wb = *outer as usize * *len as usize * hf(*dt);
-        return Some((vec![ByteRange::new(*src, rb)], vec![ByteRange::new(*dst, wb)]));
+        return Some((
+            vec![ByteRange::new(*src, rb)],
+            vec![ByteRange::new(*dst, wb)],
+        ));
     }
     if let Thunk::SplitLastAxis {
         src,
@@ -4051,7 +4101,10 @@ pub(crate) fn hazard_io(
         let rb = *outer as usize * *src_axis as usize * hf(*dt);
         let mut writes = Vec::with_capacity(segments.len());
         for (o, _, len) in segments.iter() {
-            writes.push(ByteRange::new(*o, *outer as usize * *len as usize * hf(*dt)));
+            writes.push(ByteRange::new(
+                *o,
+                *outer as usize * *len as usize * hf(*dt),
+            ));
         }
         return Some((vec![ByteRange::new(*src, rb)], writes));
     }
@@ -4083,7 +4136,11 @@ pub(crate) fn hazard_io(
         ));
     }
     if let Thunk::Transpose {
-        src, dst, total, half, ..
+        src,
+        dst,
+        total,
+        half,
+        ..
     } = t
     {
         let b = *total as usize * if *half { 2 } else { 4 };
@@ -4131,21 +4188,44 @@ pub(crate) fn hazard_io(
     } = t
     {
         let b = *rows as usize * *cols as usize * hf(*dt);
-        return Some((vec![ByteRange::new(*src, b)], vec![ByteRange::new(*data, b)]));
+        return Some((
+            vec![ByteRange::new(*src, b)],
+            vec![ByteRange::new(*data, b)],
+        ));
     }
     if let Thunk::RmsNorm {
-        src, g, b, dst, rows, h, dt, ..
+        src,
+        g,
+        b,
+        dst,
+        rows,
+        h,
+        dt,
+        ..
     } = t
     {
         let rb = *rows as usize * *h as usize * hf(*dt);
         let hb = *h as usize * hf(*dt);
         return Some((
-            vec![ByteRange::new(*src, rb), ByteRange::new(*g, hb), ByteRange::new(*b, hb)],
+            vec![
+                ByteRange::new(*src, rb),
+                ByteRange::new(*g, hb),
+                ByteRange::new(*b, hb),
+            ],
             vec![ByteRange::new(*dst, rb)],
         ));
     }
     if let Thunk::FusedResidualRmsNorm {
-        x, res, g, b, out, rows, h, dt, sum_out, ..
+        x,
+        res,
+        g,
+        b,
+        out,
+        rows,
+        h,
+        dt,
+        sum_out,
+        ..
     } = t
     {
         let rb = *rows as usize * *h as usize * hf(*dt);
@@ -4165,7 +4245,14 @@ pub(crate) fn hazard_io(
         ));
     }
     if let Thunk::GatedResidual {
-        x, y, gate, out, rows, h, dt, ..
+        x,
+        y,
+        gate,
+        out,
+        rows,
+        h,
+        dt,
+        ..
     } = t
     {
         let b = *rows as usize * *h as usize * hf(*dt);
@@ -4178,10 +4265,21 @@ pub(crate) fn hazard_io(
             vec![ByteRange::new(*out, b)],
         ));
     }
-    if let Thunk::BiasAdd { src, bias, dst, m, n, dt } = t {
+    if let Thunk::BiasAdd {
+        src,
+        bias,
+        dst,
+        m,
+        n,
+        dt,
+    } = t
+    {
         let eb = hf(*dt);
         return Some((
-            vec![ByteRange::new(*src, *m as usize * *n as usize * eb), ByteRange::new(*bias, *n as usize * eb)],
+            vec![
+                ByteRange::new(*src, *m as usize * *n as usize * eb),
+                ByteRange::new(*bias, *n as usize * eb),
+            ],
             vec![ByteRange::new(*dst, *m as usize * *n as usize * eb)],
         ));
     }
@@ -4201,10 +4299,16 @@ pub(crate) fn hazard_io(
             ByteRange::new(args.dt_bias_off as usize * 4, nv_bytes),
         ];
         if args.has_conv_carry != 0 {
-            reads.push(ByteRange::new(args.conv_in_off as usize * 4, 3 * conv_dim * 4));
+            reads.push(ByteRange::new(
+                args.conv_in_off as usize * 4,
+                3 * conv_dim * 4,
+            ));
         }
         if args.has_pad != 0 {
-            reads.push(ByteRange::new(args.pad_off as usize * 4, args.seq as usize * 4));
+            reads.push(ByteRange::new(
+                args.pad_off as usize * 4,
+                args.seq as usize * 4,
+            ));
         }
         let dst_elems = args.seq as usize * args.nv as usize * n_state;
         let ckpt_elems = if args.save_checkpoints != 0 {
@@ -4231,6 +4335,44 @@ pub(crate) fn hazard_io(
         }
         return Some((reads, writes));
     }
+    if let Thunk::Qwen4GdnLazyRingFused3 { args } = t {
+        let n_state = crate::qwen4_prep::QWEN4_GDN_STATE_SIZE;
+        let conv_dim = (2 * args.nk as usize + args.nv as usize) * n_state;
+        let x_bytes = args.seq as usize * conv_dim * 4;
+        let conv_w_bytes = conv_dim * 4 * 4;
+        let gb_bytes = args.seq as usize * args.nv as usize * 4;
+        let nv_bytes = args.nv as usize * 4;
+        let conv_ring_bytes = args.conv_ring_slots as usize * conv_dim * 4;
+        let st_bytes = args.nv as usize * n_state * n_state * 4;
+        let ring_stride = 2 * args.nv as usize * n_state + args.nv as usize;
+        let ring_bytes = args.ring_slots as usize * ring_stride * 4;
+        let dst_bytes = args.seq as usize * args.nv as usize * n_state * 4;
+        let mut reads = vec![
+            ByteRange::new(args.x_off as usize * 4, x_bytes),
+            ByteRange::new(args.conv_w_off as usize * 4, conv_w_bytes),
+            ByteRange::new(args.alpha_off as usize * 4, gb_bytes),
+            ByteRange::new(args.beta_off as usize * 4, gb_bytes),
+            ByteRange::new(args.ssm_a_off as usize * 4, nv_bytes),
+            ByteRange::new(args.dt_bias_off as usize * 4, nv_bytes),
+            ByteRange::new(args.conv_ring_off as usize * 4, conv_ring_bytes),
+            ByteRange::new(args.state_off as usize * 4, st_bytes),
+            ByteRange::new(args.ring_off as usize * 4, ring_bytes),
+            ByteRange::new(args.ctrl_off as usize * 4, 5 * 4),
+        ];
+        if args.has_pad != 0 {
+            reads.push(ByteRange::new(
+                args.pad_off as usize * 4,
+                args.seq as usize * 4,
+            ));
+        }
+        let writes = vec![
+            ByteRange::new(args.dst_off as usize * 4, dst_bytes),
+            ByteRange::new(args.conv_ring_off as usize * 4, conv_ring_bytes),
+            ByteRange::new(args.state_off as usize * 4, st_bytes),
+            ByteRange::new(args.ring_off as usize * 4, ring_bytes),
+        ];
+        return Some((reads, writes));
+    }
     if let Thunk::Qwen4GdnGatedRmsNorm { args } = t {
         let b = args.rows as usize * args.n as usize * 4;
         let gb = args.n as usize * 4;
@@ -4244,16 +4386,28 @@ pub(crate) fn hazard_io(
         ));
     }
     if let Thunk::TopK {
-        src, dst, outer, axis_dim, k,
+        src,
+        dst,
+        outer,
+        axis_dim,
+        k,
     } = t
     {
         return Some((
-            vec![ByteRange::new(*src, *outer as usize * *axis_dim as usize * 4)],
+            vec![ByteRange::new(
+                *src,
+                *outer as usize * *axis_dim as usize * 4,
+            )],
             vec![ByteRange::new(*dst, *outer as usize * *k as usize * 4)],
         ));
     }
     if let Thunk::BinaryFull {
-        lhs, rhs, dst, len, dt, ..
+        lhs,
+        rhs,
+        dst,
+        len,
+        dt,
+        ..
     } = t
     {
         let b = *len as usize * hf(*dt);
@@ -4287,15 +4441,65 @@ pub(crate) fn hazard_io(
             (max_idx + 1) * eb
         };
         return Some((
-            vec![ByteRange::new(*lhs, span(lhs_strides)), ByteRange::new(*rhs, span(rhs_strides))],
+            vec![
+                ByteRange::new(*lhs, span(lhs_strides)),
+                ByteRange::new(*rhs, span(rhs_strides)),
+            ],
             vec![ByteRange::new(*dst, *len as usize * eb)],
+        ));
+    }
+    if let Thunk::Reduce {
+        src,
+        dst,
+        outer,
+        reduced,
+        inner,
+        dt,
+        ..
+    } = t
+    {
+        let eb = hf(*dt);
+        let rb = *outer as usize * *reduced as usize * *inner as usize * eb;
+        let wb = *outer as usize * *inner as usize * eb;
+        return Some((
+            vec![ByteRange::new(*src, rb)],
+            vec![ByteRange::new(*dst, wb)],
+        ));
+    }
+    if let Thunk::ActivationOut {
+        src,
+        dst,
+        len,
+        dt,
+        ..
+    } = t
+    {
+        let b = *len as usize * hf(*dt);
+        return Some((
+            vec![ByteRange::new(*src, b)],
+            vec![ByteRange::new(*dst, b)],
+        ));
+    }
+    if let Thunk::ActivationInPlace { data, len, dt, .. } = t {
+        let b = *len as usize * hf(*dt);
+        return Some((
+            vec![ByteRange::new(*data, b)],
+            vec![ByteRange::new(*data, b)],
         ));
     }
     let (reads, writes) = mlp_io(t)?;
     let at = |o: &usize| ByteRange::new(*o, 0);
     Some((
-        reads.iter().filter(|o| !is_weight_off(**o)).map(at).collect(),
-        writes.iter().filter(|o| !is_weight_off(**o)).map(at).collect(),
+        reads
+            .iter()
+            .filter(|o| !is_weight_off(**o))
+            .map(at)
+            .collect(),
+        writes
+            .iter()
+            .filter(|o| !is_weight_off(**o))
+            .map(at)
+            .collect(),
     ))
 }
 
@@ -4390,10 +4594,15 @@ pub(crate) fn concurrent_barrier_set(
                 let waw = ranges_hazard(&writes, &wave_writes);
                 if prev_opaque || raw || war || waw {
                     if trace_reasons {
-                        if prev_opaque { n_opq += 1; }
-                        else if raw { n_raw += 1; }
-                        else if war { n_war += 1; }
-                        else if waw { n_waw += 1; }
+                        if prev_opaque {
+                            n_opq += 1;
+                        } else if raw {
+                            n_raw += 1;
+                        } else if war {
+                            n_war += 1;
+                        } else if waw {
+                            n_waw += 1;
+                        }
                     }
                     barriers.insert(i);
                     wave_reads.clear();
@@ -4408,7 +4617,13 @@ pub(crate) fn concurrent_barrier_set(
     if trace_reasons {
         eprintln!(
             "[icb-hazard] range={}..{} barriers={} (raw={} war={} waw={} opaque={})",
-            start, end, barriers.len(), n_raw, n_war, n_waw, n_opq
+            start,
+            end,
+            barriers.len(),
+            n_raw,
+            n_war,
+            n_waw,
+            n_opq
         );
     }
     barriers
@@ -5172,7 +5387,8 @@ pub(crate) fn fuse_moe_iq4xs_gate_up_swiglu(thunks: &mut [Thunk], values: &SlotV
             continue;
         };
         let other_dst = if act_src == g_dst { u_dst } else { g_dst };
-        if blen != mn || !((lhs == s_dst && rhs == other_dst) || (lhs == other_dst && rhs == s_dst)) {
+        if blen != mn || !((lhs == s_dst && rhs == other_dst) || (lhs == other_dst && rhs == s_dst))
+        {
             continue;
         }
         if !values.dead(thunks, i, g_dst, &[a, b], b)
@@ -5204,6 +5420,234 @@ pub(crate) fn fuse_moe_iq4xs_gate_up_swiglu(thunks: &mut [Thunk], values: &SlotV
         thunks[j] = Thunk::Nop;
         thunks[a] = Thunk::Nop;
         thunks[b] = Thunk::Nop;
+    }
+}
+
+/// Fuses shared-expert / parallel small-M Q8_0 `gate + up + Silu * Mul` pairs into
+/// [`Thunk::Q8_0GateUpSwiGluM8`], scanning across intervening MoE thunks with `hazard_io`
+/// and placing the fused dispatch at `b` (`Mul`). Opt-out: `RLX_Q8_GATE_UP_FUSE=0`.
+pub(crate) fn fuse_q8_0_gate_up_swiglu_m8(thunks: &mut [Thunk], values: &SlotValues) {
+    if rlx_ir::env::var("RLX_Q8_GATE_UP_FUSE").as_deref() == Some("0")
+        || !crate::backend::encode::ops::m8_mma()
+    {
+        return;
+    }
+    use rlx_ir::arena_range::ByteRange;
+
+    let io_safe_scan = |range: std::ops::Range<usize>,
+                        skip: &[usize],
+                        thunks: &[Thunk],
+                        check_writes: &[ByteRange],
+                        forbidden_reads: &[ByteRange]|
+     -> bool {
+        for idx in range {
+            if skip.contains(&idx) || matches!(thunks[idx], Thunk::Nop) {
+                continue;
+            }
+            let Some((reads, writes)) = hazard_io(&thunks[idx]) else {
+                return false;
+            };
+            if !forbidden_reads.is_empty() && ranges_hazard(&reads, forbidden_reads) {
+                return false;
+            }
+            for w in &writes {
+                if is_weight_off(w.off) {
+                    continue;
+                }
+                let ext = if w.len > 0 {
+                    *w
+                } else {
+                    let Some(&b) = values.bytes_at.get(&w.off) else {
+                        return false;
+                    };
+                    ByteRange::new(w.off, b)
+                };
+                if ranges_hazard(&[ext], check_writes) {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    let len = thunks.len();
+    for i in 0..len {
+        let Thunk::DequantMatMulGguf {
+            x,
+            w_q: w_gate,
+            dst: g_dst,
+            m,
+            k,
+            n,
+            scheme: rlx_ir::quant::QuantScheme::GgufQ8_0,
+            x_f16: false,
+            dst_f16: false,
+            ..
+        } = thunks[i]
+        else {
+            continue;
+        };
+        if !(2..=8).contains(&m) || !k.is_multiple_of(128) || n == 0 || n > 2048 || !n.is_multiple_of(8)
+        {
+            continue;
+        }
+        if values.produced.get(&i).copied() != Some((g_dst, 1, false)) {
+            continue;
+        }
+        let mn = m.saturating_mul(n);
+        let mk_bytes = m as usize * k as usize * 4;
+        let mn_bytes = mn as usize * 4;
+        let x_range = [ByteRange::new(x, mk_bytes)];
+        let g_range = [ByteRange::new(g_dst, mn_bytes)];
+
+        // Find matching `up` matmul `j` on the same `x`, before `g_dst` is read/overwritten or `x` written.
+        let mut found_j = None;
+        for j in i + 1..len {
+            if matches!(thunks[j], Thunk::Nop) {
+                continue;
+            }
+            if let Thunk::DequantMatMulGguf {
+                x: ux,
+                w_q: w_up,
+                dst: u_dst,
+                m: um,
+                k: uk,
+                n: un,
+                scheme: rlx_ir::quant::QuantScheme::GgufQ8_0,
+                x_f16: false,
+                dst_f16: false,
+                ..
+            } = thunks[j]
+                && ux == x
+                && um == m
+                && uk == k
+                && un == n
+                && u_dst != g_dst
+                && is_weight_off(w_gate) == is_weight_off(w_up)
+                && values.produced.get(&j).copied() == Some((u_dst, 1, false))
+            {
+                found_j = Some((j, w_up, u_dst));
+                break;
+            }
+            if !io_safe_scan(j..j + 1, &[], thunks, &[x_range[0], g_range[0]], &g_range) {
+                break;
+            }
+        }
+        let Some((j, w_up, u_dst)) = found_j else {
+            continue;
+        };
+        let u_range = [ByteRange::new(u_dst, mn_bytes)];
+
+        // Scan forward from `j + 1` across intervening MoE thunks to find `a` (`Silu`).
+        let mut found_a = None;
+        for a in j + 1..len {
+            if matches!(thunks[a], Thunk::Nop) {
+                continue;
+            }
+            if let Thunk::ActivationOut {
+                src: act_src,
+                dst: s_dst,
+                len: alen,
+                act: rlx_ir::op::Activation::Silu,
+                dt: HalfFlag::F32,
+            } = thunks[a]
+                && alen == mn
+                && (act_src == g_dst || act_src == u_dst)
+                && values.produced.get(&a).copied() == Some((s_dst, 1, false))
+            {
+                found_a = Some((a, act_src, s_dst));
+                break;
+            }
+            if !io_safe_scan(
+                a..a + 1,
+                &[],
+                thunks,
+                &[g_range[0], u_range[0]],
+                &[g_range[0], u_range[0]],
+            ) {
+                break;
+            }
+        }
+        let Some((a, act_src, s_dst)) = found_a else {
+            continue;
+        };
+        let other_dst = if act_src == g_dst { u_dst } else { g_dst };
+        let other_range = [ByteRange::new(other_dst, mn_bytes)];
+        let s_range = [ByteRange::new(s_dst, mn_bytes)];
+
+        // Scan forward from `a + 1` to find `b` (`Mul(s_dst, other_dst)`).
+        let mut found_b = None;
+        for b in a + 1..len {
+            if matches!(thunks[b], Thunk::Nop) {
+                continue;
+            }
+            if let Thunk::BinaryFull {
+                lhs,
+                rhs,
+                dst: out_dst,
+                len: blen,
+                op: rlx_ir::op::BinaryOp::Mul,
+                dt: HalfFlag::F32,
+            } = thunks[b]
+                && blen == mn
+                && ((lhs == s_dst && rhs == other_dst) || (lhs == other_dst && rhs == s_dst))
+            {
+                found_b = Some((b, out_dst));
+                break;
+            }
+            if !io_safe_scan(
+                b..b + 1,
+                &[],
+                thunks,
+                &[other_range[0], s_range[0]],
+                &[other_range[0], s_range[0]],
+            ) {
+                break;
+            }
+        }
+        let Some((b, out_dst)) = found_b else {
+            continue;
+        };
+
+        let x_clobbered = !io_safe_scan(j + 1..b, &[], thunks, &x_range, &[]);
+        let out_range = [ByteRange::new(out_dst, mn_bytes)];
+        let place_at_j = if x_clobbered {
+            if !ranges_hazard(&out_range, &x_range)
+                && io_safe_scan(j + 1..b, &[a], thunks, &out_range, &out_range)
+            {
+                true
+            } else {
+                continue;
+            }
+        } else {
+            false
+        };
+
+        let (final_w_gate, final_w_up) = if act_src == g_dst {
+            (w_gate, w_up)
+        } else {
+            (w_up, w_gate)
+        };
+        let fused_thunk = Thunk::Q8_0GateUpSwiGluM8 {
+            x,
+            gate_w: final_w_gate,
+            up_w: final_w_up,
+            dst: out_dst,
+            m,
+            k_dim: k,
+            n,
+        };
+        if place_at_j {
+            thunks[j] = fused_thunk;
+            thunks[i] = Thunk::Nop;
+            thunks[a] = Thunk::Nop;
+            thunks[b] = Thunk::Nop;
+        } else {
+            thunks[b] = fused_thunk;
+            thunks[i] = Thunk::Nop;
+            thunks[j] = Thunk::Nop;
+            thunks[a] = Thunk::Nop;
+        }
     }
 }
 
@@ -5262,7 +5706,9 @@ pub(crate) fn fuse_moe_steel(thunks: &mut [Thunk], values: &SlotValues) {
                     && outer.saturating_mul(dst_axis) == m
                     && inner == k_dim
                     && c_inputs.len() == dst_axis as usize
-                    && c_inputs.iter().all(|&(o, ax)| o == c_inputs[0].0 && ax == 1)
+                    && c_inputs
+                        .iter()
+                        .all(|&(o, ax)| o == c_inputs[0].0 && ax == 1)
                 {
                     let x_src = c_inputs[0].0;
                     let x_bytes = outer as usize * inner as usize * 4;
@@ -5280,9 +5726,7 @@ pub(crate) fn fuse_moe_steel(thunks: &mut [Thunk], values: &SlotValues) {
 
         // Check for standalone `gate + up + SiLU + Mul` (+ `down`) pattern (`GgufIQ4XS`, `m > 64`).
         let mut fused_pair = false;
-        if w13_scale.is_none()
-            && matches!(w13_scheme, rlx_ir::quant::QuantScheme::GgufIQ4XS)
-        {
+        if w13_scale.is_none() && matches!(w13_scheme, rlx_ir::quant::QuantScheme::GgufIQ4XS) {
             if let Some(j) = (i + 1..len).find(|&idx| !matches!(thunks[idx], Thunk::Nop))
                 && let Thunk::DequantGroupedMatMulGguf {
                     input: u_in,
@@ -5306,7 +5750,13 @@ pub(crate) fn fuse_moe_steel(thunks: &mut [Thunk], values: &SlotValues) {
                 && scale_up.is_none()
                 && w13_dst != u_dst
                 && is_weight_off(w13_w) == is_weight_off(w_up)
-                && values.unwritten(thunks, i + 1..j, &[], w13_in, m as usize * k_dim as usize * 4)
+                && values.unwritten(
+                    thunks,
+                    i + 1..j,
+                    &[],
+                    w13_in,
+                    m as usize * k_dim as usize * 4,
+                )
                 && values.unwritten(thunks, i + 1..j, &[], w13_eidx, m as usize * 4)
                 && let Some(a) = (j + 1..len).find(|&idx| !matches!(thunks[idx], Thunk::Nop))
                 && let Thunk::ActivationOut {
@@ -5368,8 +5818,7 @@ pub(crate) fn fuse_moe_steel(thunks: &mut [Thunk], values: &SlotValues) {
                     && w2_ne == num_experts
                     && matches!(
                         w2_scheme,
-                        rlx_ir::quant::QuantScheme::GgufQ4K
-                            | rlx_ir::quant::QuantScheme::GgufIQ4XS
+                        rlx_ir::quant::QuantScheme::GgufQ4K | rlx_ir::quant::QuantScheme::GgufIQ4XS
                     )
                     && w2_scale.is_none()
                     && crate::backend::encode::ops::moe_steel_grouped_ok(
@@ -5446,7 +5895,8 @@ pub(crate) fn fuse_moe_steel(thunks: &mut [Thunk], values: &SlotValues) {
             }
         }
         // Check for `rlx.metal.moe_swiglu` + `w2` (`DequantGroupedMatMulGguf`) right after `w13`.
-        if !fused_pair && w13_n.is_multiple_of(2)
+        if !fused_pair
+            && w13_n.is_multiple_of(2)
             && matches!(
                 w13_scheme,
                 rlx_ir::quant::QuantScheme::GgufQ8_0 | rlx_ir::quant::QuantScheme::GgufNVFP4
@@ -5552,11 +6002,8 @@ pub(crate) fn fuse_moe_steel(thunks: &mut [Thunk], values: &SlotValues) {
                                 };
                                 thunks[sw_idx] = Thunk::Nop;
                                 let final_w2_scale = if let Some((ri, s2)) = absorb_red {
-                                    if let Thunk::CustomGpuOp {
-                                        inputs,
-                                        attrs,
-                                        ..
-                                    } = &mut thunks[ri]
+                                    if let Thunk::CustomGpuOp { inputs, attrs, .. } =
+                                        &mut thunks[ri]
                                     {
                                         inputs.truncate(2);
                                         if attrs.len() >= 16 {
@@ -7727,7 +8174,11 @@ mod fuse_narrow_cluster_tests {
     }
     impl crate::op_registry::MetalGpuKernel for MockGpuKernel {
         fn name(&self) -> &str {
-            if self.pure { "mock.pure" } else { "mock.opaque" }
+            if self.pure {
+                "mock.pure"
+            } else {
+                "mock.opaque"
+            }
         }
         fn encode(&self, _d: &crate::op_registry::MetalGpuDispatch) -> Result<(), String> {
             Ok(())
@@ -7745,7 +8196,8 @@ mod fuse_narrow_cluster_tests {
         // fence: the ICB segment has no command at the Nop's index to carry it
         // (Neon-14c saw 7/9 fenced commands, i.e. two dependent dispatches
         // sharing a wave).
-        let kernel: std::sync::Arc<dyn crate::op_registry::MetalGpuKernel> = std::sync::Arc::new(MockGpuKernel { pure: false });
+        let kernel: std::sync::Arc<dyn crate::op_registry::MetalGpuKernel> =
+            std::sync::Arc::new(MockGpuKernel { pure: false });
         let shape = rlx_ir::Shape::new(&[4], rlx_ir::DType::F32);
         let opaque = Thunk::CustomGpuOp {
             kernel,
@@ -7782,7 +8234,8 @@ mod fuse_narrow_cluster_tests {
         // separate assertions: a reader of its output must be fenced even
         // through a view offset inside the written range, and an independent
         // op in the same wave must not be.
-        let kernel: std::sync::Arc<dyn crate::op_registry::MetalGpuKernel> = std::sync::Arc::new(MockGpuKernel { pure: true });
+        let kernel: std::sync::Arc<dyn crate::op_registry::MetalGpuKernel> =
+            std::sync::Arc::new(MockGpuKernel { pure: true });
         let shape = rlx_ir::Shape::new(&[4], rlx_ir::DType::F32);
         let custom = Thunk::CustomGpuOp {
             kernel,
@@ -7832,7 +8285,8 @@ mod fuse_narrow_cluster_tests {
         // An op that writes a static scratch buffer beyond its `output` slot
         // stays opaque: the scan cannot see that write, so it must fence both
         // sides instead of inferring from the operand list.
-        let kernel: std::sync::Arc<dyn crate::op_registry::MetalGpuKernel> = std::sync::Arc::new(MockGpuKernel { pure: false });
+        let kernel: std::sync::Arc<dyn crate::op_registry::MetalGpuKernel> =
+            std::sync::Arc::new(MockGpuKernel { pure: false });
         let shape = rlx_ir::Shape::new(&[4], rlx_ir::DType::F32);
         let opaque = Thunk::CustomGpuOp {
             kernel,
@@ -7857,7 +8311,10 @@ mod fuse_narrow_cluster_tests {
         };
         let set = concurrent_barrier_set(&[Thunk::Nop, opaque, reader], 0, 3);
         assert!(!set.contains(&0), "a Nop must not take a barrier slot");
-        assert!(set.contains(&1), "the opaque custom op itself must be fenced");
+        assert!(
+            set.contains(&1),
+            "the opaque custom op itself must be fenced"
+        );
         assert!(
             set.contains(&2),
             "the thunk after an opaque custom op must be fenced"
@@ -7918,12 +8375,12 @@ mod hazard_io_tests {
         assert_eq!(writes, vec![ByteRange::new(4096, 2 * 32 * 4)]);
         // A write that lands inside the narrow's source window is a WAR
         // hazard; the equality test would have dropped it.
-        assert!(ranges_hazard(
-            &reads,
-            &[ByteRange::new(1024 + 64, 4)]
-        ));
+        assert!(ranges_hazard(&reads, &[ByteRange::new(1024 + 64, 4)]));
         // One byte past the end is not.
-        assert!(!ranges_hazard(&reads, &[ByteRange::new(1024 + 2 * 128 * 4, 4)]));
+        assert!(!ranges_hazard(
+            &reads,
+            &[ByteRange::new(1024 + 2 * 128 * 4, 4)]
+        ));
 
         // The routed MoE GEMM (m <= 8) reports its flat `dst` extent (`m*n*4`),
         // so a second visit's `input` that reuses those bytes is a hazard.
@@ -7989,5 +8446,102 @@ mod hazard_io_tests {
             None,
             "a destination view past 4 GiB must not be recorded"
         );
+    }
+
+    #[test]
+    fn fuse_q8_0_gate_up_swiglu_m8_across_reduce_and_clobbered_x() {
+        let _m8 = rlx_ir::env::scoped("RLX_METAL_M8_MMA", "1");
+        let _fuse = rlx_ir::env::scoped("RLX_Q8_GATE_UP_FUSE", "1");
+
+        let (m, k, n) = (8u32, 2048u32, 512u32);
+        let mn = m * n;
+        let x_off = 0usize;
+        let wg_off = 1usize << 62;
+        let wu_off = (1usize << 62) + 4096;
+        let g_dst = 0x10_0000usize;
+        let u_dst = 0x20_0000usize;
+        let red_src = 0x30_0000usize;
+        let s_dst = 0x40_0000usize;
+        let out_dst = 0x50_0000usize;
+
+        let reduce = Thunk::Reduce {
+            src: red_src,
+            dst: x_off, // clobbers x before Silu*Mul
+            outer: 8,
+            reduced: 10,
+            inner: 2048,
+            op: rlx_ir::op::ReduceOp::Sum,
+            dt: HalfFlag::F32,
+        };
+        let (r_reads, r_writes) = hazard_io(&reduce).expect("Reduce is modelled");
+        assert_eq!(r_reads, vec![ByteRange::new(red_src, 8 * 10 * 2048 * 4)]);
+        assert_eq!(r_writes, vec![ByteRange::new(x_off, 8 * 2048 * 4)]);
+
+        let silu = Thunk::ActivationOut {
+            src: g_dst,
+            dst: s_dst,
+            len: mn,
+            act: rlx_ir::op::Activation::Silu,
+            dt: HalfFlag::F32,
+        };
+        assert!(hazard_io(&silu).is_some(), "ActivationOut is modelled");
+        let act_ip = Thunk::ActivationInPlace {
+            data: s_dst,
+            len: mn,
+            act: rlx_ir::op::Activation::Silu,
+            dt: HalfFlag::F32,
+        };
+        assert!(hazard_io(&act_ip).is_some(), "ActivationInPlace is modelled");
+
+        let mut thunks = vec![
+            Thunk::DequantMatMulGguf {
+                x: x_off,
+                w_q: wg_off,
+                dst: g_dst,
+                m,
+                k,
+                n,
+                scheme: rlx_ir::quant::QuantScheme::GgufQ8_0,
+                x_f16: false,
+                dst_f16: false,
+            },
+            Thunk::DequantMatMulGguf {
+                x: x_off,
+                w_q: wu_off,
+                dst: u_dst,
+                m,
+                k,
+                n,
+                scheme: rlx_ir::quant::QuantScheme::GgufQ8_0,
+                x_f16: false,
+                dst_f16: false,
+            },
+            reduce,
+            silu,
+            Thunk::BinaryFull {
+                lhs: s_dst,
+                rhs: u_dst,
+                dst: out_dst,
+                len: mn,
+                op: rlx_ir::op::BinaryOp::Mul,
+                dt: HalfFlag::F32,
+            },
+        ];
+        let mut produced = std::collections::HashMap::new();
+        produced.insert(0usize, (g_dst, 1usize, false));
+        produced.insert(1usize, (u_dst, 1usize, false));
+        produced.insert(3usize, (s_dst, 1usize, false));
+        let values = SlotValues::new(produced, std::collections::HashMap::new());
+        fuse_q8_0_gate_up_swiglu_m8(&mut thunks, &values);
+
+        assert!(matches!(thunks[0], Thunk::Nop));
+        assert!(matches!(
+            thunks[1],
+            Thunk::Q8_0GateUpSwiGluM8 { x, gate_w, up_w, dst, .. }
+            if x == x_off && gate_w == wg_off && up_w == wu_off && dst == out_dst
+        ));
+        assert!(matches!(thunks[2], Thunk::Reduce { .. }));
+        assert!(matches!(thunks[3], Thunk::Nop));
+        assert!(matches!(thunks[4], Thunk::Nop));
     }
 }
