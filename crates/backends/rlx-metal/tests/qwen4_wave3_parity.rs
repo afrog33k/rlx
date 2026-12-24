@@ -4937,6 +4937,55 @@ fn wave27_copy_gpu_handles_blit_parity() {
 }
 
 #[test]
+fn wave37c_copy_gpu_handles_capped_from_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    for &(n, cap_elems) in &[(1024usize, 256usize), (32 * 1024usize, 8192usize)] {
+        let src_h1: Vec<f32> = (0..n).map(|i| (i as f32) + 1.0).collect();
+        let src_h2: Vec<f32> = (0..n).map(|i| (i as f32) + 1000.0).collect();
+        let dst_seed: Vec<f32> = vec![-7.0; n];
+
+        let build = || {
+            let mut g = Graph::new("wave37c_capped_handle_parity");
+            let h1 = g.input("h1", Shape::new(&[n], DType::F32));
+            let h2 = g.input("h2", Shape::new(&[n], DType::F32));
+            let y = g.add_node(
+                Op::Binary(BinaryOp::Add),
+                vec![h1, h2],
+                Shape::new(&[n], DType::F32),
+            );
+            g.set_outputs(vec![y]);
+            Session::new(Device::Metal).compile(g)
+        };
+
+        let mut src = build();
+        assert!(src.bind_gpu_handle("h1", &src_h1));
+        assert!(src.bind_gpu_handle("h2", &src_h2));
+
+        let mut dst = build();
+        assert!(dst.bind_gpu_handle("h1", &dst_seed));
+        assert!(dst.bind_gpu_handle("h2", &dst_seed));
+
+        let cap_bytes = cap_elems * std::mem::size_of::<f32>();
+        assert!(dst.copy_gpu_handles_capped_from(&src, &[("h1", cap_bytes), ("h2", 0)]));
+
+        let rb1 = dst.read_gpu_handle("h1").expect("h1 readback");
+        let rb2 = dst.read_gpu_handle("h2").expect("h2 readback");
+        assert_eq!(&rb1[..cap_elems], &src_h1[..cap_elems]);
+        assert_eq!(&rb1[cap_elems..], &dst_seed[cap_elems..]);
+        assert_eq!(rb2, dst_seed, "0-byte capped handle must stay untouched");
+    }
+}
+
+#[test]
 fn wave12b_gqa_block_attn_drafter_and_verify_bias_parity() {
     let _guard = lock_env();
     if rlx_ir::env::skip_unless_device(

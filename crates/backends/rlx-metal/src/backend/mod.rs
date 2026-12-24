@@ -1353,12 +1353,20 @@ impl MetalExecutable {
     /// memory, avoiding any D2H+H2D round-trip when switching chunk/verify shapes.
     /// Uses a single batched Metal blit encoder for handles totaling `>= 64 KiB`.
     pub fn copy_gpu_handles_from(&mut self, src: &Self, names: &[&str]) -> bool {
-        if names.is_empty() {
+        let capped: Vec<(&str, usize)> = names.iter().map(|&n| (n, usize::MAX)).collect();
+        self.copy_gpu_handles_capped_from(src, &capped)
+    }
+
+    /// Copy up to `max_bytes` bytes of each named resident GPU handle from `src`
+    /// in unified memory. Handles with `copy_bytes == 0` are marked resident
+    /// without encoding a copy.
+    pub fn copy_gpu_handles_capped_from(&mut self, src: &Self, items: &[(&str, usize)]) -> bool {
+        if items.is_empty() {
             return false;
         }
-        let mut pairs: Vec<(NodeId, NodeId, &str, usize)> = Vec::with_capacity(names.len());
+        let mut pairs: Vec<(NodeId, NodeId, &str, usize)> = Vec::with_capacity(items.len());
         let mut total_bytes: u64 = 0;
-        for &name in names {
+        for &(name, max_bytes) in items {
             if !src.gpu_handle_resident.contains(name) {
                 return false;
             }
@@ -1380,9 +1388,10 @@ impl MetalExecutable {
                 return false;
             }
             let elem_size = self.arena.dtype(dst_id).size_bytes().max(1);
-            let bytes = dst_cap * elem_size;
-            total_bytes = total_bytes.saturating_add(bytes as u64);
-            pairs.push((src_id, dst_id, name, bytes));
+            let full_bytes = dst_cap * elem_size;
+            let copy_bytes = full_bytes.min(max_bytes);
+            total_bytes = total_bytes.saturating_add(copy_bytes as u64);
+            pairs.push((src_id, dst_id, name, copy_bytes));
         }
         if total_bytes >= 65_536
             && let Some(dev) = crate::device::metal_device()
@@ -1415,8 +1424,9 @@ impl MetalExecutable {
                 cb.wait_until_completed();
             }
         } else {
-            for &(src_id, dst_id, _, _) in &pairs {
-                self.arena.copy_node_bytes_from(dst_id, &src.arena, src_id);
+            for &(src_id, dst_id, _, copy_bytes) in &pairs {
+                self.arena
+                    .copy_node_bytes_prefix_from(dst_id, &src.arena, src_id, copy_bytes);
             }
         }
         for (_, _, name, _) in pairs {

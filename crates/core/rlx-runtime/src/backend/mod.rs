@@ -798,6 +798,16 @@ pub trait ExecutableGraph: Send {
         false
     }
 
+    /// D2D copy up to `max_bytes` bytes of each named resident GPU handle from `src`.
+    fn copy_gpu_handles_capped_from(
+        &mut self,
+        src: &dyn ExecutableGraph,
+        items: &[(&str, usize)],
+    ) -> bool {
+        let names: Vec<&str> = items.iter().map(|&(n, _)| n).collect();
+        self.copy_gpu_handles_from(src, &names)
+    }
+
     /// D2D copy slices of `src`'s outputs into resident GPU input handles of `self`.
     fn copy_outputs_to_handles_from(
         &mut self,

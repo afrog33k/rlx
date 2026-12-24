@@ -172,6 +172,20 @@ impl ExecutableGraph for MetalExecutableWrapper {
         };
         self.inner.copy_gpu_handles_from(&src_wrap.inner, names)
     }
+    fn copy_gpu_handles_capped_from(
+        &mut self,
+        src: &dyn ExecutableGraph,
+        items: &[(&str, usize)],
+    ) -> bool {
+        let Some(src_any) = src.executable_as_any() else {
+            return false;
+        };
+        let Some(src_wrap) = src_any.downcast_ref::<MetalExecutableWrapper>() else {
+            return false;
+        };
+        self.inner
+            .copy_gpu_handles_capped_from(&src_wrap.inner, items)
+    }
     fn copy_outputs_to_handles_from(
         &mut self,
         src: &dyn ExecutableGraph,

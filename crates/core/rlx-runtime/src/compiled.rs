@@ -1047,6 +1047,19 @@ impl CompiledGraph {
         self.inner.copy_gpu_handles_from(src.inner.as_ref(), names)
     }
 
+    /// D2D copy up to `max_bytes` bytes of each named resident GPU handle from `src`.
+    pub fn copy_gpu_handles_capped_from(
+        &mut self,
+        src: &CompiledGraph,
+        items: &[(&str, usize)],
+    ) -> bool {
+        if self.device != src.device {
+            return false;
+        }
+        self.inner
+            .copy_gpu_handles_capped_from(src.inner.as_ref(), items)
+    }
+
     /// D2D copy slices of `src`'s outputs into resident GPU input handles of `self`.
     pub fn copy_outputs_to_handles_from(
         &mut self,

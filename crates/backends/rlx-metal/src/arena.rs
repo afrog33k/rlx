@@ -466,8 +466,17 @@ impl Arena {
         }
     }
 
-    /// Copy a node's byte payload from another arena (packed param sharing).
-    pub fn copy_node_bytes_from(&self, dst: NodeId, src_arena: &Arena, src: NodeId) {
+    /// Copy up to `max_bytes` of a node's byte payload from another arena.
+    pub fn copy_node_bytes_prefix_from(
+        &self,
+        dst: NodeId,
+        src_arena: &Arena,
+        src: NodeId,
+        max_bytes: usize,
+    ) {
+        if max_bytes == 0 {
+            return;
+        }
         let dst_off = self.byte_offset(dst);
         let src_off = src_arena.byte_offset(src);
         let dst_cap = *self.element_counts.get(&dst).unwrap_or(&0);
@@ -476,15 +485,20 @@ impl Arena {
         if elems == 0 {
             return;
         }
-        // `element_counts` are ELEMENT counts, so scale by the dtype width to get
-        // bytes — otherwise an F32 param copies only 1 of every 4 bytes (a scalar
-        // scale becomes a denormal ≈0 → div-by-zero → NaN on a reused/cloned graph).
         let elem_size = self.dtype(dst).size_bytes().max(1);
-        let bytes = elems * elem_size;
+        let bytes = (elems * elem_size).min(max_bytes);
+        if bytes == 0 {
+            return;
+        }
         unsafe {
             let dst_base = self.buffer.contents() as *mut u8;
             let src_base = src_arena.buffer.contents() as *const u8;
             std::ptr::copy(src_base.add(src_off), dst_base.add(dst_off), bytes);
         }
+    }
+
+    /// Copy a node's byte payload from another arena (packed param sharing).
+    pub fn copy_node_bytes_from(&self, dst: NodeId, src_arena: &Arena, src: NodeId) {
+        self.copy_node_bytes_prefix_from(dst, src_arena, src, usize::MAX);
     }
 }
