@@ -9442,3 +9442,84 @@ fn wave38a_q6k_head1b_argmax_exact() {
         }
     }
 }
+
+#[test]
+fn wave38b_q4k_q8a_repack_match_cpu() {
+    let f = DType::F32;
+    for &(m, k, n) in &[(4usize, 2048usize, 4096usize), (8, 2048, 4096), (4, 512, 260)] {
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 19 + 3) % 127) as f32 - 63.0) * 0.01)
+            .collect();
+        let w_f32: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 31 + 7) % 113) as f32 - 56.0) * 0.007)
+            .collect();
+        let w_bytes = rlx_gguf::quantize(&w_f32, rlx_gguf::GgmlType::Q4K).expect("q4k");
+
+        let mut g = Graph::new("wave38b_q4k_q8a");
+        let x_in = g.input("x", Shape::new(&[m, k], f));
+        let z_in = g.param("z", Shape::new(&[m, k], f));
+        let x_sum = g.add_node(
+            Op::Binary(rlx_ir::op::BinaryOp::Add),
+            vec![x_in, z_in],
+            Shape::new(&[m, k], f),
+        );
+        let w_in = g.param("w", Shape::new(&[w_bytes.len()], DType::U8));
+        let y = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ4K,
+            },
+            vec![x_sum, w_in],
+            Shape::new(&[m, n], f),
+        );
+        g.set_outputs(vec![y]);
+        let z_zeros = vec![0u8; m * k * 4];
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param_typed("z", &z_zeros, DType::F32);
+        c_cpu.set_param_typed("w", &w_bytes, DType::U8);
+        let cpu = c_cpu.run(&[("x", x.as_slice())]).remove(0);
+
+        let met_q8a = {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+            let _q8a = rlx_ir::env::scoped("RLX_METAL_Q5K_Q8A", "1");
+            let mut s = Session::new(Device::Metal).compile(g.clone());
+            s.set_param_typed("z", &z_zeros, DType::F32);
+            s.set_param_typed("w", &w_bytes, DType::U8);
+            s.run(&[("x", x.as_slice())]).remove(0)
+        };
+        let met_orig = {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+            let _q8a = rlx_ir::env::scoped("RLX_METAL_Q5K_Q8A", "0");
+            let _f16 = rlx_ir::env::scoped("RLX_METAL_F16_MMA", "1");
+            let mut s = Session::new(Device::Metal).compile(g.clone());
+            s.set_param_typed("z", &z_zeros, DType::F32);
+            s.set_param_typed("w", &w_bytes, DType::U8);
+            s.run(&[("x", x.as_slice())]).remove(0)
+        };
+
+        let peak = cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let max_vs_cpu = cpu
+            .iter()
+            .zip(&met_q8a)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_vs_orig = met_orig
+            .iter()
+            .zip(&met_q8a)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let tol_cpu = 3e-3 * (1.0 + peak);
+        let tol_orig = 2e-3 * (1.0 + peak);
+        eprintln!(
+            "wave38b_q4k_q8a m={m} k={k} n={n}: peak={peak:.4} vs_cpu={max_vs_cpu:.6e} vs_orig={max_vs_orig:.6e}"
+        );
+        assert!(
+            max_vs_cpu <= tol_cpu,
+            "m={m} k={k} n={n}: vs_cpu {max_vs_cpu} > {tol_cpu}"
+        );
+        assert!(
+            max_vs_orig <= tol_orig,
+            "m={m} k={k} n={n}: vs_orig {max_vs_orig} > {tol_orig}"
+        );
+    }
+}

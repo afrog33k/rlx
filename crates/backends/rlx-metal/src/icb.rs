@@ -253,6 +253,7 @@ pub struct IcbSegment {
     pub down_transposes: Vec<DownTranspose>,
     pub q8_repacks: Vec<Q8ColRepack>,
     pub q5k_q8a_repacks: Vec<Q8ColRepack>,
+    pub q4k_q8a_repacks: Vec<Q8ColRepack>,
     pub head1b_builds: Vec<Q8ColRepack>,
     /// True until [`Self::flush_down_transposes`] has run for the weights now
     /// resident. `set_param` sets it again through
@@ -383,6 +384,7 @@ impl IcbSegment {
             || (self.down_transposes.is_empty()
                 && self.q8_repacks.is_empty()
                 && self.q5k_q8a_repacks.is_empty()
+                && self.q4k_q8a_repacks.is_empty()
                 && self.head1b_builds.is_empty())
         {
             return;
@@ -409,6 +411,7 @@ impl IcbSegment {
                 .q8_repacks
                 .iter()
                 .chain(self.q5k_q8a_repacks.iter())
+                .chain(self.q4k_q8a_repacks.iter())
                 .chain(self.head1b_builds.iter())
             {
                 let d: &crate::mtl::BufferRef = &r.dst;
@@ -435,7 +438,24 @@ impl IcbSegment {
                 encode_q8_col_repacks(enc, arena, weight_buffer, &self.q8_repacks);
             }
             if !self.q5k_q8a_repacks.is_empty() {
-                encode_q5k_q8a_repacks(enc, arena, weight_buffer, &self.q5k_q8a_repacks);
+                let kk = crate::kernels::kernels();
+                encode_kquant_q8a_repacks(
+                    &kk.q5k_repack_q8a,
+                    enc,
+                    arena,
+                    weight_buffer,
+                    &self.q5k_q8a_repacks,
+                );
+            }
+            if !self.q4k_q8a_repacks.is_empty() {
+                let kk = crate::kernels::kernels();
+                encode_kquant_q8a_repacks(
+                    &kk.q4k_repack_q8a,
+                    enc,
+                    arena,
+                    weight_buffer,
+                    &self.q4k_q8a_repacks,
+                );
             }
             if !self.head1b_builds.is_empty() {
                 encode_head1b_builds(enc, arena, weight_buffer, &self.head1b_builds);
@@ -919,8 +939,12 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                             && n.is_multiple_of(8)
                             && !rlx_ir::env::flag("RLX_METAL_Q4K_FUSED_DISABLE")
                             && !rlx_ir::env::flag("RLX_METAL_Q4K_SG_DISABLE"))
-                            || (((2..=16).contains(m)
-                                && crate::backend::encode::ops::kquant_m8_mma())
+                            || (((2..=8).contains(m)
+                                && *n < 16384
+                                && crate::backend::encode::ops::q5k_q8a_enabled()
+                                && crate::backend::encode::ops::m8_mma())
+                                || ((2..=16).contains(m)
+                                    && crate::backend::encode::ops::kquant_m8_mma())
                                 || (*m >= 8
                                     && !rlx_ir::env::flag("RLX_METAL_KQUANT_SG_DISABLE")))
                                 && !rlx_ir::env::flag("RLX_METAL_Q4K_GEMM_DISABLE")) =>
@@ -2317,12 +2341,12 @@ fn build_segment_with_alt(
         None => (None, Vec::new()),
     };
     let q5k_q8a_built = build_icb_q5k_q8a_slab(icb_thunks, has_weight, dev);
-    let (q5k_q8a_slab, q5k_q8a_repacks) = match q5k_q8a_built {
-        Some((slab, slots, repacks)) => {
+    let (q5k_q8a_slab, q5k_q8a_repacks, q4k_q8a_repacks) = match q5k_q8a_built {
+        Some((slab, slots, q5k_repacks, q4k_repacks)) => {
             owned.borrow_mut().push(std::sync::Arc::clone(&slab));
-            (Some((slab, slots)), repacks)
+            (Some((slab, slots)), q5k_repacks, q4k_repacks)
         }
-        None => (None, Vec::new()),
+        None => (None, Vec::new(), Vec::new()),
     };
     let head1b_built = build_icb_head1b_slab(icb_thunks, has_weight, dev);
     let (head1b_slab, head1b_builds) = match head1b_built {
@@ -2451,6 +2475,7 @@ fn build_segment_with_alt(
         down_transposes,
         q8_repacks,
         q5k_q8a_repacks,
+        q4k_q8a_repacks,
         head1b_builds,
         down_t_dirty: std::cell::Cell::new(true),
     })
@@ -2770,15 +2795,17 @@ fn build_icb_q5k_q8a_slab(
     std::sync::Arc<Buffer>,
     std::collections::HashMap<(usize, u32, u32), u64>,
     Vec<Q8ColRepack>,
+    Vec<Q8ColRepack>,
 )> {
     if crate::runtime_config().dequant_gpu_disable
         || !crate::backend::encode::ops::q5k_q8a_enabled()
         || !crate::backend::encode::ops::m8_mma()
-        || rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE")
     {
         return None;
     }
-    let mut specs: std::collections::HashMap<(usize, u32, u32), u64> =
+    let q5k_disabled = rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE");
+    let q4k_disabled = rlx_ir::env::flag("RLX_METAL_Q4K_GEMM_DISABLE");
+    let mut specs: std::collections::HashMap<(usize, u32, u32), (u64, rlx_ir::quant::QuantScheme)> =
         std::collections::HashMap::new();
     let mut total: u64 = 0;
     for &(t, _) in thunks {
@@ -2795,7 +2822,12 @@ fn build_icb_q5k_q8a_slab(
         else {
             continue;
         };
-        if !matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ5K)
+        let scheme_ok = match scheme {
+            rlx_ir::quant::QuantScheme::GgufQ5K => !q5k_disabled,
+            rlx_ir::quant::QuantScheme::GgufQ4K => !q4k_disabled,
+            _ => false,
+        };
+        if !scheme_ok
             || *x_f16
             || *dst_f16
             || !(2..=8).contains(m)
@@ -2821,38 +2853,46 @@ fn build_icb_q5k_q8a_slab(
         let nb32 = (*k as u64) / 32;
         let bytes = (*n as u64) * nb32 * 36;
         let aligned = (bytes + 255) & !255;
-        specs.insert(key, total);
+        specs.insert(key, (total, *scheme));
         total += aligned;
     }
     if specs.is_empty() || total == 0 {
         return None;
     }
     let buf = std::sync::Arc::new(dev.new_buffer(total, MTLResourceOptions::StorageModePrivate));
-    let mut repacks = Vec::with_capacity(specs.len());
-    for (&(w_q, k_dim, n_dim), &dst_off) in &specs {
-        repacks.push(Q8ColRepack {
+    let mut slots = std::collections::HashMap::with_capacity(specs.len());
+    let mut q5k_repacks = Vec::new();
+    let mut q4k_repacks = Vec::new();
+    for (&(w_q, k_dim, n_dim), &(dst_off, scheme)) in &specs {
+        slots.insert((w_q, k_dim, n_dim), dst_off);
+        let job = Q8ColRepack {
             src_off: crate::thunk::raw_off(w_q),
             src_is_weight: crate::thunk::is_weight_off(w_q),
             dst: std::sync::Arc::clone(&buf),
             dst_off,
             k_dim,
             n_dim,
-        });
+        };
+        if matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ4K) {
+            q4k_repacks.push(job);
+        } else {
+            q5k_repacks.push(job);
+        }
     }
-    Some((buf, specs, repacks))
+    Some((buf, slots, q5k_repacks, q4k_repacks))
 }
 
-fn encode_q5k_q8a_repacks(
+fn encode_kquant_q8a_repacks(
+    pipe: &crate::kernels::LazyPipeline,
     enc: &crate::mtl::ComputeCommandEncoderRef,
     arena: &Buffer,
     weight_buffer: Option<&Buffer>,
     jobs: &[Q8ColRepack],
 ) {
-    let kk = crate::kernels::kernels();
-    enc.set_compute_pipeline_state(&kk.q5k_repack_q8a);
+    enc.set_compute_pipeline_state(pipe);
     for j in jobs {
         let src_buf: &Buffer = if j.src_is_weight {
-            weight_buffer.expect("q5k_q8a_repack weight_buffer")
+            weight_buffer.expect("kquant_q8a_repack weight_buffer")
         } else {
             arena
         };
@@ -4735,12 +4775,20 @@ fn encode_thunk_into_icb(
                 write_u32_at(24, *kdim);
                 write_u32_at(28, *n);
                 write_u32_at(32, *m);
-                if matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ5K)
+                let q8a_scheme_ok = match scheme {
+                    rlx_ir::quant::QuantScheme::GgufQ5K => {
+                        !rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE")
+                    }
+                    rlx_ir::quant::QuantScheme::GgufQ4K => {
+                        !rlx_ir::env::flag("RLX_METAL_Q4K_GEMM_DISABLE")
+                    }
+                    _ => false,
+                };
+                if q8a_scheme_ok
                     && (2..=8).contains(m)
                     && *n < 16384
                     && crate::backend::encode::ops::q5k_q8a_enabled()
                     && crate::backend::encode::ops::m8_mma()
-                    && !rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE")
                     && let Some((slab_buf, slots)) = q5k_q8a_slab
                     && let Some(&slot_off) = slots.get(&(*w_q, *kdim, *n))
                 {

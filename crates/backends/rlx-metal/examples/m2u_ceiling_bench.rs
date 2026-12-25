@@ -377,6 +377,143 @@ fn bench_grouped_moe_gguf(m_tok: usize, unique_target: usize, warmup: usize, ite
     })
 }
 
+fn bench_grouped_moe_gguf_parts(
+    m_tok: usize,
+    unique_target: usize,
+    warmup: usize,
+    iters: usize,
+) -> Value {
+    let (top_k, k, inter, out_n, e) = (8usize, 2048usize, 512usize, 2048usize, 256usize);
+    let m_rows = m_tok * top_k;
+    let (e_idx, actual_unique) = make_route_indices(m_tok, top_k, unique_target);
+
+    let wg = synth_iq4xs_experts(e, inter, k, 37);
+    let wu = synth_iq4xs_experts(e, inter, k, 71);
+    let wd = synth_q4k_experts(e, out_n, inter);
+
+    let reps = 2usize;
+    let f = DType::F32;
+
+    // 1. gu_only: gate (IQ4_XS) + up (IQ4_XS) + Silu + Mul -> [m_rows, inter]
+    let (gu_med_ms, gu_min_ms) = {
+        let mut g = Graph::new("ceiling_moe_gu_only");
+        let x_in = g.input("x", Shape::new(&[m_rows, k], f));
+        let e_in = g.input("e", Shape::new(&[m_rows], f));
+        let mut acc = None;
+        for r in 0..reps {
+            let wg_p = g.param(format!("wg{r}"), Shape::new(&[wg.len()], DType::U8));
+            let wu_p = g.param(format!("wu{r}"), Shape::new(&[wu.len()], DType::U8));
+            let gate = g.add_node(
+                Op::DequantGroupedMatMul {
+                    scheme: QuantScheme::GgufIQ4XS,
+                },
+                vec![x_in, wg_p, e_in],
+                Shape::new(&[m_rows, inter], f),
+            );
+            let up = g.add_node(
+                Op::DequantGroupedMatMul {
+                    scheme: QuantScheme::GgufIQ4XS,
+                },
+                vec![x_in, wu_p, e_in],
+                Shape::new(&[m_rows, inter], f),
+            );
+            let silu = g.add_node(
+                Op::Activation(Activation::Silu),
+                vec![gate],
+                Shape::new(&[m_rows, inter], f),
+            );
+            let act = g.add_node(
+                Op::Binary(BinaryOp::Mul),
+                vec![silu, up],
+                Shape::new(&[m_rows, inter], f),
+            );
+            acc = Some(match acc {
+                None => act,
+                Some(a) => g.add_node(Op::Binary(BinaryOp::Add), vec![a, act], Shape::new(&[m_rows, inter], f)),
+            });
+        }
+        g.set_outputs(vec![acc.unwrap()]);
+        let mut sess = Session::new(Device::Metal).compile(g);
+        for r in 0..reps {
+            sess.set_param_typed(&format!("wg{r}"), &wg, DType::U8);
+            sess.set_param_typed(&format!("wu{r}"), &wu, DType::U8);
+        }
+        let x_data: Vec<f32> = (0..m_rows * k).map(|i| ((i as f32) * 0.011).sin()).collect();
+        for _ in 0..warmup {
+            let out = sess.run(&[("x", x_data.as_slice()), ("e", e_idx.as_slice())]).remove(0);
+            std::hint::black_box(&out);
+        }
+        let mut samples_s = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let out = sess.run(&[("x", x_data.as_slice()), ("e", e_idx.as_slice())]).remove(0);
+            let dt = t0.elapsed().as_secs_f64();
+            std::hint::black_box(&out);
+            samples_s.push(dt);
+        }
+        samples_s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        ((samples_s[samples_s.len() / 2] * 1e3) / (reps as f64), (samples_s[0] * 1e3) / (reps as f64))
+    };
+
+    // 2. down_only: down (Q4_K) [m_rows, inter] -> [m_rows, out_n]
+    let (down_med_ms, down_min_ms) = {
+        let mut g = Graph::new("ceiling_moe_down_only");
+        let x_in = g.input("x", Shape::new(&[m_rows, inter], f));
+        let e_in = g.input("e", Shape::new(&[m_rows], f));
+        let mut acc = None;
+        for r in 0..reps {
+            let wd_p = g.param(format!("wd{r}"), Shape::new(&[wd.len()], DType::U8));
+            let down = g.add_node(
+                Op::DequantGroupedMatMul {
+                    scheme: QuantScheme::GgufQ4K,
+                },
+                vec![x_in, wd_p, e_in],
+                Shape::new(&[m_rows, out_n], f),
+            );
+            acc = Some(match acc {
+                None => down,
+                Some(a) => g.add_node(Op::Binary(BinaryOp::Add), vec![a, down], Shape::new(&[m_rows, out_n], f)),
+            });
+        }
+        g.set_outputs(vec![acc.unwrap()]);
+        let mut sess = Session::new(Device::Metal).compile(g);
+        for r in 0..reps {
+            sess.set_param_typed(&format!("wd{r}"), &wd, DType::U8);
+        }
+        let x_data: Vec<f32> = (0..m_rows * inter).map(|i| ((i as f32) * 0.017).cos()).collect();
+        for _ in 0..warmup {
+            let out = sess.run(&[("x", x_data.as_slice()), ("e", e_idx.as_slice())]).remove(0);
+            std::hint::black_box(&out);
+        }
+        let mut samples_s = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let out = sess.run(&[("x", x_data.as_slice()), ("e", e_idx.as_slice())]).remove(0);
+            let dt = t0.elapsed().as_secs_f64();
+            std::hint::black_box(&out);
+            samples_s.push(dt);
+        }
+        samples_s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        ((samples_s[samples_s.len() / 2] * 1e3) / (reps as f64), (samples_s[0] * 1e3) / (reps as f64))
+    };
+
+    let gu_40l = gu_med_ms * 40.0;
+    let down_40l = down_med_ms * 40.0;
+    json!({
+        "kind": "gguf_iq4xs_gu_vs_q4k_down_parts",
+        "m_tok": m_tok,
+        "m_rows": m_rows,
+        "unique_experts": actual_unique,
+        "gu_med_layer_ms": (gu_med_ms * 1000.0).round() / 1000.0,
+        "gu_min_layer_ms": (gu_min_ms * 1000.0).round() / 1000.0,
+        "gu_proj_40l_ms": (gu_40l * 100.0).round() / 100.0,
+        "down_med_layer_ms": (down_med_ms * 1000.0).round() / 1000.0,
+        "down_min_layer_ms": (down_min_ms * 1000.0).round() / 1000.0,
+        "down_proj_40l_ms": (down_40l * 100.0).round() / 100.0,
+        "sum_proj_40l_ms": ((gu_40l + down_40l) * 100.0).round() / 100.0,
+    })
+}
+
 fn bench_grouped_moe_mlx(m_tok: usize, unique_target: usize, warmup: usize, iters: usize) -> Value {
     let (top_k, k, inter, out_n, e, gs) = (8usize, 2048usize, 512usize, 2048usize, 256usize, 64usize);
     let m_rows = m_tok * top_k;
@@ -608,11 +745,17 @@ fn main() {
         grouped_moe.push(bench_grouped_moe_mlx(m_tok, uniq, 2, 7));
     }
 
+    let grouped_moe_parts = vec![
+        bench_grouped_moe_gguf_parts(4, 28, 2, 7),
+        bench_grouped_moe_gguf_parts(8, 50, 2, 7),
+    ];
+
     let doc = json!({
         "schema": "t3213.m2u_ceiling_bench.v1",
         "dense_and_head": dense_and_head,
         "dual_die_tg_sweep": tg_sweep,
         "grouped_moe": grouped_moe,
+        "grouped_moe_parts": grouped_moe_parts,
     });
     println!("{}", serde_json::to_string_pretty(&doc).unwrap());
 }

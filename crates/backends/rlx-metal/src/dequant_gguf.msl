@@ -4269,6 +4269,47 @@ kernel void q5k_repack_q8a(
     }
 }
 
+// Repack one Q4_K weight matrix [n_dim, k_dim] (144 B / 256 elems) into the
+// same Q8A layout (36 B / 32 weights) consumed by `q5k_q8a_mm_f16_m8_k4`.
+kernel void q4k_repack_q8a(
+    device const uchar* src     [[buffer(0)]],
+    device uchar*       dst     [[buffer(1)]],
+    constant ulong&     src_off [[buffer(2)]],
+    constant ulong&     dst_off [[buffer(3)]],
+    constant uint&      nb      [[buffer(4)]],
+    constant uint&      n_dim   [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]
+) {
+    const uint col = tgid.x;
+    const uint blk_idx = tgid.y;
+    if (col >= n_dim || blk_idx >= nb) return;
+
+    device const uchar* blk = src + src_off + ((ulong)col * nb + blk_idx) * 144ul;
+    const uint sb = tid >> 5u;
+    const uint l  = tid & 31u;
+
+    const uint g = sb >> 1u;
+    const bool is_hi = (sb & 1u) != 0u;
+    const uint qlo = (uint)blk[16u + g * 32u + l];
+    const uchar q4 = uchar(is_hi ? (qlo >> 4u) : (qlo & 0x0Fu));
+
+    const ulong nblocks32 = (ulong)nb * 8ul;
+    const ulong dst_sb_off = ((ulong)col * nblocks32 + (ulong)blk_idx * 8ul + sb) * 36ul;
+    device uchar* out_blk = dst + dst_off + dst_sb_off;
+    out_blk[4u + l] = q4;
+
+    if (l == 0u) {
+        const float d    = float(*(device const half*)(blk + 0u));
+        const float dmin = float(*(device const half*)(blk + 2u));
+        uint sc, mv;
+        dq_get_scale_min_k4(blk + 4u, sb, sc, mv);
+        const half dl     = half(d * float(sc));
+        const half neg_ml = half(-(dmin * float(mv)));
+        *(device half2*)out_blk = half2(dl, neg_ml);
+    }
+}
+
 // BM=8, BN=8, BK=128 K4 MMA for Q8A-repacked Q5_K (36 B / 32 weights).
 kernel void q5k_q8a_mm_f16_m8_k4(
     device float* arena      [[buffer(0)]],
