@@ -5590,7 +5590,7 @@ pub(crate) fn fuse_q8_0_gate_up_swiglu_m8(thunks: &mut [Thunk], values: &SlotVal
         else {
             continue;
         };
-        if !(2..=8).contains(&m) || !k.is_multiple_of(128) || n == 0 || n > 2048 || !n.is_multiple_of(8)
+        if !(2..=8).contains(&m) || !k.is_multiple_of(128) || n == 0 || n > 8192 || !n.is_multiple_of(8)
         {
             continue;
         }

@@ -9146,3 +9146,95 @@ fn wave35b_q8_0_gate_up_swiglu_m8_parity() {
         assert_eq!(max_r, 0.0);
     }
 }
+
+#[test]
+fn wave37d_q8_swiglu_n6144_match_cpu() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+    let _f16 = rlx_ir::env::scoped("RLX_METAL_F16_MMA", "1");
+
+    // Fused q8_0_mm_gate_up_swiglu_m8 at n=6144 (DFlash2 FFN shape).
+    let (m, k, n) = (8usize, 2048usize, 6144usize);
+    let wg_f: Vec<f32> = (0..n * k)
+        .map(|i| (((i * 23 + 5) % 199) as f32 - 99.0) * 0.004)
+        .collect();
+    let wu_f: Vec<f32> = (0..n * k)
+        .map(|i| (((i * 31 + 7) % 193) as f32 - 96.0) * 0.004)
+        .collect();
+    let x_v: Vec<f32> = (0..m * k)
+        .map(|i| (((i * 19 + 3) % 181) as f32 - 90.0) * 0.01)
+        .collect();
+    let pg = rlx_gguf::quantize(&wg_f, rlx_gguf::GgmlType::Q8_0).expect("q8_0 gate");
+    let pu = rlx_gguf::quantize(&wu_f, rlx_gguf::GgmlType::Q8_0).expect("q8_0 up");
+
+    let mut g = Graph::new("wave37d_q8_swiglu_n6144");
+    let x_in = g.input("x", Shape::new(&[m, k], DType::F32));
+    let wg = g.param("wg", Shape::new(&[pg.len()], DType::U8));
+    let wu = g.param("wu", Shape::new(&[pu.len()], DType::U8));
+    let g_lin = g.add_node(
+        Op::DequantMatMul {
+            scheme: QuantScheme::GgufQ8_0,
+        },
+        vec![x_in, wg],
+        Shape::new(&[m, n], DType::F32),
+    );
+    let u_lin = g.add_node(
+        Op::DequantMatMul {
+            scheme: QuantScheme::GgufQ8_0,
+        },
+        vec![x_in, wu],
+        Shape::new(&[m, n], DType::F32),
+    );
+    let g_silu = g.add_node(
+        Op::Activation(Activation::Silu),
+        vec![g_lin],
+        Shape::new(&[m, n], DType::F32),
+    );
+    let out_node = g.add_node(
+        Op::Binary(BinaryOp::Mul),
+        vec![g_silu, u_lin],
+        Shape::new(&[m, n], DType::F32),
+    );
+    g.set_outputs(vec![out_node]);
+
+    let exe = rlx_metal::backend::MetalExecutable::compile(g.clone());
+    assert!(
+        exe.thunk_names().contains(&"q8_0_gate_up_swiglu_m8"),
+        "expected q8_0_gate_up_swiglu_m8 for n={n}, got {:?}",
+        exe.thunk_names()
+    );
+
+    let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+    c_cpu.set_param_typed("wg", &pg, DType::U8);
+    c_cpu.set_param_typed("wu", &pu, DType::U8);
+    let cpu = c_cpu.run(&[("x", &x_v)]).remove(0);
+    let peak = cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    let tol = 2e-3 * (1.0 + peak);
+
+    for icb_flag in ["0", "1"] {
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+        let mut c_met = Session::new(Device::Metal).compile(g.clone());
+        c_met.set_param_typed("wg", &pg, DType::U8);
+        c_met.set_param_typed("wu", &pu, DType::U8);
+        let met = c_met.run(&[("x", &x_v)]).remove(0);
+        let max_abs = cpu
+            .iter()
+            .zip(&met)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("wave37d_q8_swiglu_n6144 icb={icb_flag}: max_abs={max_abs:.6e}");
+        assert!(
+            max_abs <= tol,
+            "wave37d_q8_swiglu_n6144 icb={icb_flag}: {max_abs} > {tol}"
+        );
+    }
+}
