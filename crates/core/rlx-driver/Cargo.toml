@@ -32,6 +32,9 @@ mpi = { package = "mpi-rs", version = "0.1.0", optional = true }
 iroh = { version = "=1.0.0-rc.1", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "sync", "macros"], optional = true }
 
+[build-dependencies]
+cc = "1"
+
 [features]
 default = []
 # mDNS-SD service discovery for `Node` (advertise/browse `_rlx-coord._udp`).
@@ -44,6 +47,8 @@ mpi = ["dep:mpi"]
 # iroh QUIC + relay transport (`IrohTransport`) — NAT traversal for
 # cross-network `rlx-distributed` / `rlx-collectives` runs.
 iroh = ["dep:iroh", "dep:tokio"]
+# Native RDMA Verbs transport (`RdmaTransport` via librdma on macOS / libibverbs on Linux).
+rdma = []
 
 [[example]]
 name = "mpi_all_reduce"
