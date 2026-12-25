@@ -64,6 +64,9 @@ fn thunk_shape_key(t: &crate::thunk::Thunk, name: &str) -> String {
         crate::thunk::Thunk::Q8_0GateUpSwiGluM8 { m, k_dim, n, .. } => {
             format!("q8_0_gate_up_swiglu_m8(m={m}, k={k_dim}, n={n})")
         }
+        crate::thunk::Thunk::Q6kHead1bArgmax { m, k, n, .. } => {
+            format!("q6k_head1b_argmax(m={m}, k={k}, n={n})")
+        }
         crate::thunk::Thunk::MoeGateUpSwiGluSteelGguf {
             m,
             k_dim,

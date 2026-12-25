@@ -5736,6 +5736,7 @@ impl ThunkSchedule {
         // Fused decode-layer MLP (m == 1 packed SwiGLU/GeGLU). Off-switch:
         // RLX_METAL_FUSE_DECODE=0. Output offsets stay live (never fused away).
         fuse_decode_mlp(&mut thunks, &values);
+        crate::thunk::fuse_q6k_head1b_argmax(&mut thunks, &values);
         fuse_gdn_gated_norm(&mut thunks, &output_offsets, &uses_at);
         // ggml L2_NORM: 6 thunks → 1, twice per Gated-DeltaNet layer.
         // Off-switch: RLX_METAL_FUSE_L2NORM=0.

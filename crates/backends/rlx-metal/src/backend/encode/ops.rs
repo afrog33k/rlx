@@ -6355,6 +6355,30 @@ pub(crate) fn kquant_m8_mma() -> bool {
     m8_mma() && (steel_gemm() || f16_mma()) && !rlx_ir::env::flag("RLX_METAL_KQUANT_M8_DISABLE")
 }
 
+/// `RLX_METAL_Q5K_Q8A=1` (default ON): GPU-repack dense `Q5_K` matrices (`n < 16384`)
+/// into lossless `Q8A` (36 B / 32 weights) on first use so `m=2..=8` runs the `Q8_0`
+/// style `half`-staged MMA without `Q5_K` bit-unpacking ALU.
+pub(crate) fn q5k_q8a_enabled() -> bool {
+    rlx_ir::env::flag_or("RLX_METAL_Q5K_Q8A", true)
+}
+
+/// `RLX_METAL_HEAD1B=1` (opt-in, default OFF): fuse large-vocab `GgufQ6K` LM head (`n >= 65536`,
+/// `m <= 8`) + `TopK { k: 1 }` into a 2-bit FWHT shortlist + exact FP32 `Q6_K` rescore.
+pub(crate) fn head1b_enabled() -> bool {
+    rlx_ir::env::flag_or("RLX_METAL_HEAD1B", false)
+}
+
+/// Minimum output vocab `N` for [`head1b_enabled`] fusion (`RLX_METAL_HEAD1B_MIN_N`, default `65536`).
+pub(crate) fn head1b_min_n() -> u32 {
+    static VAL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *VAL.get_or_init(|| {
+        rlx_ir::env::var("RLX_METAL_HEAD1B_MIN_N")
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(65536)
+    })
+}
+
 /// Minimum output columns `N` for wide 32-col `kquant_m8` MMA kernel (`*mm_f16_m8`).
 /// Override with `RLX_METAL_KQUANT_WIDE_MIN` (default `16384`).
 pub(crate) fn kquant_m8_wide_min() -> u32 {
@@ -6877,6 +6901,148 @@ pub(crate) fn encode_q8_0_mm_gate_up_swiglu_m8_wb(
         },
         crate::mtl::MTLSize {
             width: 128,
+            height: 1,
+            depth: 1,
+        },
+    );
+}
+
+/// Non-ICB fallback for [`crate::thunk::Thunk::Q6kHead1bArgmax`]: builds the
+/// temporary 2-bit FWHT shortlist table and executes all 4 shortlist+rescore stages.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_q6k_head1b_argmax_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    arena: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x_off: usize,
+    w_raw: usize,
+    dst_off: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+) {
+    let Some(dev) = crate::device::metal_device() else {
+        return;
+    };
+    let Ok(scr) = k.q8_split_scratch() else {
+        return;
+    };
+    let nb = (k_dim / 256) as u32;
+    let idx_bytes = ((n_dim as u64) * (nb as u64) * 68).max(256);
+    let idx_buf = dev
+        .device
+        .new_buffer(idx_bytes, crate::mtl::MTLResourceOptions::StorageModePrivate);
+
+    let x_u64 = x_off as u64;
+    let w_u64 = w_raw as u64;
+    let dst_u64 = dst_off as u64;
+    let zero_u64 = 0u64;
+    let m_u32 = m_dim as u32;
+    let k_u32 = k_dim as u32;
+    let n_u32 = n_dim as u32;
+    let n_tg = n_u32.div_ceil(8).min(256);
+    let n_cand = n_tg * 2;
+
+    enc.set_compute_pipeline_state(&k.q6k_build_head1b);
+    enc.set_buffer(0, Some(w_buffer), 0);
+    enc.set_buffer(1, Some(&idx_buf), 0);
+    enc.set_bytes(2, 8, &w_u64 as *const u64 as *const _);
+    enc.set_bytes(3, 8, &zero_u64 as *const u64 as *const _);
+    enc.set_bytes(4, 4, &nb as *const u32 as *const _);
+    enc.set_bytes(5, 4, &n_u32 as *const u32 as *const _);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: n_u32 as u64,
+            height: nb as u64,
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+    intra_thunk_barrier(enc);
+
+    enc.set_compute_pipeline_state(&k.head1b_fwht_x);
+    enc.set_buffer(0, Some(arena), 0);
+    enc.set_buffer(1, Some(scr), 0);
+    enc.set_bytes(2, 8, &x_u64 as *const u64 as *const _);
+    enc.set_bytes(3, 4, &m_u32 as *const u32 as *const _);
+    enc.set_bytes(4, 4, &k_u32 as *const u32 as *const _);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: nb as u64,
+            height: m_u32 as u64,
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        },
+    );
+    intra_thunk_barrier(enc);
+
+    enc.set_compute_pipeline_state(&k.head1b_shortlist_m8);
+    enc.set_buffer(0, Some(scr), 0);
+    enc.set_buffer(1, Some(&idx_buf), 0);
+    enc.set_bytes(2, 8, &zero_u64 as *const u64 as *const _);
+    enc.set_bytes(3, 4, &m_u32 as *const u32 as *const _);
+    enc.set_bytes(4, 4, &k_u32 as *const u32 as *const _);
+    enc.set_bytes(5, 4, &n_u32 as *const u32 as *const _);
+    enc.set_bytes(6, 4, &n_tg as *const u32 as *const _);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: n_tg as u64,
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 128,
+            height: 1,
+            depth: 1,
+        },
+    );
+    intra_thunk_barrier(enc);
+
+    enc.set_compute_pipeline_state(&k.head1b_rescore_q6k);
+    enc.set_buffer(0, Some(arena), 0);
+    enc.set_buffer(1, Some(scr), 0);
+    enc.set_buffer(2, Some(w_buffer), 0);
+    enc.set_bytes(3, 8, &x_u64 as *const u64 as *const _);
+    enc.set_bytes(4, 8, &w_u64 as *const u64 as *const _);
+    enc.set_bytes(5, 4, &m_u32 as *const u32 as *const _);
+    enc.set_bytes(6, 4, &k_u32 as *const u32 as *const _);
+    enc.set_bytes(7, 4, &n_cand as *const u32 as *const _);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (n_cand as u64).div_ceil(4),
+            height: m_u32 as u64,
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 128,
+            height: 1,
+            depth: 1,
+        },
+    );
+    intra_thunk_barrier(enc);
+
+    enc.set_compute_pipeline_state(&k.head1b_argmax_reduce);
+    enc.set_buffer(0, Some(arena), 0);
+    enc.set_buffer(1, Some(scr), 0);
+    enc.set_bytes(2, 8, &dst_u64 as *const u64 as *const _);
+    enc.set_bytes(3, 4, &n_cand as *const u32 as *const _);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: m_u32 as u64,
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 256,
             height: 1,
             depth: 1,
         },

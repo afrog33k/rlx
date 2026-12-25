@@ -21,6 +21,7 @@ pub struct MetalDevice {
 
 impl MetalDevice {
     fn new() -> Option<Self> {
+        ensure_no_app_nap();
         let device = Device::system_default()?;
         let queue = device.new_command_queue();
         let name = device.name().to_string();
@@ -202,3 +203,55 @@ pub(crate) fn touch_queue_activity() {}
 pub fn has_metal_device() -> bool {
     metal_device().is_some()
 }
+
+/// Prevent macOS App Nap from throttling long-running Metal inference servers
+/// (`NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical`).
+/// Opt-out: `RLX_METAL_ALLOW_APP_NAP=1`.
+#[cfg(all(target_vendor = "apple", not(target_os = "watchos")))]
+fn ensure_no_app_nap() {
+    use objc::runtime::{Class, Object};
+    use objc::{msg_send, sel, sel_impl};
+    static APP_NAP_TOKEN: OnceLock<usize> = OnceLock::new();
+    if rlx_ir::env::flag("RLX_METAL_ALLOW_APP_NAP") {
+        return;
+    }
+    APP_NAP_TOKEN.get_or_init(|| {
+        crate::mtl::autoreleasepool(|| unsafe {
+            let Some(pi_cls) = Class::get("NSProcessInfo") else {
+                return 0;
+            };
+            let Some(ns_cls) = Class::get("NSString") else {
+                return 0;
+            };
+            let proc_info: *mut Object = msg_send![pi_cls, processInfo];
+            if proc_info.is_null() {
+                return 0;
+            }
+            let reason_bytes = "rlx-metal sustained inference";
+            let alloc: *mut Object = msg_send![ns_cls, alloc];
+            let reason: *mut Object = msg_send![
+                alloc,
+                initWithBytes: reason_bytes.as_ptr() as *const std::ffi::c_void
+                       length: reason_bytes.len()
+                     encoding: 4usize
+            ];
+            // NSActivityUserInitiatedAllowingIdleSystemSleep (0x00EFFFFF)
+            // | NSActivityLatencyCritical (0xFF00000000)
+            let options: u64 = 0x00EF_FFFFu64 | 0xFF_0000_0000u64;
+            let token: *mut Object = msg_send![
+                proc_info,
+                beginActivityWithOptions: options
+                                  reason: reason
+            ];
+            let _: () = msg_send![reason, release];
+            if token.is_null() {
+                return 0;
+            }
+            let _: *mut Object = msg_send![token, retain];
+            token as usize
+        })
+    });
+}
+
+#[cfg(not(all(target_vendor = "apple", not(target_os = "watchos"))))]
+fn ensure_no_app_nap() {}

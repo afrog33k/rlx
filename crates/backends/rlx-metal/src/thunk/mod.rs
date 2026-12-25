@@ -1038,6 +1038,16 @@ pub enum Thunk {
         axis_dim: u32,
         k: u32,
     },
+    /// Fused large-vocab `GgufQ6K` matmul (`m <= 8`, `n >= 65536`) + `TopK { k: 1 }`:
+    /// 2-bit FWHT shortlist (`head1b`) + exact FP32 `q6k_row_dot_sg` rescore + argmax.
+    Q6kHead1bArgmax {
+        x: usize,
+        w_q: usize,
+        dst: usize,
+        m: u32,
+        k: u32,
+        n: u32,
+    },
     /// Indexed batched matmul (MoE GEMM). See CPU's Thunk::GroupedMatMul.
     GroupedMatMul {
         input: usize,
@@ -2765,6 +2775,7 @@ pub fn thunk_name(t: &Thunk) -> &'static str {
         Thunk::Compare { .. } => "compare",
         Thunk::Reduce { .. } => "reduce",
         Thunk::TopK { .. } => "topk",
+        Thunk::Q6kHead1bArgmax { .. } => "q6k_head1b_argmax",
         Thunk::GroupedMatMul { .. } => "grouped_matmul",
         Thunk::ScatterAdd { .. } => "scatter_add",
         Thunk::Transpose { .. } => "transpose",
@@ -2919,6 +2930,7 @@ impl Thunk {
             | Thunk::SplitLastAxis { .. }
             | Thunk::Reduce { .. }
             | Thunk::TopK { .. }
+            | Thunk::Q6kHead1bArgmax { .. }
             | Thunk::GroupedMatMul { .. }
             | Thunk::GatherAxis { .. }
             | Thunk::Concat { .. }
@@ -4022,6 +4034,13 @@ pub(crate) fn hazard_io(
             vec![ByteRange::new(*dst, *m as usize * *n as usize * 4)],
         ));
     }
+    if let Thunk::Q6kHead1bArgmax { x, w_q, dst, m, k, .. } = t {
+        let mut reads = vec![ByteRange::new(*x, *m as usize * *k as usize * 4)];
+        if !is_weight_off(*w_q) {
+            reads.push(ByteRange::new(*w_q, 0));
+        }
+        return Some((reads, vec![ByteRange::new(*dst, *m as usize * 4)]));
+    }
     if matches!(
         t,
         Thunk::MoeGateUpSwiGluSteelGguf { .. }
@@ -4503,6 +4522,13 @@ pub(crate) fn hazard_io(
             )],
             vec![ByteRange::new(*dst, *outer as usize * *k as usize * 4)],
         ));
+    }
+    if let Thunk::Q6kHead1bArgmax { x, w_q, dst, m, k, .. } = t {
+        let mut reads = vec![ByteRange::new(*x, *m as usize * *k as usize * 4)];
+        if !is_weight_off(*w_q) {
+            reads.push(ByteRange::new(*w_q, 0));
+        }
+        return Some((reads, vec![ByteRange::new(*dst, *m as usize * 4)]));
     }
     if let Thunk::BinaryFull {
         lhs,
@@ -5751,6 +5777,68 @@ pub(crate) fn fuse_q8_0_gate_up_swiglu_m8(thunks: &mut [Thunk], values: &SlotVal
             thunks[j] = Thunk::Nop;
             thunks[a] = Thunk::Nop;
         }
+    }
+}
+
+/// Fuse `DequantMatMulGguf(GgufQ6K, m <= 8, n >= 65536)` immediately followed by
+/// `TopK { k: 1 }` on a dead logits buffer into [`Thunk::Q6kHead1bArgmax`].
+pub(crate) fn fuse_q6k_head1b_argmax(thunks: &mut [Thunk], values: &SlotValues) {
+    if !crate::backend::encode::ops::head1b_enabled()
+        || crate::runtime_config().dequant_gpu_disable
+        || rlx_ir::env::flag("RLX_METAL_Q6K_GEMM_DISABLE")
+    {
+        return;
+    }
+    let min_n = crate::backend::encode::ops::head1b_min_n();
+    let len = thunks.len();
+    for i in 0..len {
+        let Thunk::DequantMatMulGguf {
+            x,
+            w_q,
+            dst: logits,
+            m,
+            k,
+            n,
+            scheme: rlx_ir::quant::QuantScheme::GgufQ6K,
+            x_f16: false,
+            dst_f16: false,
+            ..
+        } = thunks[i]
+        else {
+            continue;
+        };
+        if !(1..=8).contains(&m) || !k.is_multiple_of(256) || k > 16384 || n < min_n || is_weight_off(x)
+        {
+            continue;
+        }
+        let Some(j) = (i + 1..len).find(|&idx| !matches!(thunks[idx], Thunk::Nop)) else {
+            continue;
+        };
+        let Thunk::TopK {
+            src,
+            dst: out_dst,
+            outer,
+            axis_dim,
+            k: top_k,
+        } = thunks[j]
+        else {
+            continue;
+        };
+        if src != logits || outer != m || axis_dim != n || top_k != 1 || is_weight_off(out_dst) {
+            continue;
+        }
+        if !values.dead(thunks, i, logits, &[j], len) {
+            continue;
+        }
+        thunks[i] = Thunk::Q6kHead1bArgmax {
+            x,
+            w_q,
+            dst: out_dst,
+            m,
+            k,
+            n,
+        };
+        thunks[j] = Thunk::Nop;
     }
 }
 

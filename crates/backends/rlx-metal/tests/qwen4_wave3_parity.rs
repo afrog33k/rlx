@@ -9238,3 +9238,207 @@ fn wave37d_q8_swiglu_n6144_match_cpu() {
         );
     }
 }
+
+#[test]
+fn wave38a_q5k_q8a_repack_match_cpu() {
+    let f = DType::F32;
+    for &(m, k, n) in &[(4usize, 2048usize, 4096usize), (8, 2048, 4096), (4, 512, 260)] {
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 19 + 3) % 127) as f32 - 63.0) * 0.01)
+            .collect();
+        let w_f32: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 31 + 7) % 113) as f32 - 56.0) * 0.007)
+            .collect();
+        let w_bytes = rlx_gguf::quantize(&w_f32, rlx_gguf::GgmlType::Q5K).expect("q5k");
+
+        let mut g = Graph::new("wave38a_q5k_q8a");
+        let x_in = g.input("x", Shape::new(&[m, k], f));
+        let z_in = g.param("z", Shape::new(&[m, k], f));
+        let x_sum = g.add_node(
+            Op::Binary(rlx_ir::op::BinaryOp::Add),
+            vec![x_in, z_in],
+            Shape::new(&[m, k], f),
+        );
+        let w_in = g.param("w", Shape::new(&[w_bytes.len()], DType::U8));
+        let y = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ5K,
+            },
+            vec![x_sum, w_in],
+            Shape::new(&[m, n], f),
+        );
+        g.set_outputs(vec![y]);
+        let z_zeros = vec![0u8; m * k * 4];
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param_typed("z", &z_zeros, DType::F32);
+        c_cpu.set_param_typed("w", &w_bytes, DType::U8);
+        let cpu = c_cpu.run(&[("x", x.as_slice())]).remove(0);
+
+        let met_q8a = {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+            let _q8a = rlx_ir::env::scoped("RLX_METAL_Q5K_Q8A", "1");
+            let mut s = Session::new(Device::Metal).compile(g.clone());
+            s.set_param_typed("z", &z_zeros, DType::F32);
+            s.set_param_typed("w", &w_bytes, DType::U8);
+            s.run(&[("x", x.as_slice())]).remove(0)
+        };
+        let met_orig = {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+            let _q8a = rlx_ir::env::scoped("RLX_METAL_Q5K_Q8A", "0");
+            let _f16 = rlx_ir::env::scoped("RLX_METAL_F16_MMA", "1");
+            let mut s = Session::new(Device::Metal).compile(g.clone());
+            s.set_param_typed("z", &z_zeros, DType::F32);
+            s.set_param_typed("w", &w_bytes, DType::U8);
+            s.run(&[("x", x.as_slice())]).remove(0)
+        };
+
+        let peak = cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let max_vs_cpu = cpu
+            .iter()
+            .zip(&met_q8a)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_vs_orig = met_orig
+            .iter()
+            .zip(&met_q8a)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let tol_cpu = 3e-3 * (1.0 + peak);
+        let tol_orig = 2e-3 * (1.0 + peak);
+        eprintln!(
+            "wave38a_q5k_q8a m={m} k={k} n={n}: peak={peak:.4} vs_cpu={max_vs_cpu:.6e} vs_orig={max_vs_orig:.6e}"
+        );
+        assert!(
+            max_vs_cpu <= tol_cpu,
+            "m={m} k={k} n={n}: vs_cpu {max_vs_cpu} > {tol_cpu}"
+        );
+        assert!(
+            max_vs_orig <= tol_orig,
+            "m={m} k={k} n={n}: vs_orig {max_vs_orig} > {tol_orig}"
+        );
+    }
+}
+
+#[test]
+fn wave38a_q6k_head1b_argmax_exact() {
+    let f = DType::F32;
+    let (k, n) = (512usize, 65536usize);
+    let nb = k / 256;
+    let mut w_bytes = Vec::with_capacity(n * nb * 210);
+    for row in 0..n {
+        for b in 0..nb {
+            let mut blk = [0u8; 210];
+            for (i, byte) in blk[..208].iter_mut().enumerate() {
+                *byte = (((i as u32)
+                    .wrapping_mul(37)
+                    .wrapping_add(((row * nb + b) as u32).wrapping_mul(101)))
+                    & 0xff) as u8;
+            }
+            blk[208..210].copy_from_slice(
+                &half::f16::from_f32(0.002 * (((row + b) % 5) as f32 + 1.0)).to_le_bytes(),
+            );
+            w_bytes.extend_from_slice(&blk);
+        }
+    }
+
+    // Plant 3 competing near-tie columns per row (r in 0..8) inside the SAME strided TG+lane
+    // (10+r, 2058+r, 4106+r), testing both top-2 TG tracking and exact FP32 Q6_K rescore.
+    let set_q6k_block = |dst: &mut [u8], subblock: usize, scale_i8: i8, q6_val: u8, d_f16: f32| {
+        dst[..192].fill(0);
+        // Encode q6=32 (0 weight) everywhere first: q4=0, q2=2 -> 0 | (2<<4) = 32 -> 0xAA in qh.
+        dst[128..192].fill(0xAA);
+        dst[192..208].fill(0);
+        dst[208..210].copy_from_slice(&half::f16::from_f32(d_f16).to_le_bytes());
+
+        // Set the 32 elements of `subblock` (0..7) -> qgrp = subblock & 3, ip = subblock >> 2.
+        let ip = subblock >> 2;
+        let qgrp = subblock & 3;
+        dst[192 + ip * 8 + qgrp * 2] = scale_i8 as u8;
+        dst[192 + ip * 8 + qgrp * 2 + 1] = scale_i8 as u8;
+        let lo4 = q6_val & 0x0F;
+        let hi2 = (q6_val >> 4) & 0x03;
+        let qh_shift = 2 * qgrp;
+        for l in 0..32 {
+            let ql_idx = ip * 64 + (qgrp & 1) * 32 + l;
+            if qgrp >= 2 {
+                dst[ql_idx] = (dst[ql_idx] & 0x0F) | (lo4 << 4);
+            } else {
+                dst[ql_idx] = (dst[ql_idx] & 0xF0) | lo4;
+            }
+            let qh_idx = 128 + ip * 32 + l;
+            let mask = 0x03u8 << qh_shift;
+            dst[qh_idx] = (dst[qh_idx] & !mask) | (hi2 << qh_shift);
+        }
+    };
+
+    for r in 0..8usize {
+        let blk_idx = r / 4;
+        let sb = (r % 4) * 2;
+        let c0 = 10 + r;
+        let c1 = 2058 + r;
+        let c2 = 4106 + r;
+        for &(col, qv, extra) in &[(c0, 62u8, 0u8), (c1, 63u8, 1u8), (c2, 60u8, 0u8)] {
+            let base = (col * nb + blk_idx) * 210;
+            let other = (col * nb + (1 - blk_idx)) * 210;
+            set_q6k_block(&mut w_bytes[other..other + 210], 0, 0, 32, 0.01);
+            set_q6k_block(&mut w_bytes[base..base + 210], sb, 120, qv, 0.02);
+            if extra == 0 && col == c0 {
+                // Keep c0 just slightly below c1 by tweaking first byte's hi nibble slightly via qv=62 vs 63.
+            }
+        }
+    }
+
+    for m in [1usize, 8usize] {
+        let mut x = vec![0.0f32; m * k];
+        for r in 0..m {
+            let k_start = r * 64;
+            for j in 0..k {
+                x[r * k + j] = if (k_start..k_start + 32).contains(&j) {
+                    1.0
+                } else {
+                    0.02 * ((j as f32) * 0.13).cos()
+                };
+            }
+        }
+
+        let mut g = Graph::new(&format!("wave38a_head1b_m{m}"));
+        let x_in = g.input("x", Shape::new(&[m, k], f));
+        let z_in = g.param("z", Shape::new(&[m, k], f));
+        let x_sum = g.add_node(
+            Op::Binary(rlx_ir::op::BinaryOp::Add),
+            vec![x_in, z_in],
+            Shape::new(&[m, k], f),
+        );
+        let w_in = g.param("w", Shape::new(&[w_bytes.len()], DType::U8));
+        let logits = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ6K,
+            },
+            vec![x_sum, w_in],
+            Shape::new(&[m, n], f),
+        );
+        let idx = g.add_node(Op::TopK { k: 1 }, vec![logits], Shape::new(&[m, 1], f));
+        g.set_outputs(vec![idx]);
+        let z_zeros = vec![0u8; m * k * 4];
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param_typed("z", &z_zeros, DType::F32);
+        c_cpu.set_param_typed("w", &w_bytes, DType::U8);
+        let cpu = c_cpu.run(&[("x", x.as_slice())]).remove(0);
+
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let _h1b = rlx_ir::env::scoped("RLX_METAL_HEAD1B", "1");
+            let mut c_met = Session::new(Device::Metal).compile(g.clone());
+            c_met.set_param_typed("z", &z_zeros, DType::F32);
+            c_met.set_param_typed("w", &w_bytes, DType::U8);
+            let met = c_met.run(&[("x", x.as_slice())]).remove(0);
+            eprintln!("wave38a_head1b m={m} icb={icb_flag}: cpu={cpu:?} met={met:?}");
+            assert_eq!(
+                cpu, met,
+                "wave38a_head1b m={m} icb={icb_flag} argmax mismatch"
+            );
+        }
+    }
+}

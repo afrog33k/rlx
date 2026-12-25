@@ -252,6 +252,8 @@ pub struct IcbSegment {
     /// execution after a bind (see [`DownTranspose`]).
     pub down_transposes: Vec<DownTranspose>,
     pub q8_repacks: Vec<Q8ColRepack>,
+    pub q5k_q8a_repacks: Vec<Q8ColRepack>,
+    pub head1b_builds: Vec<Q8ColRepack>,
     /// True until [`Self::flush_down_transposes`] has run for the weights now
     /// resident. `set_param` sets it again through
     /// `MetalExecutable::invalidate_baked_weight_packs`.
@@ -378,7 +380,10 @@ impl IcbSegment {
         weight_buffer: Option<&Buffer>,
     ) {
         if !self.down_t_dirty.get()
-            || (self.down_transposes.is_empty() && self.q8_repacks.is_empty())
+            || (self.down_transposes.is_empty()
+                && self.q8_repacks.is_empty()
+                && self.q5k_q8a_repacks.is_empty()
+                && self.head1b_builds.is_empty())
         {
             return;
         }
@@ -400,7 +405,12 @@ impl IcbSegment {
                     seen_ptrs.push(dp);
                 }
             }
-            for r in &self.q8_repacks {
+            for r in self
+                .q8_repacks
+                .iter()
+                .chain(self.q5k_q8a_repacks.iter())
+                .chain(self.head1b_builds.iter())
+            {
                 let d: &crate::mtl::BufferRef = &r.dst;
                 let dp = d as *const crate::mtl::BufferRef;
                 if !seen_ptrs.contains(&dp) {
@@ -423,6 +433,12 @@ impl IcbSegment {
             }
             if !self.q8_repacks.is_empty() {
                 encode_q8_col_repacks(enc, arena, weight_buffer, &self.q8_repacks);
+            }
+            if !self.q5k_q8a_repacks.is_empty() {
+                encode_q5k_q8a_repacks(enc, arena, weight_buffer, &self.q5k_q8a_repacks);
+            }
+            if !self.head1b_builds.is_empty() {
+                encode_head1b_builds(enc, arena, weight_buffer, &self.head1b_builds);
             }
             // The segment's first command reads what the transposes/repacks wrote.
             let obj = enc as *const ComputeCommandEncoderRef as *mut Object;
@@ -467,6 +483,7 @@ fn thunk_kind(t: &Thunk) -> &'static str {
         Thunk::Qwen4KvQ8Attend { .. } => "Qwen4KvQ8Attend",
         Thunk::MoeGateUpSwiGluGguf { .. } => "MoeGateUpSwiGluGguf",
         Thunk::Q8_0GateUpSwiGluM8 { .. } => "Q8_0GateUpSwiGluM8",
+        Thunk::Q6kHead1bArgmax { .. } => "Q6kHead1bArgmax",
         _ => "Other",
     }
 }
@@ -915,8 +932,12 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                         && ((*m == 1
                             && !rlx_ir::env::flag("RLX_METAL_Q5K_FUSED_DISABLE")
                             && !rlx_ir::env::flag("RLX_METAL_Q5K_SG_DISABLE"))
-                            || (((2..=16).contains(m)
-                                && crate::backend::encode::ops::kquant_m8_mma())
+                            || (((2..=8).contains(m)
+                                && *n < 16384
+                                && crate::backend::encode::ops::q5k_q8a_enabled()
+                                && crate::backend::encode::ops::m8_mma())
+                                || ((2..=16).contains(m)
+                                    && crate::backend::encode::ops::kquant_m8_mma())
                                 || (*m >= 8
                                     && !rlx_ir::env::flag("RLX_METAL_KQUANT_SG_DISABLE")))
                                 && !rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE")) =>
@@ -1274,6 +1295,23 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                     ReduceOp::Sum | ReduceOp::Mean | ReduceOp::Max | ReduceOp::Min | ReduceOp::Prod
                 ))
             .then_some(1)
+        }
+        Thunk::Q6kHead1bArgmax { x, w_q, dst, m, k, n } => {
+            if !cfg.dequant_gpu_disable
+                && crate::backend::encode::ops::head1b_enabled()
+                && weight_ok(w_q)
+                && !crate::thunk::is_weight_off(*x)
+                && !crate::thunk::is_weight_off(*dst)
+                && (1..=8).contains(m)
+                && k.is_multiple_of(256)
+                && *k <= 16384
+                && *n > 0
+                && crate::kernels::kernels().q8_split_scratch().is_ok()
+            {
+                Some(4)
+            } else {
+                None
+            }
         }
         Thunk::TopK {
             src,
@@ -1919,6 +1957,14 @@ fn encode_icb_commands(
         std::sync::Arc<Buffer>,
         std::collections::HashMap<(usize, u32, u32), u64>,
     )>,
+    q5k_q8a_slab: Option<&(
+        std::sync::Arc<Buffer>,
+        std::collections::HashMap<(usize, u32, u32), u64>,
+    )>,
+    head1b_slab: Option<&(
+        std::sync::Arc<Buffer>,
+        std::collections::HashMap<(usize, u32, u32), u64>,
+    )>,
     extra: &std::cell::RefCell<Vec<&'static Buffer>>,
     owned: &std::cell::RefCell<Vec<std::sync::Arc<Buffer>>>,
     transposes: &std::cell::RefCell<Vec<DownTranspose>>,
@@ -2045,6 +2091,8 @@ fn encode_icb_commands(
             transposes,
             down_t_slab,
             q8_col_slab,
+            q5k_q8a_slab,
+            head1b_slab,
             t,
             arena,
             weight_buffer,
@@ -2121,6 +2169,7 @@ fn encode_icb_commands(
                 crate::backend::encode::ops::topk_argmax_split_ok(*outer, *axis_dim, *k) > 0
                     || crate::backend::encode::ops::topk_small_k_split_ok(*outer, *axis_dim, *k) > 0
             }
+            Thunk::Q6kHead1bArgmax { .. } => true,
             _ => false,
         };
         let mut fence = match barriers {
@@ -2267,6 +2316,22 @@ fn build_segment_with_alt(
         }
         None => (None, Vec::new()),
     };
+    let q5k_q8a_built = build_icb_q5k_q8a_slab(icb_thunks, has_weight, dev);
+    let (q5k_q8a_slab, q5k_q8a_repacks) = match q5k_q8a_built {
+        Some((slab, slots, repacks)) => {
+            owned.borrow_mut().push(std::sync::Arc::clone(&slab));
+            (Some((slab, slots)), repacks)
+        }
+        None => (None, Vec::new()),
+    };
+    let head1b_built = build_icb_head1b_slab(icb_thunks, has_weight, dev);
+    let (head1b_slab, head1b_builds) = match head1b_built {
+        Some((slab, slots, builds)) => {
+            owned.borrow_mut().push(std::sync::Arc::clone(&slab));
+            (Some((slab, slots)), builds)
+        }
+        None => (None, Vec::new()),
+    };
 
     let (cmd_idx, fenced) = encode_icb_commands(
         &icb,
@@ -2279,6 +2344,8 @@ fn build_segment_with_alt(
         barriers,
         down_t_slab.as_ref(),
         q8_col_slab.as_ref(),
+        q5k_q8a_slab.as_ref(),
+        head1b_slab.as_ref(),
         &extra,
         &owned,
         &transposes,
@@ -2327,6 +2394,8 @@ fn build_segment_with_alt(
                 alt_barriers.as_ref(),
                 down_t_slab.as_ref(),
                 q8_col_slab.as_ref(),
+                q5k_q8a_slab.as_ref(),
+                head1b_slab.as_ref(),
                 &extra,
                 &owned,
                 &discard_transposes,
@@ -2381,6 +2450,8 @@ fn build_segment_with_alt(
         bf16_shadow_buffer: bf16_shadow_buffer.cloned(),
         down_transposes,
         q8_repacks,
+        q5k_q8a_repacks,
+        head1b_builds,
         down_t_dirty: std::cell::Cell::new(true),
     })
 }
@@ -2684,6 +2755,219 @@ fn encode_q8_col_repacks(
             },
             MTLSize {
                 width: 32,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+}
+
+fn build_icb_q5k_q8a_slab(
+    thunks: &[(&Thunk, usize)],
+    has_weight: bool,
+    dev: &crate::mtl::Device,
+) -> Option<(
+    std::sync::Arc<Buffer>,
+    std::collections::HashMap<(usize, u32, u32), u64>,
+    Vec<Q8ColRepack>,
+)> {
+    if crate::runtime_config().dequant_gpu_disable
+        || !crate::backend::encode::ops::q5k_q8a_enabled()
+        || !crate::backend::encode::ops::m8_mma()
+        || rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE")
+    {
+        return None;
+    }
+    let mut specs: std::collections::HashMap<(usize, u32, u32), u64> =
+        std::collections::HashMap::new();
+    let mut total: u64 = 0;
+    for &(t, _) in thunks {
+        let Thunk::DequantMatMulGguf {
+            w_q,
+            m,
+            k,
+            n,
+            scheme,
+            x_f16,
+            dst_f16,
+            ..
+        } = t
+        else {
+            continue;
+        };
+        if !matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ5K)
+            || *x_f16
+            || *dst_f16
+            || !(2..=8).contains(m)
+            || !k.is_multiple_of(256)
+            || *n == 0
+            || *n >= 16384
+            || (!has_weight && crate::thunk::is_weight_off(*w_q))
+            || crate::backend::encode::ops::dequant_prefers_prefill_mps(
+                *m as usize,
+                *k as usize,
+                *n as usize,
+                *scheme,
+                *x_f16,
+                *dst_f16,
+            )
+        {
+            continue;
+        }
+        let key = (*w_q, *k, *n);
+        if specs.contains_key(&key) {
+            continue;
+        }
+        let nb32 = (*k as u64) / 32;
+        let bytes = (*n as u64) * nb32 * 36;
+        let aligned = (bytes + 255) & !255;
+        specs.insert(key, total);
+        total += aligned;
+    }
+    if specs.is_empty() || total == 0 {
+        return None;
+    }
+    let buf = std::sync::Arc::new(dev.new_buffer(total, MTLResourceOptions::StorageModePrivate));
+    let mut repacks = Vec::with_capacity(specs.len());
+    for (&(w_q, k_dim, n_dim), &dst_off) in &specs {
+        repacks.push(Q8ColRepack {
+            src_off: crate::thunk::raw_off(w_q),
+            src_is_weight: crate::thunk::is_weight_off(w_q),
+            dst: std::sync::Arc::clone(&buf),
+            dst_off,
+            k_dim,
+            n_dim,
+        });
+    }
+    Some((buf, specs, repacks))
+}
+
+fn encode_q5k_q8a_repacks(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    arena: &Buffer,
+    weight_buffer: Option<&Buffer>,
+    jobs: &[Q8ColRepack],
+) {
+    let kk = crate::kernels::kernels();
+    enc.set_compute_pipeline_state(&kk.q5k_repack_q8a);
+    for j in jobs {
+        let src_buf: &Buffer = if j.src_is_weight {
+            weight_buffer.expect("q5k_q8a_repack weight_buffer")
+        } else {
+            arena
+        };
+        let src_off = j.src_off as u64;
+        let dst_off = j.dst_off;
+        let nb = j.k_dim / 256;
+        enc.set_buffer(0, Some(src_buf), 0);
+        enc.set_buffer(1, Some(&*j.dst), 0);
+        enc.set_bytes(2, 8, &src_off as *const u64 as *const _);
+        enc.set_bytes(3, 8, &dst_off as *const u64 as *const _);
+        enc.set_bytes(4, 4, &nb as *const u32 as *const _);
+        enc.set_bytes(5, 4, &j.n_dim as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: j.n_dim as u64,
+                height: nb as u64,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+}
+
+fn build_icb_head1b_slab(
+    thunks: &[(&Thunk, usize)],
+    has_weight: bool,
+    dev: &crate::mtl::Device,
+) -> Option<(
+    std::sync::Arc<Buffer>,
+    std::collections::HashMap<(usize, u32, u32), u64>,
+    Vec<Q8ColRepack>,
+)> {
+    if crate::runtime_config().dequant_gpu_disable
+        || !crate::backend::encode::ops::head1b_enabled()
+    {
+        return None;
+    }
+    let mut specs: std::collections::HashMap<(usize, u32, u32), u64> =
+        std::collections::HashMap::new();
+    let mut total: u64 = 0;
+    for &(t, _) in thunks {
+        let Thunk::Q6kHead1bArgmax { w_q, m, k, n, .. } = t else {
+            continue;
+        };
+        if !(1..=8).contains(m)
+            || !k.is_multiple_of(256)
+            || *k > 16384
+            || *n == 0
+            || (!has_weight && crate::thunk::is_weight_off(*w_q))
+        {
+            continue;
+        }
+        let key = (*w_q, *k, *n);
+        if specs.contains_key(&key) {
+            continue;
+        }
+        let nb256 = (*k as u64) / 256;
+        let bytes = (*n as u64) * nb256 * 68;
+        let aligned = (bytes + 255) & !255;
+        specs.insert(key, total);
+        total += aligned;
+    }
+    if specs.is_empty() || total == 0 {
+        return None;
+    }
+    let buf = std::sync::Arc::new(dev.new_buffer(total, MTLResourceOptions::StorageModePrivate));
+    let mut builds = Vec::with_capacity(specs.len());
+    for (&(w_q, k_dim, n_dim), &dst_off) in &specs {
+        builds.push(Q8ColRepack {
+            src_off: crate::thunk::raw_off(w_q),
+            src_is_weight: crate::thunk::is_weight_off(w_q),
+            dst: std::sync::Arc::clone(&buf),
+            dst_off,
+            k_dim,
+            n_dim,
+        });
+    }
+    Some((buf, specs, builds))
+}
+
+fn encode_head1b_builds(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    arena: &Buffer,
+    weight_buffer: Option<&Buffer>,
+    jobs: &[Q8ColRepack],
+) {
+    let kk = crate::kernels::kernels();
+    enc.set_compute_pipeline_state(&kk.q6k_build_head1b);
+    for j in jobs {
+        let src_buf: &Buffer = if j.src_is_weight {
+            weight_buffer.expect("head1b_build weight_buffer")
+        } else {
+            arena
+        };
+        let src_off = j.src_off as u64;
+        let dst_off = j.dst_off;
+        let nb = j.k_dim / 256;
+        enc.set_buffer(0, Some(src_buf), 0);
+        enc.set_buffer(1, Some(&*j.dst), 0);
+        enc.set_bytes(2, 8, &src_off as *const u64 as *const _);
+        enc.set_bytes(3, 8, &dst_off as *const u64 as *const _);
+        enc.set_bytes(4, 4, &nb as *const u32 as *const _);
+        enc.set_bytes(5, 4, &j.n_dim as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: j.n_dim as u64,
+                height: nb as u64,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
                 height: 1,
                 depth: 1,
             },
@@ -3168,6 +3452,14 @@ fn encode_thunk_into_icb(
         std::collections::HashMap<(usize, u32, u32), u64>,
     )>,
     q8_col_slab: Option<&(
+        std::sync::Arc<Buffer>,
+        std::collections::HashMap<(usize, u32, u32), u64>,
+    )>,
+    q5k_q8a_slab: Option<&(
+        std::sync::Arc<Buffer>,
+        std::collections::HashMap<(usize, u32, u32), u64>,
+    )>,
+    head1b_slab: Option<&(
         std::sync::Arc<Buffer>,
         std::collections::HashMap<(usize, u32, u32), u64>,
     )>,
@@ -4443,6 +4735,42 @@ fn encode_thunk_into_icb(
                 write_u32_at(24, *kdim);
                 write_u32_at(28, *n);
                 write_u32_at(32, *m);
+                if matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ5K)
+                    && (2..=8).contains(m)
+                    && *n < 16384
+                    && crate::backend::encode::ops::q5k_q8a_enabled()
+                    && crate::backend::encode::ops::m8_mma()
+                    && !rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE")
+                    && let Some((slab_buf, slots)) = q5k_q8a_slab
+                    && let Some(&slot_off) = slots.get(&(*w_q, *kdim, *n))
+                {
+                    write_u64_at(8, slot_off);
+                    cmd.set_compute_pipeline_state(kk.q5k_q8a_mm_f16_m8_k4.icb());
+                    cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                    cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_at(0));
+                    cmd.set_kernel_buffer(2, Some(&**constants_buf), cb_at(8));
+                    cmd.set_kernel_buffer(3, Some(&**constants_buf), cb_at(16));
+                    cmd.set_kernel_buffer(4, Some(&**constants_buf), cb_at(32));
+                    cmd.set_kernel_buffer(5, Some(&**constants_buf), cb_at(24));
+                    cmd.set_kernel_buffer(6, Some(&**constants_buf), cb_at(28));
+                    cmd.set_kernel_buffer(7, Some(&**slab_buf), 0);
+                    cmd.concurrent_dispatch_threadgroups(
+                        MTLSize {
+                            width: (*n as u64).div_ceil(8),
+                            height: 1,
+                            depth: 1,
+                        },
+                        MTLSize {
+                            width: 128,
+                            height: 1,
+                            depth: 1,
+                        },
+                    );
+                    let slab_static: &'static Buffer =
+                        unsafe { &*((&**slab_buf) as *const Buffer) };
+                    resources.borrow_mut().push(slab_static);
+                    return;
+                }
                 // `_tm4`/`_tm8` are one threadgroup per 4/8 output columns;
                 // the 64×64 sg tiles (`q8_0_mm_f32_sg`, `nvfp4_mm_f32_sg`)
                 // are one threadgroup per output tile, 2-D grid. Both ABI
@@ -6864,6 +7192,149 @@ fn encode_thunk_into_icb(
                     },
                 );
             }
+        }
+        Thunk::Q6kHead1bArgmax {
+            x,
+            w_q,
+            dst,
+            m,
+            k: kdim,
+            n,
+        } => {
+            let kk = crate::kernels::kernels();
+            let scr = kk
+                .q8_split_scratch()
+                .expect("Q6kHead1bArgmax requires q8_split_scratch");
+            let (idx_buf, idx_slots) = head1b_slab.expect("Q6kHead1bArgmax requires head1b_slab");
+            let idx_off = *idx_slots
+                .get(&(*w_q, *kdim, *n))
+                .expect("Q6kHead1bArgmax missing head1b_slab entry");
+            let (w_buf, w_raw) = icb_resolve_off(*w_q, arena, weight_buffer);
+            let n_tg = (*n).div_ceil(8).min(256);
+            let n_cand = n_tg * 2;
+            let nb = *kdim / 256;
+
+            let cb0 = cb_off;
+            let cb1 = cb_off + CONSTANTS_BYTES_PER_CMD;
+            let cb2 = cb_off + 2 * CONSTANTS_BYTES_PER_CMD;
+            let cb3 = cb_off + 3 * CONSTANTS_BYTES_PER_CMD;
+            unsafe {
+                let p = constants_buf.contents() as *mut u8;
+                // cmd 0: head1b_fwht_x
+                std::ptr::write(p.add(cb0) as *mut u64, *x as u64);
+                std::ptr::write(p.add(cb0 + 8) as *mut u32, *m);
+                std::ptr::write(p.add(cb0 + 12) as *mut u32, *kdim);
+                // cmd 1: head1b_shortlist_m8
+                std::ptr::write(p.add(cb1) as *mut u64, idx_off);
+                std::ptr::write(p.add(cb1 + 8) as *mut u32, *m);
+                std::ptr::write(p.add(cb1 + 12) as *mut u32, *kdim);
+                std::ptr::write(p.add(cb1 + 16) as *mut u32, *n);
+                std::ptr::write(p.add(cb1 + 20) as *mut u32, n_tg);
+                // cmd 2: head1b_rescore_q6k
+                std::ptr::write(p.add(cb2) as *mut u64, *x as u64);
+                std::ptr::write(p.add(cb2 + 8) as *mut u64, w_raw as u64);
+                std::ptr::write(p.add(cb2 + 16) as *mut u32, *m);
+                std::ptr::write(p.add(cb2 + 20) as *mut u32, *kdim);
+                std::ptr::write(p.add(cb2 + 24) as *mut u32, n_cand);
+                // cmd 3: head1b_argmax_reduce
+                std::ptr::write(p.add(cb3) as *mut u64, *dst as u64);
+                std::ptr::write(p.add(cb3 + 8) as *mut u32, n_cand);
+            }
+
+            // cmd 0: head1b_fwht_x
+            cmd.set_compute_pipeline_state(kk.head1b_fwht_x.icb());
+            cmd.set_kernel_buffer(0, Some(&**arena), 0);
+            cmd.set_kernel_buffer(1, Some(scr), 0);
+            cmd.set_kernel_buffer(2, Some(&**constants_buf), cb0 as u64);
+            cmd.set_kernel_buffer(3, Some(&**constants_buf), (cb0 + 8) as u64);
+            cmd.set_kernel_buffer(4, Some(&**constants_buf), (cb0 + 12) as u64);
+            cmd.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: nb as u64,
+                    height: *m as u64,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 256,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+
+            // cmd 1: head1b_shortlist_m8
+            let c1 = icb.indirect_compute_command_at_index((cmd_idx + 1) as u64);
+            c1.set_barrier();
+            c1.set_compute_pipeline_state(kk.head1b_shortlist_m8.icb());
+            c1.set_kernel_buffer(0, Some(scr), 0);
+            c1.set_kernel_buffer(1, Some(&**idx_buf), 0);
+            c1.set_kernel_buffer(2, Some(&**constants_buf), cb1 as u64);
+            c1.set_kernel_buffer(3, Some(&**constants_buf), (cb1 + 8) as u64);
+            c1.set_kernel_buffer(4, Some(&**constants_buf), (cb1 + 12) as u64);
+            c1.set_kernel_buffer(5, Some(&**constants_buf), (cb1 + 16) as u64);
+            c1.set_kernel_buffer(6, Some(&**constants_buf), (cb1 + 20) as u64);
+            c1.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: n_tg as u64,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+
+            // cmd 2: head1b_rescore_q6k
+            let c2 = icb.indirect_compute_command_at_index((cmd_idx + 2) as u64);
+            c2.set_barrier();
+            c2.set_compute_pipeline_state(kk.head1b_rescore_q6k.icb());
+            c2.set_kernel_buffer(0, Some(&**arena), 0);
+            c2.set_kernel_buffer(1, Some(scr), 0);
+            c2.set_kernel_buffer(2, Some(&**w_buf), 0);
+            c2.set_kernel_buffer(3, Some(&**constants_buf), cb2 as u64);
+            c2.set_kernel_buffer(4, Some(&**constants_buf), (cb2 + 8) as u64);
+            c2.set_kernel_buffer(5, Some(&**constants_buf), (cb2 + 16) as u64);
+            c2.set_kernel_buffer(6, Some(&**constants_buf), (cb2 + 20) as u64);
+            c2.set_kernel_buffer(7, Some(&**constants_buf), (cb2 + 24) as u64);
+            c2.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: (n_cand as u64).div_ceil(4),
+                    height: *m as u64,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+
+            // cmd 3: head1b_argmax_reduce
+            let c3 = icb.indirect_compute_command_at_index((cmd_idx + 3) as u64);
+            c3.set_barrier();
+            c3.set_compute_pipeline_state(kk.head1b_argmax_reduce.icb());
+            c3.set_kernel_buffer(0, Some(&**arena), 0);
+            c3.set_kernel_buffer(1, Some(scr), 0);
+            c3.set_kernel_buffer(2, Some(&**constants_buf), cb3 as u64);
+            c3.set_kernel_buffer(3, Some(&**constants_buf), (cb3 + 8) as u64);
+            c3.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: *m as u64,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 256,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+
+            let idx_static: &'static Buffer = unsafe { &*((&**idx_buf) as *const Buffer) };
+            let mut r = resources.borrow_mut();
+            r.push(scr);
+            r.push(idx_static);
         }
         Thunk::TopK {
             src,

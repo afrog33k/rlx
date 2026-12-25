@@ -11236,6 +11236,33 @@ impl MetalExecutable {
                     );
                 }
 
+                Thunk::Q6kHead1bArgmax {
+                    x,
+                    w_q,
+                    dst,
+                    m,
+                    k: k_dim,
+                    n,
+                } => {
+                    let m_eff = scale(*m);
+                    if m_eff == 0 {
+                        continue;
+                    }
+                    let (w_buf, w_raw) = self.resolve_off(*w_q);
+                    encode_q6k_head1b_argmax_wb(
+                        e!(),
+                        k,
+                        &self.arena.buffer,
+                        w_buf,
+                        *x,
+                        w_raw,
+                        *dst,
+                        m_eff as usize,
+                        *k_dim as usize,
+                        *n as usize,
+                    );
+                }
+
                 Thunk::MoeGateUpSwiGluSteelGguf {
                     input,
                     w_gate,
