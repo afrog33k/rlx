@@ -11543,14 +11543,20 @@ pub(crate) fn encode_qwen4_hc_collapse(
     scheme_id: u32,
 ) {
     let prefill = (args.m as usize) > crate::qwen4_prep::QWEN4_HC_COLLAPSE_MAX_M;
-    let use_mma = !prefill && scheme_id != 2 && args.hc == 4 && args.m >= 2 && hc_collapse_mma();
-    let pipe = match (scheme_id == 2, prefill, use_mma) {
-        (true, true, _) => &k.qwen4_hc_collapse_prefill_q6_k,
-        (false, true, _) => &k.qwen4_hc_collapse_prefill_q8_0,
-        (true, false, _) => &k.qwen4_hc_collapse_q6_k,
-        (false, false, true) if args.m > 8 => &k.qwen4_hc_collapse_q8_0_mma_m16,
-        (false, false, true) => &k.qwen4_hc_collapse_q8_0_mma,
-        (false, false, false) => &k.qwen4_hc_collapse_q8_0,
+    let use_mma_q6k = !prefill
+        && scheme_id == 2
+        && args.hc == 4
+        && (2..=8).contains(&args.m)
+        && hc_collapse_mma();
+    let use_mma_q8 = !prefill && scheme_id != 2 && args.hc == 4 && args.m >= 2 && hc_collapse_mma();
+    let pipe = match (scheme_id == 2, prefill, use_mma_q6k, use_mma_q8) {
+        (true, true, _, _) => &k.qwen4_hc_collapse_prefill_q6_k,
+        (false, true, _, _) => &k.qwen4_hc_collapse_prefill_q8_0,
+        (true, false, true, _) => &k.qwen4_hc_collapse_q6_k_mma,
+        (true, false, false, _) => &k.qwen4_hc_collapse_q6_k,
+        (false, false, _, true) if args.m > 8 => &k.qwen4_hc_collapse_q8_0_mma_m16,
+        (false, false, _, true) => &k.qwen4_hc_collapse_q8_0_mma,
+        (false, false, _, false) => &k.qwen4_hc_collapse_q8_0,
     };
     enc.set_compute_pipeline_state(pipe);
     enc.set_buffer(0, Some(arena), 0);
@@ -11576,12 +11582,12 @@ pub(crate) fn encode_qwen4_hc_collapse(
     } else {
         (
             crate::mtl::MTLSize {
-                width: (args.d as u64).div_ceil(if use_mma && args.m <= 8 { 16 } else { 8 }),
+                width: (args.d as u64).div_ceil(if use_mma_q8 && args.m <= 8 { 16 } else { 8 }),
                 height: 1,
                 depth: 1,
             },
             crate::mtl::MTLSize {
-                width: if use_mma { 128 } else { 256 },
+                width: if use_mma_q8 || use_mma_q6k { 128 } else { 256 },
                 height: 1,
                 depth: 1,
             },

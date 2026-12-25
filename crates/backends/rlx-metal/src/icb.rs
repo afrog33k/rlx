@@ -97,6 +97,7 @@ pub struct IcbKernels {
     pub qwen4_hc_collapse_q8_0_mma: ComputePipelineState,
     pub qwen4_hc_collapse_q8_0_mma_m16: ComputePipelineState,
     pub qwen4_hc_collapse_q6_k: ComputePipelineState,
+    pub qwen4_hc_collapse_q6_k_mma: ComputePipelineState,
     pub qwen4_hc_collapse_prefill_q8_0: ComputePipelineState,
     pub qwen4_hc_collapse_prefill_q6_k: ComputePipelineState,
     pub qwen4_hc_combine_rms_norm_mix_q8_0: ComputePipelineState,
@@ -161,6 +162,7 @@ impl IcbKernels {
             qwen4_hc_collapse_q8_0_mma: make("qwen4_hc_collapse_q8_0_mma"),
             qwen4_hc_collapse_q8_0_mma_m16: make("qwen4_hc_collapse_q8_0_mma_m16"),
             qwen4_hc_collapse_q6_k: make("qwen4_hc_collapse_q6_k"),
+            qwen4_hc_collapse_q6_k_mma: make("qwen4_hc_collapse_q6_k_mma"),
             qwen4_hc_collapse_prefill_q8_0: make("qwen4_hc_collapse_prefill_q8_0"),
             qwen4_hc_collapse_prefill_q6_k: make("qwen4_hc_collapse_prefill_q6_k"),
             qwen4_hc_combine_rms_norm_mix_q8_0: make("qwen4_hc_combine_rms_norm_mix_q8_0"),
@@ -255,6 +257,7 @@ pub struct IcbSegment {
     pub q5k_q8a_repacks: Vec<Q8ColRepack>,
     pub q4k_q8a_repacks: Vec<Q8ColRepack>,
     pub head1b_builds: Vec<Q8ColRepack>,
+    pub f32w_f16_repacks: Vec<F32wF16Repack>,
     /// True until [`Self::flush_down_transposes`] has run for the weights now
     /// resident. `set_param` sets it again through
     /// `MetalExecutable::invalidate_baked_weight_packs`.
@@ -275,6 +278,13 @@ pub struct Q8ColRepack {
     pub dst_off: u64,
     pub k_dim: u32,
     pub n_dim: u32,
+}
+
+pub struct F32wF16Repack {
+    pub src_off: usize,
+    pub dst: std::sync::Arc<Buffer>,
+    pub dst_off: u64,
+    pub len: u32,
 }
 
 pub struct DownTranspose {
@@ -385,7 +395,8 @@ impl IcbSegment {
                 && self.q8_repacks.is_empty()
                 && self.q5k_q8a_repacks.is_empty()
                 && self.q4k_q8a_repacks.is_empty()
-                && self.head1b_builds.is_empty())
+                && self.head1b_builds.is_empty()
+                && self.f32w_f16_repacks.is_empty())
         {
             return;
         }
@@ -414,6 +425,13 @@ impl IcbSegment {
                 .chain(self.q4k_q8a_repacks.iter())
                 .chain(self.head1b_builds.iter())
             {
+                let d: &crate::mtl::BufferRef = &r.dst;
+                let dp = d as *const crate::mtl::BufferRef;
+                if !seen_ptrs.contains(&dp) {
+                    seen_ptrs.push(dp);
+                }
+            }
+            for r in &self.f32w_f16_repacks {
                 let d: &crate::mtl::BufferRef = &r.dst;
                 let dp = d as *const crate::mtl::BufferRef;
                 if !seen_ptrs.contains(&dp) {
@@ -459,6 +477,9 @@ impl IcbSegment {
             }
             if !self.head1b_builds.is_empty() {
                 encode_head1b_builds(enc, arena, weight_buffer, &self.head1b_builds);
+            }
+            if !self.f32w_f16_repacks.is_empty() {
+                encode_f32w_f16_repacks(enc, weight_buffer, &self.f32w_f16_repacks);
             }
             // The segment's first command reads what the transposes/repacks wrote.
             let obj = enc as *const ComputeCommandEncoderRef as *mut Object;
@@ -1168,7 +1189,12 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
             // same ones the per-op path runs), through their `_off` forms. A
             // verify pass's 160 bf16 Sgemms then stay inside the segment
             // instead of splitting it.
-            let f16w_mma_rows = (*b_f16 ^ *b_bf16)
+            let f32w_f16_slab = f32w_f16_slab_eligible(
+                *b, *m, *k, *n, dt, *b_f16, *b_bf16, *a_f16, *ta, *tb, has_weight,
+            ) && !crate::thunk::is_weight_off(*a)
+                && !crate::thunk::is_weight_off(*c);
+            let eff_b_f16 = *b_f16 || f32w_f16_slab;
+            let f16w_mma_rows = (eff_b_f16 ^ *b_bf16)
                 && f32_dt(dt)
                 && !*ta
                 && !*tb
@@ -1176,7 +1202,7 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                 && (2..=16).contains(m)
                 && (*k as usize).is_multiple_of(32)
                 && *n >= 32
-                && (*b_f16 || (*n as usize).is_multiple_of(32))
+                && (eff_b_f16 || (*n as usize).is_multiple_of(32))
                 && rlx_ir::env::var("RLX_METAL_F16W_MMA").as_deref() != Some("0")
                 && weight_ok(b)
                 && !crate::thunk::is_weight_off(*a)
@@ -1260,7 +1286,7 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                 );
             let f16w_mma_cmds = if f16w_mma_rows {
                 Some(
-                    if *b_f16
+                    if eff_b_f16
                         && *m <= 16
                         && crate::blas::f16w_mma_sk_count(*m as usize, *k as usize, *n as usize) > 1
                         && (*m as u64
@@ -1278,7 +1304,9 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
             } else {
                 None
             };
-            f32w_sk_cmds
+            f16w_mma_cmds
+                .filter(|_| f32w_f16_slab)
+                .or(f32w_sk_cmds)
                 .or(m16_coal_cmds)
                 .or_else(|| {
                     (*m == 1 && plain_f32w && (small || small_k || (*n >= 64 && splitk)))
@@ -1989,6 +2017,10 @@ fn encode_icb_commands(
         std::sync::Arc<Buffer>,
         std::collections::HashMap<(usize, u32, u32), u64>,
     )>,
+    f32w_f16_slab: Option<&(
+        std::sync::Arc<Buffer>,
+        std::collections::HashMap<(usize, u32, u32), u64>,
+    )>,
     extra: &std::cell::RefCell<Vec<&'static Buffer>>,
     owned: &std::cell::RefCell<Vec<std::sync::Arc<Buffer>>>,
     transposes: &std::cell::RefCell<Vec<DownTranspose>>,
@@ -2117,6 +2149,7 @@ fn encode_icb_commands(
             q8_col_slab,
             q5k_q8a_slab,
             head1b_slab,
+            f32w_f16_slab,
             t,
             arena,
             weight_buffer,
@@ -2356,6 +2389,14 @@ fn build_segment_with_alt(
         }
         None => (None, Vec::new()),
     };
+    let f32w_f16_built = build_icb_f32w_f16_slab(icb_thunks, has_weight, dev);
+    let (f32w_f16_slab, f32w_f16_repacks) = match f32w_f16_built {
+        Some((slab, slots, repacks)) => {
+            owned.borrow_mut().push(std::sync::Arc::clone(&slab));
+            (Some((slab, slots)), repacks)
+        }
+        None => (None, Vec::new()),
+    };
 
     let (cmd_idx, fenced) = encode_icb_commands(
         &icb,
@@ -2370,6 +2411,7 @@ fn build_segment_with_alt(
         q8_col_slab.as_ref(),
         q5k_q8a_slab.as_ref(),
         head1b_slab.as_ref(),
+        f32w_f16_slab.as_ref(),
         &extra,
         &owned,
         &transposes,
@@ -2420,6 +2462,7 @@ fn build_segment_with_alt(
                 q8_col_slab.as_ref(),
                 q5k_q8a_slab.as_ref(),
                 head1b_slab.as_ref(),
+                f32w_f16_slab.as_ref(),
                 &extra,
                 &owned,
                 &discard_transposes,
@@ -2477,6 +2520,7 @@ fn build_segment_with_alt(
         q5k_q8a_repacks,
         q4k_q8a_repacks,
         head1b_builds,
+        f32w_f16_repacks,
         down_t_dirty: std::cell::Cell::new(true),
     })
 }
@@ -2913,6 +2957,129 @@ fn encode_kquant_q8a_repacks(
             },
             MTLSize {
                 width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn f32w_f16_slab_eligible(
+    b: usize,
+    m: u32,
+    k: u32,
+    n: u32,
+    dt: &crate::thunk::HalfFlag,
+    b_f16: bool,
+    b_bf16: bool,
+    a_f16: bool,
+    ta: bool,
+    tb: bool,
+    has_weight: bool,
+) -> bool {
+    !b_f16
+        && !b_bf16
+        && !a_f16
+        && !ta
+        && !tb
+        && matches!(dt, crate::thunk::HalfFlag::F32)
+        && has_weight
+        && crate::thunk::is_weight_off(b)
+        && (2..=16).contains(&m)
+        && (k as usize).is_multiple_of(32)
+        && n >= 32
+        && (k as u64).checked_mul(n as u64).is_some_and(|e| e <= u32::MAX as u64)
+        && rlx_ir::env::var("RLX_METAL_F16W_MMA").as_deref() != Some("0")
+        && rlx_ir::env::var("RLX_METAL_F32W_F16_SLAB").as_deref() != Some("0")
+}
+
+#[allow(clippy::type_complexity)]
+fn build_icb_f32w_f16_slab(
+    thunks: &[(&Thunk, usize)],
+    has_weight: bool,
+    dev: &crate::mtl::Device,
+) -> Option<(
+    std::sync::Arc<Buffer>,
+    std::collections::HashMap<(usize, u32, u32), u64>,
+    Vec<F32wF16Repack>,
+)> {
+    let mut specs: std::collections::HashMap<(usize, u32, u32), (u64, u32)> =
+        std::collections::HashMap::new();
+    let mut total: u64 = 0;
+    for &(t, _) in thunks {
+        let Thunk::Sgemm {
+            a,
+            b,
+            c,
+            m,
+            k,
+            n,
+            dt,
+            b_f16,
+            b_bf16,
+            a_f16,
+            ta,
+            tb,
+        } = t
+        else {
+            continue;
+        };
+        if !f32w_f16_slab_eligible(
+            *b, *m, *k, *n, dt, *b_f16, *b_bf16, *a_f16, *ta, *tb, has_weight,
+        ) || crate::thunk::is_weight_off(*a)
+            || crate::thunk::is_weight_off(*c)
+        {
+            continue;
+        }
+        let key = (*b, *k, *n);
+        if specs.contains_key(&key) {
+            continue;
+        }
+        let elems = (*k as u64) * (*n as u64);
+        let bytes = elems * 2;
+        let aligned = (bytes + 255) & !255;
+        specs.insert(key, (total, elems as u32));
+        total += aligned;
+    }
+    if specs.is_empty() || total == 0 {
+        return None;
+    }
+    let buf = std::sync::Arc::new(dev.new_buffer(total, MTLResourceOptions::StorageModePrivate));
+    let mut slots = std::collections::HashMap::with_capacity(specs.len());
+    let mut repacks = Vec::with_capacity(specs.len());
+    for (&(b, k_dim, n_dim), &(dst_off, len)) in &specs {
+        slots.insert((b, k_dim, n_dim), dst_off);
+        repacks.push(F32wF16Repack {
+            src_off: crate::thunk::raw_off(b),
+            dst: std::sync::Arc::clone(&buf),
+            dst_off,
+            len,
+        });
+    }
+    Some((buf, slots, repacks))
+}
+
+fn encode_f32w_f16_repacks(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    weight_buffer: Option<&Buffer>,
+    jobs: &[F32wF16Repack],
+) {
+    let wb = weight_buffer.expect("f32w_f16_repacks require weight_buffer");
+    let kk = crate::kernels::kernels();
+    enc.set_compute_pipeline_state(&kk.cast_f32_to_f16);
+    for j in jobs {
+        enc.set_buffer(0, Some(wb), j.src_off as u64);
+        enc.set_buffer(1, Some(&*j.dst), j.dst_off);
+        enc.set_bytes(2, 4, &j.len as *const u32 as *const _);
+        enc.dispatch_threads(
+            MTLSize {
+                width: j.len as u64,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256u64.min(j.len as u64).max(1),
                 height: 1,
                 depth: 1,
             },
@@ -3500,6 +3667,10 @@ fn encode_thunk_into_icb(
         std::collections::HashMap<(usize, u32, u32), u64>,
     )>,
     head1b_slab: Option<&(
+        std::sync::Arc<Buffer>,
+        std::collections::HashMap<(usize, u32, u32), u64>,
+    )>,
+    f32w_f16_slab: Option<&(
         std::sync::Arc<Buffer>,
         std::collections::HashMap<(usize, u32, u32), u64>,
     )>,
@@ -4350,18 +4521,24 @@ fn encode_thunk_into_icb(
                 );
             }
             let prefill = *m > crate::qwen4_prep::QWEN4_HC_COLLAPSE_MAX_M as u32;
-            let use_mma = !prefill
+            let use_mma_q6k = !prefill
+                && *scheme_id == 2
+                && *hc == 4
+                && (2..=8).contains(m)
+                && crate::backend::encode::ops::hc_collapse_mma();
+            let use_mma_q8 = !prefill
                 && *scheme_id != 2
                 && *hc == 4
                 && *m >= 2
                 && crate::backend::encode::ops::hc_collapse_mma();
-            let pipe = match (*scheme_id == 2, prefill, use_mma) {
-                (true, true, _) => &k.qwen4_hc_collapse_prefill_q6_k,
-                (false, true, _) => &k.qwen4_hc_collapse_prefill_q8_0,
-                (true, false, _) => &k.qwen4_hc_collapse_q6_k,
-                (false, false, true) if *m > 8 => &k.qwen4_hc_collapse_q8_0_mma_m16,
-                (false, false, true) => &k.qwen4_hc_collapse_q8_0_mma,
-                (false, false, false) => &k.qwen4_hc_collapse_q8_0,
+            let pipe = match (*scheme_id == 2, prefill, use_mma_q6k, use_mma_q8) {
+                (true, true, _, _) => &k.qwen4_hc_collapse_prefill_q6_k,
+                (false, true, _, _) => &k.qwen4_hc_collapse_prefill_q8_0,
+                (true, false, true, _) => &k.qwen4_hc_collapse_q6_k_mma,
+                (true, false, false, _) => &k.qwen4_hc_collapse_q6_k,
+                (false, false, _, true) if *m > 8 => &k.qwen4_hc_collapse_q8_0_mma_m16,
+                (false, false, _, true) => &k.qwen4_hc_collapse_q8_0_mma,
+                (false, false, _, false) => &k.qwen4_hc_collapse_q8_0,
             };
             cmd.set_compute_pipeline_state(pipe);
             cmd.set_kernel_buffer(0, Some(&**arena), 0);
@@ -4383,12 +4560,12 @@ fn encode_thunk_into_icb(
             } else {
                 (
                     MTLSize {
-                        width: (*d as u64).div_ceil(if use_mma && *m <= 8 { 16 } else { 8 }),
+                        width: (*d as u64).div_ceil(if use_mma_q8 && *m <= 8 { 16 } else { 8 }),
                         height: 1,
                         depth: 1,
                     },
                     MTLSize {
-                        width: if use_mma { 128 } else { 256 },
+                        width: if use_mma_q8 || use_mma_q6k { 128 } else { 256 },
                         height: 1,
                         depth: 1,
                     },
@@ -6611,20 +6788,51 @@ fn encode_thunk_into_icb(
                 shared_input_buffer,
                 bf16_shadow_buffer,
             );
-            write_u64_at(0, a_off as u64);
-            write_u64_at(8, b_off as u64);
-            write_u64_at(16, c_off as u64);
-            write_u32_at(24, *kk_dim);
-            write_u32_at(28, *n);
-            if (*b_f16 || *b_bf16)
+            let f32w_f16_slot = if !*b_f16
+                && !*b_bf16
+                && !*a_f16
+                && !*ta
+                && !*tb
+                && matches!(dt, crate::thunk::HalfFlag::F32)
                 && (2..=16).contains(m)
                 && (*kk_dim as usize).is_multiple_of(32)
                 && *n >= 32
-                && (*b_f16 || (*n as usize).is_multiple_of(32))
+                && rlx_ir::env::var("RLX_METAL_F16W_MMA").as_deref() != Some("0")
+                && rlx_ir::env::var("RLX_METAL_F32W_F16_SLAB").as_deref() != Some("0")
+            {
+                f32w_f16_slab.and_then(|(slab_buf, slots)| {
+                    slots
+                        .get(&(*b, *kk_dim, *n))
+                        .map(|&slot_off| (slab_buf, slot_off))
+                })
+            } else {
+                None
+            };
+            let (eff_b_f16, eff_b_buf, eff_b_off, slab_static_opt): (
+                bool,
+                &Buffer,
+                usize,
+                Option<&'static Buffer>,
+            ) = if let Some((slab_buf, slot_off)) = f32w_f16_slot {
+                let s: &'static Buffer = unsafe { &*((&**slab_buf) as *const Buffer) };
+                (true, &**slab_buf, slot_off as usize, Some(s))
+            } else {
+                (*b_f16, b_buf, b_off, None)
+            };
+            write_u64_at(0, a_off as u64);
+            write_u64_at(8, eff_b_off as u64);
+            write_u64_at(16, c_off as u64);
+            write_u32_at(24, *kk_dim);
+            write_u32_at(28, *n);
+            if (eff_b_f16 || *b_bf16)
+                && (2..=16).contains(m)
+                && (*kk_dim as usize).is_multiple_of(32)
+                && *n >= 32
+                && (eff_b_f16 || (*n as usize).is_multiple_of(32))
                 && rlx_ir::env::var("RLX_METAL_F16W_MMA").as_deref() != Some("0")
             {
                 write_u32_at(32, *m);
-                if *b_f16 && *m <= 16 {
+                if eff_b_f16 && *m <= 16 {
                     let sk = crate::blas::f16w_mma_sk_count(*m as usize, *kk_dim as usize, *n as usize);
                     if sk > 1
                         && (*m as u64 * *n as u64 * sk as u64) <= 524_288
@@ -6652,7 +6860,7 @@ fn encode_thunk_into_icb(
                         cmd.set_kernel_buffer(4, Some(&**constants_buf), cb_at(32));
                         cmd.set_kernel_buffer(5, Some(&**constants_buf), cb_at(24));
                         cmd.set_kernel_buffer(6, Some(&**constants_buf), cb_at(28));
-                        cmd.set_kernel_buffer(7, Some(&**b_buf), 0);
+                        cmd.set_kernel_buffer(7, Some(eff_b_buf), 0);
                         cmd.set_kernel_buffer(8, Some(&**constants_buf), cb_at(36));
                         cmd.concurrent_dispatch_threadgroups(
                             MTLSize {
@@ -6688,6 +6896,9 @@ fn encode_thunk_into_icb(
                             },
                         );
                         resources.borrow_mut().push(scr);
+                        if let Some(s) = slab_static_opt {
+                            resources.borrow_mut().push(s);
+                        }
                         let _ = (a_buf, c_buf);
                         return;
                     }
@@ -6703,7 +6914,7 @@ fn encode_thunk_into_icb(
                 for (idx, off) in [(1u64, 0usize), (2, 8), (3, 16), (4, 32), (5, 24), (6, 28)] {
                     cmd.set_kernel_buffer(idx, Some(&**constants_buf), cb_at(off));
                 }
-                cmd.set_kernel_buffer(7, Some(&**b_buf), 0);
+                cmd.set_kernel_buffer(7, Some(eff_b_buf), 0);
                 cmd.concurrent_dispatch_threadgroups(
                     MTLSize {
                         width: (*n as u64).div_ceil(32),
@@ -6716,6 +6927,9 @@ fn encode_thunk_into_icb(
                         depth: 1,
                     },
                 );
+                if let Some(s) = slab_static_opt {
+                    resources.borrow_mut().push(s);
+                }
                 let _ = (a_buf, c_buf);
                 return;
             }

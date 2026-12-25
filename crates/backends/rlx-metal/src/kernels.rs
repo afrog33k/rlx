@@ -1627,6 +1627,10 @@ inline void sgemm_f16w_mma_impl(
             uint4 w = *(device const uint4*)(B + (ulong)(k + br_b) * N + col0 + bc_b);
             *(threadgroup half4*)(Bh + br_b * 40u + bc_b)      = as_type<half4>(w.xy);
             *(threadgroup half4*)(Bh + br_b * 40u + bc_b + 4u) = as_type<half4>(w.zw);
+        } else if ((k + br_b) < K && (col0 + bc_b + 7u) < N) {
+            device const half* bp = B + (ulong)(k + br_b) * N + col0 + bc_b;
+            *(threadgroup half4*)(Bh + br_b * 40u + bc_b)      = half4(*(device const packed_half4*)(bp));
+            *(threadgroup half4*)(Bh + br_b * 40u + bc_b + 4u) = half4(*(device const packed_half4*)(bp + 4u));
         } else {
             half4 z0 = half4(0.0h), z1 = half4(0.0h);
             if ((k + br_b) < K) {
@@ -1798,6 +1802,10 @@ static inline void sgemm_f16w_mma_sk_impl(
             uint4 w = *(device const uint4*)(B + (ulong)(k + br_b) * N + col0 + bc_b);
             *(threadgroup half4*)(Bh + br_b * 40u + bc_b)      = as_type<half4>(w.xy);
             *(threadgroup half4*)(Bh + br_b * 40u + bc_b + 4u) = as_type<half4>(w.zw);
+        } else if ((k + br_b) < K && (col0 + bc_b + 7u) < N) {
+            device const half* bp = B + (ulong)(k + br_b) * N + col0 + bc_b;
+            *(threadgroup half4*)(Bh + br_b * 40u + bc_b)      = half4(*(device const packed_half4*)(bp));
+            *(threadgroup half4*)(Bh + br_b * 40u + bc_b + 4u) = half4(*(device const packed_half4*)(bp + 4u));
         } else {
             half4 z0 = half4(0.0h), z1 = half4(0.0h);
             if ((k + br_b) < K) {
@@ -18141,7 +18149,7 @@ kernel void sdpa_verify_m8_partial_d256_h4(
     threadgroup float S_tg[8u * 8u * BK];       //  4,096 B: [wr*2 + wd][r*BK + k]
     threadgroup half  P_tg[4u * 8u * BK];       //  1,024 B: [wr][r*BK + k]
     threadgroup float M_tg[4u * 8u * BK];       //  2,048 B: [h_rel*8 + r][k]
-    threadgroup uint  live_sg[8u];              //     32 B
+    threadgroup uint  live_sg[2u][8u];          //     64 B (double-buffered for 1-barrier skip)
 
     uint nkv = (args.kv_heads == 0u) ? args.heads : args.kv_heads;
     uint gqa = args.heads / nkv;
@@ -18253,9 +18261,14 @@ kernel void sdpa_verify_m8_partial_d256_h4(
     const uint my_hi = hi0 + wr;
     const short qid = short(lane >> 2u);
     const short fm = (qid & 4) + ((short(lane) >> 1) & 3);
+    const uint rr_end = (q_avail + 1u) >> 1u;
+    for (uint i = tid; i < 4u * 8u * BK; i += NT) {
+        P_tg[i] = 0.0h;
+    }
 
     for (uint kt = k_start; kt < k_end; kt += BK) {
         const uint tile_len = min(BK, k_end - kt);
+        const uint tile_parity = ((kt - k_start) / BK) & 1u;
         float mv_pad = 1.0f;
         if (args.mask_kind == 2u) {
             mv_pad = (k_l < tile_len) ? M[bi * args.k_stride + kt + k_l] : 0.0f;
@@ -18263,21 +18276,36 @@ kernel void sdpa_verify_m8_partial_d256_h4(
         } else if (args.mask_kind == 3u) {
             bool any_live = false;
             if ((args.seq_k & 3u) == 0u && (kt & 3u) == 0u && k_end >= kt + BK
-                && q_row0 + 8u <= args.seq_q && heads_per_tg == 4u)
+                && heads_per_tg == 4u && q_avail > 0u)
             {
-                if (tid < 128u) {
-                    uint i4 = tid * 4u;
-                    uint h_rel = i4 >> 7u;
-                    uint qi = (i4 >> 4u) & 7u;
-                    uint ki = i4 & 15u;
+                const uint q4 = q_avail * 4u;
+                const uint n_vec4 = 4u * q4;
+                float4 mv4 = float4(-1e30f);
+                uint m_dst_off = 0u;
+                if (tid < n_vec4) {
+                    uint h_rel = tid / q4;
+                    uint rem = tid - h_rel * q4;
+                    uint qi = rem >> 2u;
+                    uint ki = (rem & 3u) << 2u;
                     uint q_abs = q_row0 + qi;
-                    float4 mv4 = float4(*(device const packed_float4*)(
+                    mv4 = float4(*(device const packed_float4*)(
                         M + ((bi * args.heads + (hi0 + h_rel)) * args.seq_q + q_abs) * args.seq_k + kt + ki
                     ));
-                    *(threadgroup float4*)(M_tg + i4) = mv4;
+                    m_dst_off = (h_rel * 8u + qi) * BK + ki;
                     if (mv4.x > -1e8f || mv4.y > -1e8f || mv4.z > -1e8f || mv4.w > -1e8f) {
                         any_live = true;
                     }
+                }
+                bool sg_live = simd_any(any_live);
+                if (lane == 0u) live_sg[tile_parity][sgid] = sg_live ? 1u : 0u;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if ((live_sg[tile_parity][0] | live_sg[tile_parity][1] | live_sg[tile_parity][2] | live_sg[tile_parity][3]
+                     | live_sg[tile_parity][4] | live_sg[tile_parity][5] | live_sg[tile_parity][6] | live_sg[tile_parity][7]) == 0u)
+                {
+                    continue;
+                }
+                if (tid < n_vec4) {
+                    *(threadgroup float4*)(M_tg + m_dst_off) = mv4;
                 }
             } else {
                 const uint total_m = heads_per_tg * 8u * BK;
@@ -18293,15 +18321,15 @@ kernel void sdpa_verify_m8_partial_d256_h4(
                     M_tg[i] = mv;
                     if (mv > -1e8f) any_live = true;
                 }
-            }
-            bool sg_live = simd_any(any_live);
-            if (lane == 0u) live_sg[sgid] = sg_live ? 1u : 0u;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if ((live_sg[0] | live_sg[1] | live_sg[2] | live_sg[3]
-                 | live_sg[4] | live_sg[5] | live_sg[6] | live_sg[7]) == 0u)
-            {
+                bool sg_live = simd_any(any_live);
+                if (lane == 0u) live_sg[tile_parity][sgid] = sg_live ? 1u : 0u;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                continue;
+                if ((live_sg[tile_parity][0] | live_sg[tile_parity][1] | live_sg[tile_parity][2] | live_sg[tile_parity][3]
+                     | live_sg[tile_parity][4] | live_sg[tile_parity][5] | live_sg[tile_parity][6] | live_sg[tile_parity][7]) == 0u)
+                {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    continue;
+                }
             }
         }
 
@@ -18366,7 +18394,7 @@ kernel void sdpa_verify_m8_partial_d256_h4(
         bool any_rescale = false;
         uint kpos = kt + k_l;
         #pragma unroll
-        for (uint rr = 0u; rr < 4u; ++rr) {
+        for (uint rr = 0u; rr < rr_end; ++rr) {
             uint r = rr * 2u + half_id;
             float s = -INFINITY;
             uint q_abs = q_row0 + r;
@@ -19348,6 +19376,7 @@ pub struct Kernels {
     pub qwen4_hc_collapse_q8_0_mma: LazyPipeline,
     pub qwen4_hc_collapse_q8_0_mma_m16: LazyPipeline,
     pub qwen4_hc_collapse_q6_k: LazyPipeline,
+    pub qwen4_hc_collapse_q6_k_mma: LazyPipeline,
     pub qwen4_hc_collapse_prefill_q8_0: LazyPipeline,
     pub qwen4_hc_collapse_prefill_q6_k: LazyPipeline,
     pub qwen4_hc_combine_rms_norm_mix_q8_0: LazyPipeline,
@@ -20551,6 +20580,7 @@ impl Kernels {
             qwen4_hc_collapse_q8_0_mma: pipeline("qwen4_hc_collapse_q8_0_mma"),
             qwen4_hc_collapse_q8_0_mma_m16: pipeline("qwen4_hc_collapse_q8_0_mma_m16"),
             qwen4_hc_collapse_q6_k: pipeline("qwen4_hc_collapse_q6_k"),
+            qwen4_hc_collapse_q6_k_mma: pipeline("qwen4_hc_collapse_q6_k_mma"),
             qwen4_hc_collapse_prefill_q8_0: pipeline("qwen4_hc_collapse_prefill_q8_0"),
             qwen4_hc_collapse_prefill_q6_k: pipeline("qwen4_hc_collapse_prefill_q6_k"),
             qwen4_hc_combine_rms_norm_mix_q8_0: pipeline("qwen4_hc_combine_rms_norm_mix_q8_0"),

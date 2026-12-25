@@ -12,7 +12,7 @@
 use std::time::Instant;
 
 use rlx_gguf::GgmlType;
-use rlx_ir::op::{Activation, BinaryOp};
+use rlx_ir::op::{Activation, BinaryOp, MaskKind, ReduceOp};
 use rlx_ir::quant::QuantScheme;
 use rlx_ir::{DType, Graph, Op, Shape};
 use rlx_runtime::{Device, Session};
@@ -750,12 +750,312 @@ fn main() {
         bench_grouped_moe_gguf_parts(8, 50, 2, 7),
     ];
 
+    let hc_collapse_q6k_ab = vec![
+        bench_hc_collapse_q6k(4, 2048, 40, 2, 7),
+        bench_hc_collapse_q6k(8, 2048, 40, 2, 7),
+    ];
+
+    let sdpa_verify_mask3 = vec![
+        bench_sdpa_verify_mask3(4, 1536, 39, 10, 2, 7),
+        bench_sdpa_verify_mask3(4, 1536, 263, 10, 2, 7),
+        bench_sdpa_verify_mask3(8, 1536, 263, 10, 2, 7),
+    ];
+
+    let router_sgemm_f16_ab = vec![
+        bench_router_sgemm_f16_ab(4, 2048, 257, 40, 2, 7),
+        bench_router_sgemm_f16_ab(8, 2048, 257, 40, 2, 7),
+    ];
+
     let doc = json!({
         "schema": "t3213.m2u_ceiling_bench.v1",
         "dense_and_head": dense_and_head,
         "dual_die_tg_sweep": tg_sweep,
         "grouped_moe": grouped_moe,
         "grouped_moe_parts": grouped_moe_parts,
+        "hc_collapse_q6k_ab": hc_collapse_q6k_ab,
+        "sdpa_verify_mask3": sdpa_verify_mask3,
+        "router_sgemm_f16_ab": router_sgemm_f16_ab,
     });
     println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+}
+
+fn bench_hc_collapse_q6k(m: usize, d: usize, reps: usize, warmup: usize, iters: usize) -> Value {
+    let (k, hc) = (256usize, 4usize);
+    let mut w_bytes = Vec::with_capacity(hc * d * 210);
+    for b in 0..(hc * d) {
+        let mut blk = vec![0u8; 210];
+        for (i, byte) in blk[..208].iter_mut().enumerate() {
+            *byte = ((i as u32)
+                .wrapping_mul(37)
+                .wrapping_add((b as u32).wrapping_mul(101))
+                & 0xff) as u8;
+        }
+        blk[208..210].copy_from_slice(
+            &half::f16::from_f32(0.002 * ((b % 7) as f32 + 1.0)).to_le_bytes(),
+        );
+        w_bytes.extend_from_slice(&blk);
+    }
+
+    let mut g = Graph::new("ceiling_hc_collapse_q6k");
+    let x_n = g.input("lo", Shape::new(&[m, k], DType::F32));
+    let xn_n = g.input("xn", Shape::new(&[1, m, hc, d], DType::F32));
+    let mut acc = None;
+    for r in 0..reps {
+        // Unique weight param per rep prevents CSE from folding identical reps.
+        let w_q = g.param(format!("w_up{r}"), Shape::new(&[w_bytes.len()], DType::U8));
+        let gate = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ6K,
+            },
+            vec![x_n, w_q],
+            Shape::new(&[m, hc * d], DType::F32),
+        );
+        let sig = g.add_node(
+            Op::Activation(Activation::Sigmoid),
+            vec![gate],
+            Shape::new(&[m, hc * d], DType::F32),
+        );
+        let xn_flat = g.add_node(
+            Op::Reshape {
+                new_shape: vec![m as i64, (hc * d) as i64],
+            },
+            vec![xn_n],
+            Shape::new(&[m, hc * d], DType::F32),
+        );
+        let gated = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![xn_flat, sig],
+            Shape::new(&[m, hc * d], DType::F32),
+        );
+        let gated4 = g.add_node(
+            Op::Reshape {
+                new_shape: vec![1, m as i64, hc as i64, d as i64],
+            },
+            vec![gated],
+            Shape::new(&[1, m, hc, d], DType::F32),
+        );
+        let mean = g.add_node(
+            Op::Reduce {
+                op: ReduceOp::Mean,
+                axes: vec![2],
+                keep_dim: false,
+            },
+            vec![gated4],
+            Shape::new(&[1, m, d], DType::F32),
+        );
+        acc = Some(match acc {
+            None => mean,
+            Some(a) => g.add_node(Op::Binary(BinaryOp::Add), vec![a, mean], Shape::new(&[1, m, d], DType::F32)),
+        });
+    }
+    g.set_outputs(vec![acc.unwrap()]);
+
+    let x_data: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.011).sin() * 0.6).collect();
+    let xn_data: Vec<f32> = (0..m * hc * d).map(|i| ((i as f32) * 0.007).cos() * 0.5).collect();
+
+    let run_arm = |mma_flag: &str| -> (f64, f64, Vec<f32>) {
+        let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+        let _mma = rlx_ir::env::scoped("RLX_METAL_HC_COLLAPSE_MMA", mma_flag);
+        let mut sess = Session::new(Device::Metal).compile(g.clone());
+        for r in 0..reps {
+            sess.set_param_typed(&format!("w_up{r}"), &w_bytes, DType::U8);
+        }
+        let mut last = Vec::new();
+        for _ in 0..warmup {
+            last = sess.run(&[("lo", &x_data), ("xn", &xn_data)]).remove(0);
+        }
+        let mut samples_s = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            last = sess.run(&[("lo", &x_data), ("xn", &xn_data)]).remove(0);
+            samples_s.push(t0.elapsed().as_secs_f64());
+        }
+        samples_s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med_call_ms = (samples_s[samples_s.len() / 2] * 1e3) / (reps as f64);
+        let min_call_ms = (samples_s[0] * 1e3) / (reps as f64);
+        ((med_call_ms * 1000.0).round() / 1000.0, (min_call_ms * 1000.0).round() / 1000.0, last)
+    };
+
+    let (off_med_ms, off_min_ms, off_out) = run_arm("0");
+    let (on_med_ms, on_min_ms, on_out) = run_arm("1");
+    let max_diff = off_out
+        .iter()
+        .zip(&on_out)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    json!({
+        "m": m,
+        "d": d,
+        "reps": reps,
+        "mma_off_call_ms": off_med_ms,
+        "mma_off_min_call_ms": off_min_ms,
+        "mma_off_81calls_ms": (off_med_ms * 81.0 * 100.0).round() / 100.0,
+        "mma_on_call_ms": on_med_ms,
+        "mma_on_min_call_ms": on_min_ms,
+        "mma_on_81calls_ms": (on_med_ms * 81.0 * 100.0).round() / 100.0,
+        "max_diff": max_diff,
+    })
+}
+
+fn bench_sdpa_verify_mask3(
+    m: usize,
+    seq_k: usize,
+    live_k: usize,
+    layers: usize,
+    warmup: usize,
+    iters: usize,
+) -> Value {
+    let (b, heads, kv_heads, hd) = (1usize, 16usize, 2usize, 256usize);
+    let q_data: Vec<f32> = (0..b * m * heads * hd).map(|i| ((i as f32) * 0.017).sin() * 0.35).collect();
+    let k_data: Vec<f32> = (0..b * seq_k * kv_heads * hd).map(|i| ((i as f32) * 0.023).cos() * 0.35).collect();
+    let v_data: Vec<f32> = (0..b * seq_k * kv_heads * hd).map(|i| ((i as f32) * 0.029).sin() * 0.45).collect();
+    let mut mask_data = vec![-1e9f32; b * heads * m * seq_k];
+    for hi in 0..heads {
+        for qi in 0..m {
+            let lim = (live_k + qi).min(seq_k);
+            for ki in 0..lim {
+                mask_data[(hi * m + qi) * seq_k + ki] = 0.0;
+            }
+        }
+    }
+    let k_bytes = f32_bytes(&k_data);
+    let v_bytes = f32_bytes(&v_data);
+
+    let mut g = Graph::new("ceiling_sdpa_mask3");
+    let qn = g.input("q", Shape::new(&[b, m, heads * hd], DType::F32));
+    let mn = g.input("m", Shape::new(&[b, heads, m, seq_k], DType::F32));
+    let mut acc = None;
+    for l in 0..layers {
+        // Unique K/V params per layer prevent CSE from folding layers together.
+        let kn = g.param(format!("k{l}"), Shape::new(&[b, seq_k, kv_heads * hd], DType::F32));
+        let vn = g.param(format!("v{l}"), Shape::new(&[b, seq_k, kv_heads * hd], DType::F32));
+        let out = g.add_node(
+            Op::Attention {
+                num_heads: heads,
+                head_dim: hd,
+                v_head_dim: None,
+                mask_kind: MaskKind::Bias,
+                score_scale: None,
+                attn_logit_softcap: None,
+            },
+            vec![qn, kn, vn, mn],
+            Shape::new(&[b, m, heads * hd], DType::F32),
+        );
+        acc = Some(match acc {
+            None => out,
+            Some(a) => g.add_node(Op::Binary(BinaryOp::Add), vec![a, out], Shape::new(&[b, m, heads * hd], DType::F32)),
+        });
+    }
+    g.set_outputs(vec![acc.unwrap()]);
+
+    let mut sess = Session::new(Device::Metal).compile(g);
+    for l in 0..layers {
+        sess.set_param_typed(&format!("k{l}"), &k_bytes, DType::F32);
+        sess.set_param_typed(&format!("v{l}"), &v_bytes, DType::F32);
+    }
+    for _ in 0..warmup {
+        let out = sess.run(&[("q", &q_data), ("m", &mask_data)]).remove(0);
+        std::hint::black_box(&out);
+    }
+    let mut samples_s = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let out = sess.run(&[("q", &q_data), ("m", &mask_data)]).remove(0);
+        samples_s.push(t0.elapsed().as_secs_f64());
+        std::hint::black_box(&out);
+    }
+    samples_s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let med_tot_ms = samples_s[samples_s.len() / 2] * 1e3;
+    let min_tot_ms = samples_s[0] * 1e3;
+    json!({
+        "m": m,
+        "seq_k": seq_k,
+        "live_k": live_k,
+        "layers": layers,
+        "med_total_ms": (med_tot_ms * 100.0).round() / 100.0,
+        "min_total_ms": (min_tot_ms * 100.0).round() / 100.0,
+        "med_call_us": ((med_tot_ms / (layers as f64)) * 1000.0 * 10.0).round() / 10.0,
+    })
+}
+
+fn bench_router_sgemm_f16_ab(
+    m: usize,
+    k: usize,
+    n: usize,
+    reps: usize,
+    warmup: usize,
+    iters: usize,
+) -> Value {
+    let x_data: Vec<f32> = (0..m * k)
+        .map(|i| (((i * 17 + 5) % 97) as f32 - 48.0) * 0.01)
+        .collect();
+    // Non-F16-exact FP32 weights so BF16/F16 shadowing skips them (matches live Qwen4 router weights).
+    let w_data: Vec<f32> = (0..k * n)
+        .map(|i| ((((i * 29 + 7) % 131) as f32 - 65.0) * 0.005) + 1.23e-5)
+        .collect();
+    let w_bytes = f32_bytes(&w_data);
+
+    let mut g = Graph::new("ceiling_router_sgemm_ab");
+    let x_n = g.input("x", Shape::new(&[m, k], DType::F32));
+    let mut acc = None;
+    for r in 0..reps {
+        let wp = g.param(format!("w{r}"), Shape::new(&[k, n], DType::F32));
+        let y = g.add_node(Op::MatMul, vec![x_n, wp], Shape::new(&[m, n], DType::F32));
+        acc = Some(match acc {
+            None => y,
+            Some(a) => g.add_node(
+                Op::Binary(BinaryOp::Add),
+                vec![a, y],
+                Shape::new(&[m, n], DType::F32),
+            ),
+        });
+    }
+    g.set_outputs(vec![acc.unwrap()]);
+
+    let run_arm = |slab_flag: &str| -> (f64, f64, Vec<f32>) {
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+        let _slab = rlx_ir::env::scoped("RLX_METAL_F32W_F16_SLAB", slab_flag);
+        let mut sess = Session::new(Device::Metal).compile(g.clone());
+        for r in 0..reps {
+            sess.set_param_typed(&format!("w{r}"), &w_bytes, DType::F32);
+        }
+        let mut last = Vec::new();
+        for _ in 0..warmup {
+            last = sess.run(&[("x", &x_data)]).remove(0);
+            std::hint::black_box(&last);
+        }
+        let mut samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            last = sess.run(&[("x", &x_data)]).remove(0);
+            samples.push(t0.elapsed().as_secs_f64());
+            std::hint::black_box(&last);
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        (
+            samples[samples.len() / 2] * 1e3,
+            samples[0] * 1e3,
+            last,
+        )
+    };
+
+    let (off_med_ms, off_min_ms, off_out) = run_arm("0");
+    let (on_med_ms, on_min_ms, on_out) = run_arm("1");
+    let max_diff = off_out
+        .iter()
+        .zip(&on_out)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+
+    json!({
+        "m": m,
+        "k": k,
+        "n": n,
+        "reps": reps,
+        "slab_off_40calls_ms": (off_med_ms * 100.0).round() / 100.0,
+        "slab_off_min_ms": (off_min_ms * 100.0).round() / 100.0,
+        "slab_on_40calls_ms": (on_med_ms * 100.0).round() / 100.0,
+        "slab_on_min_ms": (on_min_ms * 100.0).round() / 100.0,
+        "max_diff": max_diff,
+    })
 }

@@ -9523,3 +9523,367 @@ fn wave38b_q4k_q8a_repack_match_cpu() {
         );
     }
 }
+
+#[test]
+fn wave38c_hc_collapse_q6k_mma_match_scalar() {
+    let _guard = lock_env();
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+    let (k, hc) = (256usize, 4usize);
+    for &(m, d, dall_base, tol_scale) in &[
+        (4usize, 2048usize, 2e-5f32, 5e-4f32),
+        (8, 2048, 2e-5, 5e-4),
+        (4, 260, 2e-5, 5e-4),
+        (4, 2048, 0.002, 6e-3),
+        (8, 2048, 0.002, 6e-3),
+    ] {
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.55)
+            .collect();
+        let xn: Vec<f32> = (0..m * hc * d)
+            .map(|i| ((i as f32) * 0.009).cos() * 0.5)
+            .collect();
+        let mut w_bytes = Vec::with_capacity(hc * d * 210);
+        for b in 0..(hc * d) {
+            let mut blk = vec![0u8; 210];
+            for (i, byte) in blk[..208].iter_mut().enumerate() {
+                *byte = ((i as u32)
+                    .wrapping_mul(41)
+                    .wrapping_add((b as u32).wrapping_mul(97))
+                    & 0xff) as u8;
+            }
+            blk[208..210].copy_from_slice(
+                &half::f16::from_f32(dall_base * ((b % 7) as f32 + 1.0)).to_le_bytes(),
+            );
+            w_bytes.extend_from_slice(&blk);
+        }
+
+        let mut g = Graph::new("wave38c_hc_collapse_q6k");
+        let x_n = g.input("lo", Shape::new(&[m, k], DType::F32));
+        let w_q = g.param("w_up", Shape::new(&[w_bytes.len()], DType::U8));
+        let xn_n = g.input("xn", Shape::new(&[1, m, hc, d], DType::F32));
+        let gate = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ6K,
+            },
+            vec![x_n, w_q],
+            Shape::new(&[m, hc * d], DType::F32),
+        );
+        let sig = g.add_node(
+            Op::Activation(Activation::Sigmoid),
+            vec![gate],
+            Shape::new(&[m, hc * d], DType::F32),
+        );
+        let xn_flat = g.add_node(
+            Op::Reshape {
+                new_shape: vec![m as i64, (hc * d) as i64],
+            },
+            vec![xn_n],
+            Shape::new(&[m, hc * d], DType::F32),
+        );
+        let gated = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![xn_flat, sig],
+            Shape::new(&[m, hc * d], DType::F32),
+        );
+        let gated4 = g.add_node(
+            Op::Reshape {
+                new_shape: vec![1, m as i64, hc as i64, d as i64],
+            },
+            vec![gated],
+            Shape::new(&[1, m, hc, d], DType::F32),
+        );
+        let mean = g.add_node(
+            Op::Reduce {
+                op: ReduceOp::Mean,
+                axes: vec![2],
+                keep_dim: false,
+            },
+            vec![gated4],
+            Shape::new(&[1, m, d], DType::F32),
+        );
+        g.set_outputs(vec![mean]);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param_typed("w_up", &w_bytes, DType::U8);
+        let cpu = c_cpu.run(&[("lo", &x), ("xn", &xn)]).remove(0);
+        let peak = cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let tol = tol_scale * (1.0 + peak);
+
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let scalar = {
+                let _off = rlx_ir::env::scoped("RLX_METAL_HC_COLLAPSE_MMA", "0");
+                let mut c = Session::new(Device::Metal).compile(g.clone());
+                c.set_param_typed("w_up", &w_bytes, DType::U8);
+                c.run(&[("lo", &x), ("xn", &xn)]).remove(0)
+            };
+            let mma = {
+                let _on = rlx_ir::env::scoped("RLX_METAL_HC_COLLAPSE_MMA", "1");
+                let mut c = Session::new(Device::Metal).compile(g.clone());
+                c.set_param_typed("w_up", &w_bytes, DType::U8);
+                c.run(&[("lo", &x), ("xn", &xn)]).remove(0)
+            };
+            let vs_cpu = cpu
+                .iter()
+                .zip(&mma)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let vs_scalar = scalar
+                .iter()
+                .zip(&mma)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "wave38c_hc_collapse_q6k m={m} d={d} icb={icb_flag}: peak={peak:.4} vs_cpu={vs_cpu:.6e} vs_scalar={vs_scalar:.6e}"
+            );
+            assert!(vs_cpu <= tol, "m={m} d={d} icb={icb_flag}: vs_cpu={vs_cpu} > {tol}");
+            assert!(vs_scalar <= tol, "m={m} d={d} icb={icb_flag}: vs_scalar={vs_scalar} > {tol}");
+        }
+    }
+}
+
+#[test]
+fn wave38c_sdpa_verify_h4_m4_mask3_exact() {
+    let _guard = lock_env();
+    let (b, heads, kv_heads, hd, sk) = (1usize, 16usize, 2usize, 256usize, 1536usize);
+    for &(sq, live_k) in &[(4usize, 39usize), (4, 263), (8, 263)] {
+        let q: Vec<f32> = (0..b * sq * heads * hd)
+            .map(|i| ((i as f32) * 0.017).sin() * 0.35)
+            .collect();
+        let k: Vec<f32> = (0..b * sk * kv_heads * hd)
+            .map(|i| ((i as f32) * 0.023).cos() * 0.35)
+            .collect();
+        let v: Vec<f32> = (0..b * sk * kv_heads * hd)
+            .map(|i| ((i as f32) * 0.029).sin() * 0.45)
+            .collect();
+        let mut mask_data = vec![-1e9f32; b * heads * sq * sk];
+        for hi in 0..heads {
+            for qi in 0..sq {
+                let lim = (live_k + qi).min(sk);
+                for ki in 0..lim {
+                    mask_data[(hi * sq + qi) * sk + ki] = 0.0;
+                }
+            }
+        }
+
+        let mut g = Graph::new("wave38c_sdpa_mask3");
+        let qn = g.input("q", Shape::new(&[b, sq, heads * hd], DType::F32));
+        let zq = g.param("zq", Shape::new(&[b, sq, heads * hd], DType::F32));
+        let q_sum = g.add_node(
+            Op::Binary(BinaryOp::Add),
+            vec![qn, zq],
+            Shape::new(&[b, sq, heads * hd], DType::F32),
+        );
+        let kn = g.input("k", Shape::new(&[b, sk, kv_heads * hd], DType::F32));
+        let vn = g.input("v", Shape::new(&[b, sk, kv_heads * hd], DType::F32));
+        let mn = g.input("m", Shape::new(&[b, heads, sq, sk], DType::F32));
+        let out = g.add_node(
+            Op::Attention {
+                num_heads: heads,
+                head_dim: hd,
+                v_head_dim: None,
+                mask_kind: MaskKind::Bias,
+                score_scale: None,
+                attn_logit_softcap: None,
+            },
+            vec![q_sum, kn, vn, mn],
+            Shape::new(&[b, sq, heads * hd], DType::F32),
+        );
+        g.set_outputs(vec![out]);
+        let z_bytes = vec![0u8; b * sq * heads * hd * 4];
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param_typed("zq", &z_bytes, DType::F32);
+        let cpu = c_cpu
+            .run(&[("q", &q), ("k", &k), ("v", &v), ("m", &mask_data)])
+            .remove(0);
+        let peak = cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let tol = 3e-3 * (1.0 + peak);
+
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let h4_out = {
+                let mut c = Session::new(Device::Metal).compile(g.clone());
+                c.set_param_typed("zq", &z_bytes, DType::F32);
+                c.run(&[("q", &q), ("k", &k), ("v", &v), ("m", &mask_data)])
+                    .remove(0)
+            };
+            assert!(h4_out.iter().all(|v| v.is_finite()), "sq={sq} live={live_k} icb={icb_flag}: non-finite");
+            let vs_cpu = cpu
+                .iter()
+                .zip(&h4_out)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!("wave38c_sdpa_mask3 sq={sq} live={live_k} icb={icb_flag}: peak={peak:.4} vs_cpu={vs_cpu:.6e}");
+            assert!(vs_cpu <= tol, "sq={sq} live={live_k} icb={icb_flag}: vs_cpu={vs_cpu} > {tol}");
+        }
+    }
+}
+
+#[test]
+fn wave39_f32w_f16_slab_router_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let (k, n) = (2048usize, 257usize);
+    // Deliberately non-F16-exact FP32 weights (matches Qwen4 router weights).
+    let w_f32: Vec<f32> = (0..k * n)
+        .map(|i| ((((i * 29 + 7) % 131) as f32 - 65.0) * 0.005) + 1.23e-5)
+        .collect();
+    for m in [4usize, 8usize] {
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 17 + 5) % 97) as f32 - 48.0) * 0.01)
+            .collect();
+        let mut g = Graph::new(&format!("wave39_router_{m}"));
+        let xin = g.input("x", Shape::new(&[m, k], DType::F32));
+        let wp = g.param("w", Shape::new(&[k, n], DType::F32));
+        let y = g.add_node(Op::MatMul, vec![xin, wp], Shape::new(&[m, n], DType::F32));
+        g.set_outputs(vec![y]);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param("w", &w_f32);
+        let cpu = c_cpu.run(&[("x", &x)]).remove(0);
+        let peak = cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let tol = 5e-3 * (1.0 + peak);
+
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+        let off = {
+            let _slab = rlx_ir::env::scoped("RLX_METAL_F32W_F16_SLAB", "0");
+            let mut c = Session::new(Device::Metal).compile(g.clone());
+            c.set_param("w", &w_f32);
+            c.run(&[("x", &x)]).remove(0)
+        };
+        let on = {
+            let _slab = rlx_ir::env::scoped("RLX_METAL_F32W_F16_SLAB", "1");
+            let mut c = Session::new(Device::Metal).compile(g.clone());
+            c.set_param("w", &w_f32);
+            c.run(&[("x", &x)]).remove(0)
+        };
+        let vs_cpu = cpu.iter().zip(&on).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let vs_off = off.iter().zip(&on).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!("wave39_router m={m}: peak={peak:.4} vs_cpu={vs_cpu:.6e} vs_off={vs_off:.6e}");
+        assert!(vs_cpu <= tol, "m={m}: vs_cpu={vs_cpu} > {tol}");
+        assert!(vs_off <= tol, "m={m}: vs_off={vs_off} > {tol}");
+    }
+}
+
+#[test]
+fn wave39_moe_fp16_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let (k, inter, out_n, e) = (2048usize, 512usize, 2048usize, 16usize);
+    let make_iq4xs = |seed: u32| -> Vec<u8> {
+        let nb = k / 256;
+        let mut out = vec![0u8; e * inter * nb * 136];
+        for (i, b) in out.iter_mut().step_by(5).enumerate() {
+            *b = ((i as u32).wrapping_mul(seed).wrapping_add(17) & 0xff) as u8;
+        }
+        for blk_idx in 0..(e * inter * nb) {
+            let off = blk_idx * 136;
+            let d = half::f16::from_f32(0.004 * (((blk_idx % 7) as f32) + 1.0)).to_le_bytes();
+            out[off] = d[0];
+            out[off + 1] = d[1];
+        }
+        out
+    };
+    let wg = make_iq4xs(37);
+    let wu = make_iq4xs(71);
+    let wd = {
+        let nb = inter / 256;
+        let mut out = vec![0u8; e * out_n * nb * 144];
+        for (i, b) in out.iter_mut().step_by(5).enumerate() {
+            *b = ((i as u32).wrapping_mul(53).wrapping_add(29) & 0xff) as u8;
+        }
+        for blk_idx in 0..(e * out_n * nb) {
+            let off = blk_idx * 144;
+            let d = half::f16::from_f32(0.003).to_le_bytes();
+            let dmin = half::f16::from_f32(0.001).to_le_bytes();
+            out[off] = d[0];
+            out[off + 1] = d[1];
+            out[off + 2] = dmin[0];
+            out[off + 3] = dmin[1];
+        }
+        out
+    };
+
+    // Exercises len == 1 (m=8), len == 2 (m=32 across e=16), and len >= 3 (m=64 across e=16).
+    for m in [8usize, 32usize, 64usize] {
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 19 + 3) % 101) as f32 - 50.0) * 0.015)
+            .collect();
+        let e_idx: Vec<f32> = (0..m).map(|r| (r % e) as f32).collect();
+
+        let f = DType::F32;
+        let mut g = Graph::new(&format!("wave39_moe_fp16_{m}"));
+        let x_in = g.input("x", Shape::new(&[m, k], f));
+        let e_in = g.input("e", Shape::new(&[m], f));
+        let wg_p = g.param("wg", Shape::new(&[wg.len()], DType::U8));
+        let wu_p = g.param("wu", Shape::new(&[wu.len()], DType::U8));
+        let wd_p = g.param("wd", Shape::new(&[wd.len()], DType::U8));
+        let gate = g.add_node(
+            Op::DequantGroupedMatMul {
+                scheme: QuantScheme::GgufIQ4XS,
+            },
+            vec![x_in, wg_p, e_in],
+            Shape::new(&[m, inter], f),
+        );
+        let up = g.add_node(
+            Op::DequantGroupedMatMul {
+                scheme: QuantScheme::GgufIQ4XS,
+            },
+            vec![x_in, wu_p, e_in],
+            Shape::new(&[m, inter], f),
+        );
+        let silu = g.add_node(Op::Activation(Activation::Silu), vec![gate], Shape::new(&[m, inter], f));
+        let act = g.add_node(Op::Binary(BinaryOp::Mul), vec![silu, up], Shape::new(&[m, inter], f));
+        let down = g.add_node(
+            Op::DequantGroupedMatMul {
+                scheme: QuantScheme::GgufQ4K,
+            },
+            vec![act, wd_p, e_in],
+            Shape::new(&[m, out_n], f),
+        );
+        g.set_outputs(vec![act, down]);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param_typed("wg", &wg, DType::U8);
+        c_cpu.set_param_typed("wu", &wu, DType::U8);
+        c_cpu.set_param_typed("wd", &wd, DType::U8);
+        let cpu = c_cpu.run(&[("x", &x), ("e", &e_idx)]);
+
+        for icb_flag in ["0", "1"] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let mut c_met = Session::new(Device::Metal).compile(g.clone());
+            c_met.set_param_typed("wg", &wg, DType::U8);
+            c_met.set_param_typed("wu", &wu, DType::U8);
+            c_met.set_param_typed("wd", &wd, DType::U8);
+            let met = c_met.run(&[("x", &x), ("e", &e_idx)]);
+            for idx in 0..2 {
+                let peak = cpu[idx].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let tol = 3e-3 * (1.0 + peak);
+                let max_abs = cpu[idx]
+                    .iter()
+                    .zip(&met[idx])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                eprintln!("wave39_moe m={m} out={idx} icb={icb_flag}: peak={peak:.4} max_abs={max_abs:.6e}");
+                assert!(max_abs <= tol, "m={m} out={idx} icb={icb_flag}: max_abs={max_abs} > {tol}");
+            }
+        }
+    }
+}

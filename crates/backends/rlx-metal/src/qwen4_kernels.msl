@@ -2203,6 +2203,109 @@ kernel void qwen4_hc_collapse_q8_0_mma(
     }
 }
 
+// 4-SG parallel F16 MMA HC collapse (Q6_K, hc == 4, k == 256, 2 <= m <= 8, BN = 8).
+// Threadgroup memory: 8*264*2 + 4*2*8*40*2 = 9,344 B <= 16 KB (Apple8-safe, 3 TGs/core).
+// Grid: (ceil(d / 8), 1, 1), threads: (128, 1, 1).
+kernel void qwen4_hc_collapse_q6_k_mma(
+    device float* arena                  [[buffer(0)]],
+    constant Qwen4HcCollapseArgs& args   [[buffer(1)]],
+    device const uchar* wbuf             [[buffer(2)]],
+    uint3 tgpig                          [[threadgroup_position_in_grid]],
+    ushort sgid                          [[simdgroup_index_in_threadgroup]],
+    ushort slid                          [[thread_index_in_simdgroup]]
+) {
+    const uint m_u = args.m;
+    const uint k_u = args.k;
+    const uint d_u = args.d;
+    const uint hc_u = args.hc;
+    const uint di0 = tgpig.x * 8u;
+    if (m_u == 0u || m_u > 8u || k_u != 256u || hc_u != 4u || d_u == 0u || di0 >= d_u) return;
+
+    threadgroup half Ah[8u * 264u];
+    threadgroup half Bh[4u * 2u * 8u * 40u];
+
+    const uint tix = (uint)sgid * 32u + (uint)slid;
+    for (uint idx4 = tix; idx4 < 512u; idx4 += 128u) {
+        const uint r = idx4 >> 6u;
+        const uint k4 = (idx4 & 63u) << 2u;
+        half4 xv = half4(0.0h);
+        if (r < m_u) {
+            const ulong xbase = args.x_off + ulong(r) * 256ul + k4;
+            xv = half4(float4(*(device const packed_float4*)(arena + xbase)));
+        }
+        *(threadgroup half4*)(Ah + r * 264u + k4) = xv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint h_idx = (uint)sgid;
+    const uint c_in = (uint)slid >> 2u;
+    const uint l8 = ((uint)slid & 3u) * 8u;
+    const bool col_ok = (di0 + c_in) < d_u;
+    const ulong row = ulong(h_idx) * d_u + min(di0 + c_in, d_u - 1u);
+    device const uchar* wblk = wbuf + args.w_byte_off + row * 210ul;
+    const float dall = col_ok ? q4m_read_f16(wblk, 208u) : 0.0f;
+
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint sb = 0u; sb < 8u; ++sb) {
+        const uint ip = sb >> 2u;
+        const uint qgrp = sb & 3u;
+        const uint ql_off = 64u * ip + (qgrp & 1u) * 32u + l8;
+        const uint qh_off = 128u + 32u * ip + l8;
+        const packed_uchar4 ql0 = *(device const packed_uchar4*)(wblk + ql_off);
+        const packed_uchar4 ql1 = *(device const packed_uchar4*)(wblk + ql_off + 4u);
+        const packed_uchar4 qh0 = *(device const packed_uchar4*)(wblk + qh_off);
+        const packed_uchar4 qh1 = *(device const packed_uchar4*)(wblk + qh_off + 4u);
+        const int sc_v = col_ok ? (int)(*(device const char*)(wblk + 192u + 8u * ip + qgrp * 2u + (l8 >> 4u))) : 0;
+        const float dl = dall * float(sc_v);
+        const uint sh_q2 = 2u * qgrp;
+        const bool hi_nib = qgrp >= 2u;
+
+        half4 w0, w1;
+        #pragma unroll
+        for (uint t = 0u; t < 4u; ++t) {
+            const uint n0 = hi_nib ? (uint(ql0[t]) >> 4u) : (uint(ql0[t]) & 0x0Fu);
+            const uint b0 = (uint(qh0[t]) >> sh_q2) & 3u;
+            w0[t] = half(dl * float(int(n0 | (b0 << 4u)) - 32));
+
+            const uint n1 = hi_nib ? (uint(ql1[t]) >> 4u) : (uint(ql1[t]) & 0x0Fu);
+            const uint b1 = (uint(qh1[t]) >> sh_q2) & 3u;
+            w1[t] = half(dl * float(int(n1 | (b1 << 4u)) - 32));
+        }
+
+        threadgroup half* Bh_cur = Bh + (h_idx * 2u + (sb & 1u)) * 8u * 40u;
+        *(threadgroup half4*)(Bh_cur + c_in * 40u + l8 + 0u) = w0;
+        *(threadgroup half4*)(Bh_cur + c_in * 40u + l8 + 4u) = w1;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            simdgroup_half8x8 a, w;
+            simdgroup_load(a, Ah + sb * 32u + ks, 264u);
+            simdgroup_load(w, Bh_cur + ks, 40u, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc, a, w, acc);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* Cs = (threadgroup float*)Bh;
+    simdgroup_store(acc, Cs + h_idx * 64u, 8u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tix < 64u) {
+        const uint r = tix >> 3u;
+        const uint c = tix & 7u;
+        const uint di = di0 + c;
+        if (r < m_u && di < d_u) {
+            float my_acc = 0.0f;
+            #pragma unroll
+            for (uint h = 0u; h < 4u; ++h) {
+                const float sig = 1.0f / (1.0f + exp(-Cs[h * 64u + tix]));
+                my_acc += arena[args.xn_off + (ulong(r) * 4ul + h) * d_u + di] * sig;
+            }
+            arena[args.out_off + ulong(r) * d_u + di] = my_acc * 0.25f;
+        }
+    }
+}
+
 kernel void qwen4_hc_collapse_q8_0_mma_m16(
     device float* arena                  [[buffer(0)]],
     constant Qwen4HcCollapseArgs& args   [[buffer(1)]],
