@@ -35,13 +35,11 @@
 #define DEC_SCHEME 0
 #endif
 
-#if defined(__HIP_DEVICE_COMPILE__)
-#define DEC_NT_U32(ptr) __builtin_nontemporal_load((ptr))
-#define DEC_NT_U16(ptr) __builtin_nontemporal_load((ptr))
-#else
+// Wave 44: Use normal cached global loads (avoiding glc/slc re-fetches across overlapping
+// superblock header/quant lines and Q8_0 sub-word reads), plus 2-byte aligned 32-bit Q8_0 loads.
+typedef unsigned int dec_u32_a2 __attribute__((aligned(2)));
 #define DEC_NT_U32(ptr) (*(ptr))
 #define DEC_NT_U16(ptr) (*(ptr))
-#endif
 
 __device__ __forceinline__ float dec_f16_to_f32(unsigned short bits) {
     union {
@@ -254,20 +252,18 @@ __device__ __forceinline__ float dec_dot_sb(
         unsigned int hw_src = (lane < 8u) ? DEC_NT_U32(blk32 + 4u + lane) : 0u;
         unsigned int hw = __shfl(hw_src, (int)l, 32);
         unsigned int qw = DEC_NT_U32(blk32 + 12u + lane);
-        unsigned int hbit0 = 1u << j0;
-        unsigned int hbit1 = 1u << j1;
-        unsigned int q0 = qw & 0xFFu, h_0 = hw & 0xFFu;
-        unsigned int q1 = (qw >> 8u) & 0xFFu, h_1 = (hw >> 8u) & 0xFFu;
-        unsigned int q2 = (qw >> 16u) & 0xFFu, h_2 = (hw >> 16u) & 0xFFu;
-        unsigned int q3 = qw >> 24u, h_3 = hw >> 24u;
-        float dot0 = fmaf((float)((q0 & 0x0Fu) + ((h_0 & hbit0) ? 16u : 0u)), xv.a.x,
-                     fmaf((float)((q1 & 0x0Fu) + ((h_1 & hbit0) ? 16u : 0u)), xv.a.y,
-                     fmaf((float)((q2 & 0x0Fu) + ((h_2 & hbit0) ? 16u : 0u)), xv.a.z,
-                          (float)((q3 & 0x0Fu) + ((h_3 & hbit0) ? 16u : 0u)) * xv.a.w)));
-        float dot1 = fmaf((float)((q0 >> 4u) + ((h_0 & hbit1) ? 16u : 0u)), xv.b.x,
-                     fmaf((float)((q1 >> 4u) + ((h_1 & hbit1) ? 16u : 0u)), xv.b.y,
-                     fmaf((float)((q2 >> 4u) + ((h_2 & hbit1) ? 16u : 0u)), xv.b.z,
-                          (float)((q3 >> 4u) + ((h_3 & hbit1) ? 16u : 0u)) * xv.b.w)));
+        unsigned int hm0 = ((hw >> j0) & 0x01010101u) << 4u;
+        unsigned int hm1 = ((hw >> j1) & 0x01010101u) << 4u;
+        unsigned int v_lo = (qw & 0x0F0F0F0Fu) | hm0;
+        unsigned int v_hi = ((qw >> 4u) & 0x0F0F0F0Fu) | hm1;
+        float dot0 = fmaf((float)(v_lo & 0xFFu), xv.a.x,
+                     fmaf((float)((v_lo >> 8u) & 0xFFu), xv.a.y,
+                     fmaf((float)((v_lo >> 16u) & 0xFFu), xv.a.z,
+                          (float)(v_lo >> 24u) * xv.a.w)));
+        float dot1 = fmaf((float)(v_hi & 0xFFu), xv.b.x,
+                     fmaf((float)((v_hi >> 8u) & 0xFFu), xv.b.y,
+                     fmaf((float)((v_hi >> 16u) & 0xFFu), xv.b.z,
+                          (float)(v_hi >> 24u) * xv.b.w)));
         return fmaf(dl0, dot0, -ml0 * xv.sum_a) + fmaf(dl1, dot1, -ml1 * xv.sum_b);
     } else if constexpr (SCHEME == 2) {
         const unsigned short* blk16 = reinterpret_cast<const unsigned short*>(w_sb);
@@ -335,19 +331,17 @@ __device__ __forceinline__ float dec_dot_sb(
         unsigned int d_raw = ((lane & 3u) == 0u) ? (unsigned int)DEC_NT_U16(blk16) : 0u;
         unsigned int d_u16 = __shfl(d_raw, (int)(lane & ~3u), 32);
         float d = dec_f16_to_f32((unsigned short)d_u16);
-        const unsigned short* qp16 = blk16 + 1u + (l8 >> 1u);
-        unsigned short w0 = DEC_NT_U16(qp16 + 0u);
-        unsigned short w1 = DEC_NT_U16(qp16 + 1u);
-        unsigned short w2 = DEC_NT_U16(qp16 + 2u);
-        unsigned short w3 = DEC_NT_U16(qp16 + 3u);
-        float dot = fmaf((float)(signed char)(w0 & 0xFFu), xv.a.x,
-                    fmaf((float)(signed char)(w0 >> 8u),   xv.a.y,
-                    fmaf((float)(signed char)(w1 & 0xFFu), xv.a.z,
-                    fmaf((float)(signed char)(w1 >> 8u),   xv.a.w,
-                    fmaf((float)(signed char)(w2 & 0xFFu), xv.b.x,
-                    fmaf((float)(signed char)(w2 >> 8u),   xv.b.y,
-                    fmaf((float)(signed char)(w3 & 0xFFu), xv.b.z,
-                         (float)(signed char)(w3 >> 8u)  * xv.b.w)))))));
+        const dec_u32_a2* qp32 = reinterpret_cast<const dec_u32_a2*>(blk16 + 1u + (l8 >> 1u));
+        unsigned int q01 = qp32[0];
+        unsigned int q23 = qp32[1];
+        float dot = fmaf((float)(signed char)(q01 & 0xFFu), xv.a.x,
+                    fmaf((float)(signed char)((q01 >> 8u) & 0xFFu), xv.a.y,
+                    fmaf((float)(signed char)((q01 >> 16u) & 0xFFu), xv.a.z,
+                    fmaf((float)(signed char)(q01 >> 24u), xv.a.w,
+                    fmaf((float)(signed char)(q23 & 0xFFu), xv.b.x,
+                    fmaf((float)(signed char)((q23 >> 8u) & 0xFFu), xv.b.y,
+                    fmaf((float)(signed char)((q23 >> 16u) & 0xFFu), xv.b.z,
+                         (float)(signed char)(q23 >> 24u) * xv.b.w)))))));
         return d * dot;
     }
 }
@@ -403,13 +397,14 @@ __device__ __forceinline__ void dec_unpack_w8(
         unsigned int hw_src = (lane < 8u) ? DEC_NT_U32(blk32 + 4u + lane) : 0u;
         unsigned int hw = __shfl(hw_src, (int)l, 32);
         unsigned int qw = DEC_NT_U32(blk32 + 12u + lane);
-        unsigned int hbit0 = 1u << j0, hbit1 = 1u << j1;
+        unsigned int hm0 = ((hw >> j0) & 0x01010101u) << 4u;
+        unsigned int hm1 = ((hw >> j1) & 0x01010101u) << 4u;
+        unsigned int v_lo = (qw & 0x0F0F0F0Fu) | hm0;
+        unsigned int v_hi = ((qw >> 4u) & 0x0F0F0F0Fu) | hm1;
         #pragma unroll
         for (int b = 0; b < 4; ++b) {
-            unsigned int q = (qw >> (b * 8)) & 0xFFu;
-            unsigned int qh = (hw >> (b * 8)) & 0xFFu;
-            w_lo[b] = fmaf(dl0, (float)((q & 0x0Fu) + ((qh & hbit0) ? 16u : 0u)), -ml0);
-            w_hi[b] = fmaf(dl1, (float)((q >> 4u) + ((qh & hbit1) ? 16u : 0u)), -ml1);
+            w_lo[b] = fmaf(dl0, (float)((v_lo >> (b * 8)) & 0xFFu), -ml0);
+            w_hi[b] = fmaf(dl1, (float)((v_hi >> (b * 8)) & 0xFFu), -ml1);
         }
     } else if constexpr (SCHEME == 2) {
         const unsigned short* blk16 = reinterpret_cast<const unsigned short*>(w_sb);
@@ -472,19 +467,17 @@ __device__ __forceinline__ void dec_unpack_w8(
         unsigned int d_raw = ((lane & 3u) == 0u) ? (unsigned int)DEC_NT_U16(blk16) : 0u;
         unsigned int d_u16 = __shfl(d_raw, (int)(lane & ~3u), 32);
         float d = dec_f16_to_f32((unsigned short)d_u16);
-        const unsigned short* qp16 = blk16 + 1u + (l8 >> 1u);
-        unsigned short q0 = DEC_NT_U16(qp16 + 0u);
-        unsigned short q1 = DEC_NT_U16(qp16 + 1u);
-        unsigned short q2 = DEC_NT_U16(qp16 + 2u);
-        unsigned short q3 = DEC_NT_U16(qp16 + 3u);
-        w_lo[0] = d * (float)(signed char)(q0 & 0xFFu);
-        w_lo[1] = d * (float)(signed char)(q0 >> 8u);
-        w_lo[2] = d * (float)(signed char)(q1 & 0xFFu);
-        w_lo[3] = d * (float)(signed char)(q1 >> 8u);
-        w_hi[0] = d * (float)(signed char)(q2 & 0xFFu);
-        w_hi[1] = d * (float)(signed char)(q2 >> 8u);
-        w_hi[2] = d * (float)(signed char)(q3 & 0xFFu);
-        w_hi[3] = d * (float)(signed char)(q3 >> 8u);
+        const dec_u32_a2* qp32 = reinterpret_cast<const dec_u32_a2*>(blk16 + 1u + (l8 >> 1u));
+        unsigned int q01 = qp32[0];
+        unsigned int q23 = qp32[1];
+        w_lo[0] = d * (float)(signed char)(q01 & 0xFFu);
+        w_lo[1] = d * (float)(signed char)((q01 >> 8u) & 0xFFu);
+        w_lo[2] = d * (float)(signed char)((q01 >> 16u) & 0xFFu);
+        w_lo[3] = d * (float)(signed char)(q01 >> 24u);
+        w_hi[0] = d * (float)(signed char)(q23 & 0xFFu);
+        w_hi[1] = d * (float)(signed char)((q23 >> 8u) & 0xFFu);
+        w_hi[2] = d * (float)(signed char)((q23 >> 16u) & 0xFFu);
+        w_hi[3] = d * (float)(signed char)(q23 >> 24u);
     }
 }
 
@@ -533,7 +526,7 @@ extern "C" __global__ void __launch_bounds__(256) dec_dense_m1_s(
         dec_load_x_lds(x_global + k0, x_sh, chunk, tid, aligned4 && ((k0 & 3ull) == 0ull));
         __syncthreads();
 
-        if (j0 < n) {
+        if (j1 < n) {
             unsigned long long sb_start = k0 >> 8ull;
             unsigned int n_sbs = (chunk + 255u) >> 8u;
             for (unsigned int s = 0u; s < n_sbs; ++s) {
@@ -542,9 +535,17 @@ extern "C" __global__ void __launch_bounds__(256) dec_dense_m1_s(
                 DecX8 xv = dec_load_x8_for_lane<DEC_SCHEME>(x_sh + s * 256u, lane, valid);
                 unsigned long long off_b = (sb_start + (unsigned long long)s) * sb_b;
                 acc0 += dec_dot_sb<DEC_SCHEME>(w0 + off_b, xv, lane, valid);
-                if (j1 < n) {
-                    acc1 += dec_dot_sb<DEC_SCHEME>(w1 + off_b, xv, lane, valid);
-                }
+                acc1 += dec_dot_sb<DEC_SCHEME>(w1 + off_b, xv, lane, valid);
+            }
+        } else if (j0 < n) {
+            unsigned long long sb_start = k0 >> 8ull;
+            unsigned int n_sbs = (chunk + 255u) >> 8u;
+            for (unsigned int s = 0u; s < n_sbs; ++s) {
+                unsigned int valid = chunk - s * 256u;
+                if (valid > 256u) valid = 256u;
+                DecX8 xv = dec_load_x8_for_lane<DEC_SCHEME>(x_sh + s * 256u, lane, valid);
+                unsigned long long off_b = (sb_start + (unsigned long long)s) * sb_b;
+                acc0 += dec_dot_sb<DEC_SCHEME>(w0 + off_b, xv, lane, valid);
             }
         }
         if (k0 + 4096ull < k_u) __syncthreads();
@@ -646,7 +647,7 @@ extern "C" __global__ void __launch_bounds__(256) dec_dense_multi_m1_s(
         dec_load_x_lds(x_global + k0, x_sh, chunk, tid, aligned4 && ((k0 & 3ull) == 0ull));
         __syncthreads();
 
-        if (j0 < total_n) {
+        if (j1 < total_n) {
             unsigned long long sb_start = k0 >> 8ull;
             unsigned int n_sbs = (chunk + 255u) >> 8u;
             for (unsigned int s = 0u; s < n_sbs; ++s) {
@@ -655,9 +656,17 @@ extern "C" __global__ void __launch_bounds__(256) dec_dense_multi_m1_s(
                 DecX8 xv = dec_load_x8_for_lane<DEC_SCHEME>(x_sh + s * 256u, lane, valid);
                 unsigned long long off_b = (sb_start + (unsigned long long)s) * sb_b;
                 acc0 += dec_dot_sb<DEC_SCHEME>(w0_p + off_b, xv, lane, valid);
-                if (j1 < total_n) {
-                    acc1 += dec_dot_sb<DEC_SCHEME>(w1_p + off_b, xv, lane, valid);
-                }
+                acc1 += dec_dot_sb<DEC_SCHEME>(w1_p + off_b, xv, lane, valid);
+            }
+        } else if (j0 < total_n) {
+            unsigned long long sb_start = k0 >> 8ull;
+            unsigned int n_sbs = (chunk + 255u) >> 8u;
+            for (unsigned int s = 0u; s < n_sbs; ++s) {
+                unsigned int valid = chunk - s * 256u;
+                if (valid > 256u) valid = 256u;
+                DecX8 xv = dec_load_x8_for_lane<DEC_SCHEME>(x_sh + s * 256u, lane, valid);
+                unsigned long long off_b = (sb_start + (unsigned long long)s) * sb_b;
+                acc0 += dec_dot_sb<DEC_SCHEME>(w0_p + off_b, xv, lane, valid);
             }
         }
         if (k0 + 4096ull < k) __syncthreads();
@@ -734,7 +743,7 @@ extern "C" __global__ void __launch_bounds__(256) dec_routed_strided_s(
         dec_load_x_lds(x_global + k0, x_sh, chunk, tid, aligned4 && ((k0 & 3ull) == 0ull));
         __syncthreads();
 
-        if (j0 < n) {
+        if (j1 < n) {
             unsigned long long sb_start = k0 >> 8ull;
             unsigned int n_sbs = (chunk + 255u) >> 8u;
             for (unsigned int s = 0u; s < n_sbs; ++s) {
@@ -743,9 +752,17 @@ extern "C" __global__ void __launch_bounds__(256) dec_routed_strided_s(
                 DecX8 xv = dec_load_x8_for_lane<DEC_SCHEME>(x_sh + s * 256u, lane, valid);
                 unsigned long long off_b = (sb_start + (unsigned long long)s) * sb_b;
                 acc0 += dec_dot_sb<DEC_SCHEME>(w0 + off_b, xv, lane, valid);
-                if (j1 < n) {
-                    acc1 += dec_dot_sb<DEC_SCHEME>(w1 + off_b, xv, lane, valid);
-                }
+                acc1 += dec_dot_sb<DEC_SCHEME>(w1 + off_b, xv, lane, valid);
+            }
+        } else if (j0 < n) {
+            unsigned long long sb_start = k0 >> 8ull;
+            unsigned int n_sbs = (chunk + 255u) >> 8u;
+            for (unsigned int s = 0u; s < n_sbs; ++s) {
+                unsigned int valid = chunk - s * 256u;
+                if (valid > 256u) valid = 256u;
+                DecX8 xv = dec_load_x8_for_lane<DEC_SCHEME>(x_sh + s * 256u, lane, valid);
+                unsigned long long off_b = (sb_start + (unsigned long long)s) * sb_b;
+                acc0 += dec_dot_sb<DEC_SCHEME>(w0 + off_b, xv, lane, valid);
             }
         }
         if (k0 + 4096ull < k) __syncthreads();
@@ -821,7 +838,7 @@ extern "C" __global__ void __launch_bounds__(256) dec_routed_swiglu_s(
         dec_load_x_lds(x_global + k0, x_sh, chunk, tid, aligned4 && ((k0 & 3ull) == 0ull));
         __syncthreads();
 
-        if (j0 < n) {
+        if (j1 < n) {
             unsigned long long sb_start = k0 >> 8ull;
             unsigned int n_sbs = (chunk + 255u) >> 8u;
             for (unsigned int s = 0u; s < n_sbs; ++s) {
@@ -831,10 +848,19 @@ extern "C" __global__ void __launch_bounds__(256) dec_routed_swiglu_s(
                 unsigned long long off_b = (sb_start + (unsigned long long)s) * sb_b;
                 g0 += dec_dot_sb<DEC_SCHEME>(wg0 + off_b, xv, lane, valid);
                 u0 += dec_dot_sb<DEC_SCHEME>(wu0 + off_b, xv, lane, valid);
-                if (j1 < n) {
-                    g1 += dec_dot_sb<DEC_SCHEME>(wg1 + off_b, xv, lane, valid);
-                    u1 += dec_dot_sb<DEC_SCHEME>(wu1 + off_b, xv, lane, valid);
-                }
+                g1 += dec_dot_sb<DEC_SCHEME>(wg1 + off_b, xv, lane, valid);
+                u1 += dec_dot_sb<DEC_SCHEME>(wu1 + off_b, xv, lane, valid);
+            }
+        } else if (j0 < n) {
+            unsigned long long sb_start = k0 >> 8ull;
+            unsigned int n_sbs = (chunk + 255u) >> 8u;
+            for (unsigned int s = 0u; s < n_sbs; ++s) {
+                unsigned int valid = chunk - s * 256u;
+                if (valid > 256u) valid = 256u;
+                DecX8 xv = dec_load_x8_for_lane<DEC_SCHEME>(x_sh + s * 256u, lane, valid);
+                unsigned long long off_b = (sb_start + (unsigned long long)s) * sb_b;
+                g0 += dec_dot_sb<DEC_SCHEME>(wg0 + off_b, xv, lane, valid);
+                u0 += dec_dot_sb<DEC_SCHEME>(wu0 + off_b, xv, lane, valid);
             }
         }
         if (k0 + 4096ull < k) __syncthreads();
@@ -928,7 +954,7 @@ extern "C" __global__ void __launch_bounds__(256) dec_routed_combine_s(
         const unsigned char* w_exp = w_base + eid * n * rb;
         const unsigned char* w0 = w_exp + j0 * rb;
         const unsigned char* w1 = w_exp + j1 * rb;
-        if (j0 < n) {
+        if (j1 < n) {
             float d0 = 0.0f;
             float d1 = 0.0f;
             for (unsigned int s = 0u; s < n_sbs; ++s) {
@@ -937,14 +963,20 @@ extern "C" __global__ void __launch_bounds__(256) dec_routed_combine_s(
                 DecX8 xv = dec_load_x8_for_lane<DEC_SCHEME>(x_slot + s * 256u, lane, valid);
                 unsigned long long off_b = (unsigned long long)s * sb_b;
                 d0 += dec_dot_sb<DEC_SCHEME>(w0 + off_b, xv, lane, valid);
-                if (j1 < n) {
-                    d1 += dec_dot_sb<DEC_SCHEME>(w1 + off_b, xv, lane, valid);
-                }
+                d1 += dec_dot_sb<DEC_SCHEME>(w1 + off_b, xv, lane, valid);
             }
             acc0 = fmaf(prob, d0, acc0);
-            if (j1 < n) {
-                acc1 = fmaf(prob, d1, acc1);
+            acc1 = fmaf(prob, d1, acc1);
+        } else if (j0 < n) {
+            float d0 = 0.0f;
+            for (unsigned int s = 0u; s < n_sbs; ++s) {
+                unsigned int valid = k_u - s * 256u;
+                if (valid > 256u) valid = 256u;
+                DecX8 xv = dec_load_x8_for_lane<DEC_SCHEME>(x_slot + s * 256u, lane, valid);
+                unsigned long long off_b = (unsigned long long)s * sb_b;
+                d0 += dec_dot_sb<DEC_SCHEME>(w0 + off_b, xv, lane, valid);
             }
+            acc0 = fmaf(prob, d0, acc0);
         }
         if (!all_in_lds) __syncthreads();
     }

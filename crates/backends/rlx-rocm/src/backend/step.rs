@@ -5406,17 +5406,29 @@ fn fuse_swiglu3_pass(sched: Vec<Step>) -> Vec<Step> {
                 && dtype_in == di2
                 && dtype_out == do2
                 && x_byte_off == x2
-                && *m >= 1
-                && *m <= 16
-                && *scheme_id == 20
-                && (*k as usize).is_multiple_of(2048)
-                && *n <= 512
                 && *sw_n == *m * *n
                 && *dtype_in == crate::kreg_hook::KREG_DT_F32
                 && *dtype_out == crate::kreg_hook::KREG_DT_F32
                 && x_byte_off.is_multiple_of(4)
                 && wg.is_multiple_of(4)
                 && wu.is_multiple_of(4)
+                && ((*m >= 1
+                    && *m <= 16
+                    && *scheme_id == 20
+                    && (*k as usize).is_multiple_of(2048)
+                    && *n <= 512)
+                    || (rlx_ir::env::var("RLX_ROCM_DENSE_SWIGLU_WMMA").as_deref() != Some("0")
+                        && crate::gguf_gpu::supports_gguf_dense_wmma(
+                            *scheme_id,
+                            *m as usize,
+                            *k as usize,
+                        )
+                        && !crate::gguf_gpu::supports_gguf_dense_f16_blas(
+                            *scheme_id,
+                            *m as usize,
+                            *k as usize,
+                            *n as usize,
+                        )))
                 && byte_ranges_disjoint(
                     *x_byte_off,
                     (*m as u64) * (*k as u64) * 4,
@@ -5494,12 +5506,14 @@ fn fuse_swiglu3_pass(sched: Vec<Step>) -> Vec<Step> {
                 && idx_byte_off.is_multiple_of(4)
                 && wg.is_multiple_of(4)
                 && wu.is_multiple_of(4)
-                && (crate::gguf_gpu::supports_gguf_grouped_wmma(
-                    *scheme_id,
-                    *m as usize,
-                    *k as usize,
-                    *num_experts as usize,
-                ) || (!crate::gguf_gpu::gguf_routed_env_disabled()
+                && ((rlx_ir::env::var("RLX_ROCM_GROUPED_SWIGLU_WMMA").as_deref() != Some("0")
+                    && crate::gguf_gpu::supports_gguf_grouped_wmma(
+                        *scheme_id,
+                        *m as usize,
+                        *k as usize,
+                        *num_experts as usize,
+                    ))
+                    || (!crate::gguf_gpu::gguf_routed_env_disabled()
                     && ((*scheme_id == 7
                         && *m <= 256
                         && *k <= 2048

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Eugene Hauptmann, Nataliya Kosmyna.
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
-// Wave 43 RDNA3 (gfx11*) & RDNA4 (gfx12*) ROCm GGUF WMMA & direct F16 dequant kernels.
+// Wave 44 RDNA3/3.5 (gfx11*) & RDNA4 (gfx12*) ROCm GGUF WMMA & direct F16 dequant kernels.
 // Supports:
 //   0  = Q4_K   (256 elems / 144 B, K % 256 == 0)
 //   1  = Q5_K   (256 elems / 176 B, K % 256 == 0)
@@ -13,13 +13,13 @@
 //
 // Build modes (selected by #define GMMA_BUILD_MODE + GMMA_SCHEME from rlx-rocm):
 //   0 (default): legacy runtime-dispatched entries (gguf_grouped_plan, gguf_grouped_wmma_f16, gguf_dense_wmma_f16)
-//   1: scheme-specialized dense WMMA (BM=64, BN=64, BK=64, 256 th, 18 KiB LDS, swapped (M,N) grid)
-//   2: scheme-specialized skinny-N dense WMMA (BM=32, BN=32, BK=64, 128 th, N <= 32)
+//   1: scheme-specialized dense WMMA (BM=64, BN=64, BK=64, 256 th, 18 KiB LDS, swapped (M,N) grid, cached W)
+//   2: scheme-specialized skinny-N dense WMMA (BM=16, BN=32, BK=64, 64 th, N <= 32, 2x CU fanout)
 //   3: scheme-specialized small-M verify WMMA (BM=16, BN=32, BK=64, 128 th, 2 K-warps, m = 4..16)
-//   4: scheme-specialized fused dense SwiGLU WMMA (BM=64, BN=64, BK=64, 256 th)
-//   5: scheme-specialized grouped MoE WMMA (BM=32, BN=64, BK=64, 256 th, 13.8 KiB LDS)
-//   6: scheme-specialized fused grouped MoE SwiGLU WMMA (BM=32, BN=64, BK=64, 256 th, 13.8 KiB LDS)
-//   7: scheme-specialized direct GGUF -> F16 dequant (for hipblasGemmEx dense prefill m >= 64)
+//   4: scheme-specialized dual-wing fused dense SwiGLU WMMA (BM=32, BN=32, BK=128, 256 th, 2 barriers/step)
+//   5: scheme-specialized grouped MoE WMMA (BM=32, BN=64, BK=128, 256 th, 26 KiB LDS, 64B coalesced, cached W)
+//   6: scheme-specialized dual-wing fused grouped MoE SwiGLU WMMA (BM=32, BN=32, BK=128, 256 th, 2 barriers/step)
+//   7: scheme-specialized direct GGUF -> F16 dequant (for hipblasGemmEx dense prefill on discrete GPUs)
 //   8: parallel grouped plan (separate buffer) + vectorized f32 -> f16 cast
 
 #ifndef GMMA_BUILD_MODE
@@ -35,6 +35,7 @@ typedef _Float16 wmma_half4 __attribute__((ext_vector_type(4)));
 typedef _Float16 wmma_half8 __attribute__((ext_vector_type(8)));
 typedef _Float16 wmma_half16 __attribute__((ext_vector_type(16)));
 typedef float wmma_float8 __attribute__((ext_vector_type(8)));
+typedef unsigned int gmma_u32_a2 __attribute__((aligned(2)));
 
 #if defined(__HIP_DEVICE_COMPILE__)
 #define GMMA_NT_LOAD_U32(ptr) __builtin_nontemporal_load((ptr))
@@ -103,6 +104,49 @@ __device__ __forceinline__ unsigned int gmma_wmma_row(unsigned int parity, int e
 #endif
 }
 
+#if defined(__gfx1200__) || defined(__gfx1201__)
+typedef wmma_half8 gmma_wmma_frag_t;
+__device__ __forceinline__ gmma_wmma_frag_t gmma_load_frag(
+    const _Float16* base,
+    unsigned int stride,
+    unsigned int r16,
+    unsigned int parity
+) {
+    return *reinterpret_cast<const wmma_half8*>(base + r16 * stride + parity * 8u);
+}
+__device__ __forceinline__ wmma_float8 gmma_wmma_mma(
+    gmma_wmma_frag_t a_frag,
+    gmma_wmma_frag_t b_frag,
+    wmma_float8 acc
+) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_frag, b_frag, acc);
+}
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) \
+    || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
+typedef wmma_half16 gmma_wmma_frag_t;
+__device__ __forceinline__ gmma_wmma_frag_t gmma_load_frag(
+    const _Float16* base,
+    unsigned int stride,
+    unsigned int r16,
+    unsigned int parity
+) {
+    (void)parity;
+    const _Float16* row = base + r16 * stride;
+    wmma_half8 v0 = *reinterpret_cast<const wmma_half8*>(row);
+    wmma_half8 v1 = *reinterpret_cast<const wmma_half8*>(row + 8u);
+    return __builtin_shufflevector(
+        v0, v1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    );
+}
+__device__ __forceinline__ wmma_float8 gmma_wmma_mma(
+    gmma_wmma_frag_t a_frag,
+    gmma_wmma_frag_t b_frag,
+    wmma_float8 acc
+) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, acc);
+}
+#endif
+
 __device__ __forceinline__ wmma_float8 gmma_wmma_16x16x16(
     const _Float16* a_base,
     unsigned int a_stride,
@@ -112,25 +156,12 @@ __device__ __forceinline__ wmma_float8 gmma_wmma_16x16x16(
     unsigned int parity,
     wmma_float8 acc
 ) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
-    wmma_half8 a_frag = *reinterpret_cast<const wmma_half8*>(a_base + r16 * a_stride + parity * 8u);
-    wmma_half8 b_frag = *reinterpret_cast<const wmma_half8*>(b_base + r16 * b_stride + parity * 8u);
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_frag, b_frag, acc);
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) \
+#if defined(__gfx1200__) || defined(__gfx1201__) \
+    || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) \
     || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
-    const _Float16* ar = a_base + r16 * a_stride;
-    const _Float16* br = b_base + r16 * b_stride;
-    wmma_half8 a0 = *reinterpret_cast<const wmma_half8*>(ar);
-    wmma_half8 a1 = *reinterpret_cast<const wmma_half8*>(ar + 8u);
-    wmma_half8 b0 = *reinterpret_cast<const wmma_half8*>(br);
-    wmma_half8 b1 = *reinterpret_cast<const wmma_half8*>(br + 8u);
-    wmma_half16 a_frag = __builtin_shufflevector(
-        a0, a1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
-    );
-    wmma_half16 b_frag = __builtin_shufflevector(
-        b0, b1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
-    );
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, acc);
+    gmma_wmma_frag_t a_frag = gmma_load_frag(a_base, a_stride, r16, parity);
+    gmma_wmma_frag_t b_frag = gmma_load_frag(b_base, b_stride, r16, parity);
+    return gmma_wmma_mma(a_frag, b_frag, acc);
 #else
     (void)a_base; (void)a_stride; (void)b_base; (void)b_stride; (void)r16; (void)parity;
     return acc;
@@ -146,6 +177,8 @@ __device__ __forceinline__ float gmma_silu(float x) {
 #define GMMA_BN 64u
 #define GMMA_BK 64u
 #define GMMA_BK_PAD 72u
+#define GMMA_BK128 128u
+#define GMMA_BK128_PAD 136u
 #define GMMA_PLAN_MAX_E 512u
 
 template <int SCHEME>
@@ -166,8 +199,9 @@ __device__ __forceinline__ unsigned long long gmma_row_bytes(unsigned int K) {
 }
 
 // Cooperatively decode one [BN x 64] weight tile directly from global GGUF bytes into
-// FP16 LDS `s_b[BN][72]`. Every weight in the tile is decoded EXACTLY ONCE (zero duplicate
-// decode across M-warps or gfx11 half-waves, zero raw s_w staging, zero bank conflicts).
+// FP16 LDS `s_b[BN][72]`. Uses cached L1/L2/MALL global loads (so all M-tiles share W in
+// MALL and consecutive K-chunks hit L0/L1), warp-broadcast superblock headers via __shfl,
+// SWAR Q5_K high-bit merge, and 32-bit loads for Q6_K/Q8_0.
 // Uses 8 lanes per weight row -> (N_THREADS / 8) rows per pass.
 template <int SCHEME, int BN_ROWS, int N_THREADS, bool USE_NT>
 __device__ __forceinline__ void gmma_load_b_f16_tile(
@@ -185,6 +219,7 @@ __device__ __forceinline__ void gmma_load_b_f16_tile(
     unsigned int r_in = t >> 3u;
     unsigned int l = t & 7u;
     unsigned int l4 = l * 4u;
+    unsigned int base8 = (t & 31u) & ~7u;
 
     #pragma unroll
     for (unsigned int p = 0u; p < PASSES; ++p) {
@@ -203,10 +238,11 @@ __device__ __forceinline__ void gmma_load_b_f16_tile(
             unsigned int g = kb & 3u;
             const unsigned char* blk = w_bytes + row_off + (unsigned long long)k_blk * 144ull;
             const unsigned int* blk32 = reinterpret_cast<const unsigned int*>(blk);
-            unsigned int h0 = USE_NT ? GMMA_NT_LOAD_U32(blk32 + 0) : blk32[0];
-            unsigned int s0 = USE_NT ? GMMA_NT_LOAD_U32(blk32 + 1) : blk32[1];
-            unsigned int s1 = USE_NT ? GMMA_NT_LOAD_U32(blk32 + 2) : blk32[2];
-            unsigned int s2 = USE_NT ? GMMA_NT_LOAD_U32(blk32 + 3) : blk32[3];
+            unsigned int hdr_w = (l < 4u) ? (USE_NT ? GMMA_NT_LOAD_U32(blk32 + l) : blk32[l]) : 0u;
+            unsigned int h0 = __shfl(hdr_w, (int)(base8 + 0u), 32);
+            unsigned int s0 = __shfl(hdr_w, (int)(base8 + 1u), 32);
+            unsigned int s1 = __shfl(hdr_w, (int)(base8 + 2u), 32);
+            unsigned int s2 = __shfl(hdr_w, (int)(base8 + 3u), 32);
             float d = bits_to_f16_f32((unsigned short)(h0 & 0xFFFFu));
             float dm = bits_to_f16_f32((unsigned short)(h0 >> 16u));
             unsigned int sc0, mn0, sc1, mn1;
@@ -233,10 +269,11 @@ __device__ __forceinline__ void gmma_load_b_f16_tile(
             unsigned int g = kb & 3u;
             const unsigned char* blk = w_bytes + row_off + (unsigned long long)k_blk * 176ull;
             const unsigned int* blk32 = reinterpret_cast<const unsigned int*>(blk);
-            unsigned int h0 = USE_NT ? GMMA_NT_LOAD_U32(blk32 + 0) : blk32[0];
-            unsigned int s0 = USE_NT ? GMMA_NT_LOAD_U32(blk32 + 1) : blk32[1];
-            unsigned int s1 = USE_NT ? GMMA_NT_LOAD_U32(blk32 + 2) : blk32[2];
-            unsigned int s2 = USE_NT ? GMMA_NT_LOAD_U32(blk32 + 3) : blk32[3];
+            unsigned int hdr_w = (l < 4u) ? (USE_NT ? GMMA_NT_LOAD_U32(blk32 + l) : blk32[l]) : 0u;
+            unsigned int h0 = __shfl(hdr_w, (int)(base8 + 0u), 32);
+            unsigned int s0 = __shfl(hdr_w, (int)(base8 + 1u), 32);
+            unsigned int s1 = __shfl(hdr_w, (int)(base8 + 2u), 32);
+            unsigned int s2 = __shfl(hdr_w, (int)(base8 + 3u), 32);
             float d = bits_to_f16_f32((unsigned short)(h0 & 0xFFFFu));
             float dm = bits_to_f16_f32((unsigned short)(h0 >> 16u));
             unsigned int j0 = g * 2u;
@@ -248,21 +285,19 @@ __device__ __forceinline__ void gmma_load_b_f16_tile(
             float ml0 = dm * (float)mn0;
             float dl1 = d * (float)sc1;
             float ml1 = dm * (float)mn1;
-            unsigned int hbit0 = 1u << j0;
-            unsigned int hbit1 = 1u << j1;
             const unsigned int* qhp = blk32 + 4u + l;
             const unsigned int* qp = blk32 + 12u + g * 8u + l;
             unsigned int hw = USE_NT ? GMMA_NT_LOAD_U32(qhp) : *qhp;
             unsigned int qw = USE_NT ? GMMA_NT_LOAD_U32(qp) : *qp;
+            unsigned int hm0 = ((hw >> j0) & 0x01010101u) << 4u;
+            unsigned int hm1 = ((hw >> j1) & 0x01010101u) << 4u;
+            unsigned int v_lo = (qw & 0x0F0F0F0Fu) | hm0;
+            unsigned int v_hi = ((qw >> 4u) & 0x0F0F0F0Fu) | hm1;
             wmma_half4 out0, out1;
             #pragma unroll
             for (int b = 0; b < 4; ++b) {
-                unsigned int q = (qw >> (b * 8)) & 0xFFu;
-                unsigned int qh = (hw >> (b * 8)) & 0xFFu;
-                unsigned int v0 = (q & 0x0Fu) + ((qh & hbit0) ? 16u : 0u);
-                unsigned int v1 = (q >> 4u) + ((qh & hbit1) ? 16u : 0u);
-                out0[b] = (_Float16)(fmaf(dl0, (float)v0, -ml0));
-                out1[b] = (_Float16)(fmaf(dl1, (float)v1, -ml1));
+                out0[b] = (_Float16)(fmaf(dl0, (float)((v_lo >> (b * 8)) & 0xFFu), -ml0));
+                out1[b] = (_Float16)(fmaf(dl1, (float)((v_hi >> (b * 8)) & 0xFFu), -ml1));
             }
             *reinterpret_cast<wmma_half4*>(&s_b[brow][l4]) = out0;
             *reinterpret_cast<wmma_half4*>(&s_b[brow][32u + l4]) = out1;
@@ -277,19 +312,23 @@ __device__ __forceinline__ void gmma_load_b_f16_tile(
             unsigned int is = l >> 2u;
             const unsigned char* blk = w_bytes + row_off + (unsigned long long)k_blk * 210ull;
             const unsigned short* blk16 = reinterpret_cast<const unsigned short*>(blk);
-            unsigned short d_bits = USE_NT ? GMMA_NT_LOAD_U16(blk16 + 104u) : blk16[104u];
-            float d = bits_to_f16_f32(d_bits);
-            float ds0 = d * (float)(signed char)blk[192u + h * 8u + is + qtr0 * 2u];
-            float ds1 = d * (float)(signed char)blk[192u + h * 8u + is + qtr1 * 2u];
+            unsigned int sc_d = (l < 2u)
+                ? (unsigned int)(USE_NT ? GMMA_NT_LOAD_U16(blk16 + 96u + h * 4u + hi_half * 2u + l)
+                                        : blk16[96u + h * 4u + hi_half * 2u + l])
+                : (l == 2u) ? (unsigned int)(USE_NT ? GMMA_NT_LOAD_U16(blk16 + 104u) : blk16[104u])
+                : 0u;
+            float d = bits_to_f16_f32((unsigned short)__shfl(sc_d, (int)(base8 + 2u), 32));
+            unsigned int sc0_u16 = __shfl(sc_d, (int)(base8 + 0u), 32);
+            unsigned int sc1_u16 = __shfl(sc_d, (int)(base8 + 1u), 32);
+            unsigned int sh_is = is * 8u;
+            float ds0 = d * (float)(signed char)((sc0_u16 >> sh_is) & 0xFFu);
+            float ds1 = d * (float)(signed char)((sc1_u16 >> sh_is) & 0xFFu);
             unsigned int o_ql0 = h * 32u + l * 2u;
             unsigned int o_ql1 = h * 32u + 16u + l * 2u;
             unsigned int o_qh = 64u + h * 16u + l * 2u;
-            unsigned int ql0_w = (unsigned int)(USE_NT ? GMMA_NT_LOAD_U16(blk16 + o_ql0) : blk16[o_ql0])
-                | ((unsigned int)(USE_NT ? GMMA_NT_LOAD_U16(blk16 + o_ql0 + 1u) : blk16[o_ql0 + 1u]) << 16u);
-            unsigned int ql1_w = (unsigned int)(USE_NT ? GMMA_NT_LOAD_U16(blk16 + o_ql1) : blk16[o_ql1])
-                | ((unsigned int)(USE_NT ? GMMA_NT_LOAD_U16(blk16 + o_ql1 + 1u) : blk16[o_ql1 + 1u]) << 16u);
-            unsigned int qh_w = (unsigned int)(USE_NT ? GMMA_NT_LOAD_U16(blk16 + o_qh) : blk16[o_qh])
-                | ((unsigned int)(USE_NT ? GMMA_NT_LOAD_U16(blk16 + o_qh + 1u) : blk16[o_qh + 1u]) << 16u);
+            unsigned int ql0_w = *reinterpret_cast<const gmma_u32_a2*>(blk16 + o_ql0);
+            unsigned int ql1_w = *reinterpret_cast<const gmma_u32_a2*>(blk16 + o_ql1);
+            unsigned int qh_w  = *reinterpret_cast<const gmma_u32_a2*>(blk16 + o_qh);
             unsigned int qh_sh0 = qtr0 * 2u;
             unsigned int qh_sh1 = qtr1 * 2u;
             wmma_half4 out0, out1;
@@ -316,8 +355,9 @@ __device__ __forceinline__ void gmma_load_b_f16_tile(
             unsigned int ib = g * 2u + sub_half;
             const unsigned char* blk = w_bytes + row_off + (unsigned long long)k_blk * 136ull;
             const unsigned int* blk32 = reinterpret_cast<const unsigned int*>(blk);
-            unsigned int hdr0 = USE_NT ? GMMA_NT_LOAD_U32(blk32 + 0) : blk32[0];
-            unsigned int hdr1 = USE_NT ? GMMA_NT_LOAD_U32(blk32 + 1) : blk32[1];
+            unsigned int hdr_w = (l < 2u) ? (USE_NT ? GMMA_NT_LOAD_U32(blk32 + l) : blk32[l]) : 0u;
+            unsigned int hdr0 = __shfl(hdr_w, (int)(base8 + 0u), 32);
+            unsigned int hdr1 = __shfl(hdr_w, (int)(base8 + 1u), 32);
             float d = bits_to_f16_f32((unsigned short)(hdr0 & 0xFFFFu));
             unsigned int scales_h = hdr0 >> 16u;
             unsigned int sl_byte = (hdr1 >> (8u * (ib >> 1u))) & 0xFFu;
@@ -355,26 +395,268 @@ __device__ __forceinline__ void gmma_load_b_f16_tile(
         } else {
             // Q8_0 (SCHEME == 20): 34 B / 32 elems (2-byte aligned), 2 blocks per BK=64
             unsigned int sub_blk = l >> 2u;
-            unsigned int l_in = (l & 3u) * 8u;
+            unsigned int l4_idx = l & 3u;
+            unsigned int l_in = l4_idx * 8u;
             const unsigned char* blk = w_bytes + row_off + (unsigned long long)(kb * 2u + sub_blk) * 34ull;
             const unsigned short* blk16 = reinterpret_cast<const unsigned short*>(blk);
-            float d = bits_to_f16_f32(USE_NT ? GMMA_NT_LOAD_U16(blk16) : blk16[0]);
-            const unsigned short* qp16 = blk16 + 1u + (l_in >> 1u);
-            unsigned short w0 = USE_NT ? GMMA_NT_LOAD_U16(qp16 + 0u) : qp16[0];
-            unsigned short w1 = USE_NT ? GMMA_NT_LOAD_U16(qp16 + 1u) : qp16[1];
-            unsigned short w2 = USE_NT ? GMMA_NT_LOAD_U16(qp16 + 2u) : qp16[2];
-            unsigned short w3 = USE_NT ? GMMA_NT_LOAD_U16(qp16 + 3u) : qp16[3];
+            unsigned int d_raw = (l4_idx == 0u) ? (unsigned int)(USE_NT ? GMMA_NT_LOAD_U16(blk16) : blk16[0]) : 0u;
+            float d = bits_to_f16_f32((unsigned short)__shfl(d_raw, (int)((t & 31u) & ~3u), 32));
+            const gmma_u32_a2* qp32 = reinterpret_cast<const gmma_u32_a2*>(blk + 2u + l_in);
+            unsigned int q01 = qp32[0];
+            unsigned int q23 = qp32[1];
             wmma_half4 out0 = {
-                (_Float16)(d * (float)(signed char)(w0 & 0xFFu)),
-                (_Float16)(d * (float)(signed char)(w0 >> 8u)),
-                (_Float16)(d * (float)(signed char)(w1 & 0xFFu)),
-                (_Float16)(d * (float)(signed char)(w1 >> 8u)),
+                (_Float16)(d * (float)(signed char)(q01 & 0xFFu)),
+                (_Float16)(d * (float)(signed char)((q01 >> 8u) & 0xFFu)),
+                (_Float16)(d * (float)(signed char)((q01 >> 16u) & 0xFFu)),
+                (_Float16)(d * (float)(signed char)(q01 >> 24u)),
             };
             wmma_half4 out1 = {
-                (_Float16)(d * (float)(signed char)(w2 & 0xFFu)),
-                (_Float16)(d * (float)(signed char)(w2 >> 8u)),
-                (_Float16)(d * (float)(signed char)(w3 & 0xFFu)),
-                (_Float16)(d * (float)(signed char)(w3 >> 8u)),
+                (_Float16)(d * (float)(signed char)(q23 & 0xFFu)),
+                (_Float16)(d * (float)(signed char)((q23 >> 8u) & 0xFFu)),
+                (_Float16)(d * (float)(signed char)((q23 >> 16u) & 0xFFu)),
+                (_Float16)(d * (float)(signed char)(q23 >> 24u)),
+            };
+            *reinterpret_cast<wmma_half4*>(&s_b[brow][sub_blk * 32u + l_in]) = out0;
+            *reinterpret_cast<wmma_half4*>(&s_b[brow][sub_blk * 32u + l_in + 4u]) = out1;
+        }
+    }
+}
+
+// Cooperatively decode one [BN x 128] weight tile into FP16 LDS `s_b[BN][136]`.
+// 16 lanes per weight row -> full 64-byte cache-line coalesced reads (only 2 rows/warp!),
+// cached L1/L2/MALL loads (zero NT bypass), warp-broadcast headers via __shfl, single-read
+// Q6_K halves, and 32-bit loads for Q8_0. Handles K % 128 == 64 tail for NVFP4 & Q8_0.
+template <int SCHEME, int BN_ROWS, int N_THREADS>
+__device__ __forceinline__ void gmma_load_b_f16_tile_128(
+    _Float16 (&s_b)[BN_ROWS][GMMA_BK128_PAD],
+    const unsigned char* __restrict__ w_bytes,
+    unsigned long long e_w_row_base,
+    unsigned int n0,
+    unsigned int ncols,
+    unsigned long long row_b,
+    unsigned int kb,
+    unsigned int K,
+    unsigned int t_wing
+) {
+    constexpr unsigned int ROWS_PER_PASS = (unsigned int)(N_THREADS / 16);
+    constexpr unsigned int PASSES = (unsigned int)BN_ROWS / ROWS_PER_PASS;
+    (void)K;
+    unsigned int r_in = t_wing >> 4u;
+    unsigned int l = t_wing & 15u;
+    unsigned int base16 = (t_wing & 31u) & 16u;
+
+    #pragma unroll
+    for (unsigned int p = 0u; p < PASSES; ++p) {
+        unsigned int brow = p * ROWS_PER_PASS + r_in;
+        if (brow >= ncols) {
+            wmma_half4 z = {(_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f};
+            *reinterpret_cast<wmma_half4*>(&s_b[brow][l * 4u]) = z;
+            *reinterpret_cast<wmma_half4*>(&s_b[brow][64u + l * 4u]) = z;
+            continue;
+        }
+        unsigned long long row_off = (e_w_row_base + (unsigned long long)(n0 + brow)) * row_b;
+
+        if constexpr (SCHEME == 0) {
+            // Q4_K: 144 B / 256 elems -> 2 BK=128 steps per superblock, 64B coalesced quant load
+            unsigned int k_blk = kb >> 1u;
+            unsigned int kb_half = kb & 1u;
+            unsigned int sub = l >> 3u;
+            unsigned int l_in = l & 7u;
+            const unsigned int* blk32 = reinterpret_cast<const unsigned int*>(
+                w_bytes + row_off + (unsigned long long)k_blk * 144ull
+            );
+            unsigned int hdr_w = (l < 4u) ? blk32[l] : 0u;
+            unsigned int h0 = __shfl(hdr_w, (int)(base16 + 0u), 32);
+            unsigned int s0 = __shfl(hdr_w, (int)(base16 + 1u), 32);
+            unsigned int s1 = __shfl(hdr_w, (int)(base16 + 2u), 32);
+            unsigned int s2 = __shfl(hdr_w, (int)(base16 + 3u), 32);
+            float d = bits_to_f16_f32((unsigned short)(h0 & 0xFFFFu));
+            float dm = bits_to_f16_f32((unsigned short)(h0 >> 16u));
+            unsigned int g = kb_half * 2u + sub;
+            unsigned int sc0, mn0, sc1, mn1;
+            gmma_get_scale_min_k4_words(s0, s1, s2, g * 2u, sc0, mn0);
+            gmma_get_scale_min_k4_words(s0, s1, s2, g * 2u + 1u, sc1, mn1);
+            float dl0 = d * (float)sc0;
+            float ml0 = dm * (float)mn0;
+            float dl1 = d * (float)sc1;
+            float ml1 = dm * (float)mn1;
+            unsigned int qw = blk32[4u + kb_half * 16u + l];
+            wmma_half4 out0, out1;
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                unsigned int q = (qw >> (b * 8)) & 0xFFu;
+                out0[b] = (_Float16)(fmaf(dl0, (float)(q & 0x0Fu), -ml0));
+                out1[b] = (_Float16)(fmaf(dl1, (float)(q >> 4u), -ml1));
+            }
+            *reinterpret_cast<wmma_half4*>(&s_b[brow][sub * 64u + l_in * 4u]) = out0;
+            *reinterpret_cast<wmma_half4*>(&s_b[brow][sub * 64u + 32u + l_in * 4u]) = out1;
+        } else if constexpr (SCHEME == 1) {
+            // Q5_K: 176 B / 256 elems -> 64B coalesced qs + 32B broadcast qh + SWAR merge
+            unsigned int k_blk = kb >> 1u;
+            unsigned int kb_half = kb & 1u;
+            unsigned int sub = l >> 3u;
+            unsigned int l_in = l & 7u;
+            const unsigned int* blk32 = reinterpret_cast<const unsigned int*>(
+                w_bytes + row_off + (unsigned long long)k_blk * 176ull
+            );
+            unsigned int hdr_w = (l < 4u) ? blk32[l] : 0u;
+            unsigned int h0 = __shfl(hdr_w, (int)(base16 + 0u), 32);
+            unsigned int s0 = __shfl(hdr_w, (int)(base16 + 1u), 32);
+            unsigned int s1 = __shfl(hdr_w, (int)(base16 + 2u), 32);
+            unsigned int s2 = __shfl(hdr_w, (int)(base16 + 3u), 32);
+            float d = bits_to_f16_f32((unsigned short)(h0 & 0xFFFFu));
+            float dm = bits_to_f16_f32((unsigned short)(h0 >> 16u));
+            unsigned int g = kb_half * 2u + sub;
+            unsigned int j0 = g * 2u;
+            unsigned int j1 = j0 + 1u;
+            unsigned int sc0, mn0, sc1, mn1;
+            gmma_get_scale_min_k4_words(s0, s1, s2, j0, sc0, mn0);
+            gmma_get_scale_min_k4_words(s0, s1, s2, j1, sc1, mn1);
+            float dl0 = d * (float)sc0;
+            float ml0 = dm * (float)mn0;
+            float dl1 = d * (float)sc1;
+            float ml1 = dm * (float)mn1;
+            unsigned int hw_src = (l < 8u) ? blk32[4u + l] : 0u;
+            unsigned int hw = __shfl(hw_src, (int)(base16 + l_in), 32);
+            unsigned int qw = blk32[12u + kb_half * 16u + l];
+            unsigned int hm0 = ((hw >> j0) & 0x01010101u) << 4u;
+            unsigned int hm1 = ((hw >> j1) & 0x01010101u) << 4u;
+            unsigned int v_lo = (qw & 0x0F0F0F0Fu) | hm0;
+            unsigned int v_hi = ((qw >> 4u) & 0x0F0F0F0Fu) | hm1;
+            wmma_half4 out0, out1;
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                out0[b] = (_Float16)(fmaf(dl0, (float)((v_lo >> (b * 8)) & 0xFFu), -ml0));
+                out1[b] = (_Float16)(fmaf(dl1, (float)((v_hi >> (b * 8)) & 0xFFu), -ml1));
+            }
+            *reinterpret_cast<wmma_half4*>(&s_b[brow][sub * 64u + l_in * 4u]) = out0;
+            *reinterpret_cast<wmma_half4*>(&s_b[brow][sub * 64u + 32u + l_in * 4u]) = out1;
+        } else if constexpr (SCHEME == 2) {
+            // Q6_K: 210 B / 256 elems -> 1-to-1 match with Q6_K's two 128-elem halves (reads EVERY byte ONCE!)
+            unsigned int k_blk = kb >> 1u;
+            unsigned int h = kb & 1u;
+            const unsigned short* blk16 = reinterpret_cast<const unsigned short*>(
+                w_bytes + row_off + (unsigned long long)k_blk * 210ull
+            );
+            unsigned int sc_d = (l < 4u) ? (unsigned int)blk16[96u + h * 4u + l]
+                              : (l == 4u) ? (unsigned int)blk16[104u] : 0u;
+            float d = bits_to_f16_f32((unsigned short)__shfl(sc_d, (int)(base16 + 4u), 32));
+            unsigned int s01 = __shfl(sc_d, (int)(base16 + 0u), 32);
+            unsigned int s23 = __shfl(sc_d, (int)(base16 + 1u), 32);
+            unsigned int s45 = __shfl(sc_d, (int)(base16 + 2u), 32);
+            unsigned int s67 = __shfl(sc_d, (int)(base16 + 3u), 32);
+            unsigned int sh_sc = (l >> 3u) * 8u;
+            float ds0 = d * (float)(signed char)((s01 >> sh_sc) & 0xFFu);
+            float ds1 = d * (float)(signed char)((s23 >> sh_sc) & 0xFFu);
+            float ds2 = d * (float)(signed char)((s45 >> sh_sc) & 0xFFu);
+            float ds3 = d * (float)(signed char)((s67 >> sh_sc) & 0xFFu);
+            unsigned int ql0_u16 = (unsigned int)blk16[h * 32u + l];
+            unsigned int ql1_u16 = (unsigned int)blk16[h * 32u + 16u + l];
+            unsigned int qh_u16  = (unsigned int)blk16[64u + h * 16u + l];
+            unsigned int lo0a = ql0_u16 & 0xFFu, lo0b = ql0_u16 >> 8u;
+            unsigned int lo1a = ql1_u16 & 0xFFu, lo1b = ql1_u16 >> 8u;
+            unsigned int qha  = qh_u16 & 0xFFu,  qhb  = qh_u16 >> 8u;
+            unsigned int c2 = l * 2u;
+            *reinterpret_cast<wmma_half2*>(&s_b[brow][c2]) = wmma_half2{
+                (_Float16)(ds0 * (float)((int)((lo0a & 0x0Fu) | ((qha & 3u) << 4u)) - 32)),
+                (_Float16)(ds0 * (float)((int)((lo0b & 0x0Fu) | ((qhb & 3u) << 4u)) - 32)),
+            };
+            *reinterpret_cast<wmma_half2*>(&s_b[brow][32u + c2]) = wmma_half2{
+                (_Float16)(ds1 * (float)((int)((lo1a & 0x0Fu) | (((qha >> 2u) & 3u) << 4u)) - 32)),
+                (_Float16)(ds1 * (float)((int)((lo1b & 0x0Fu) | (((qhb >> 2u) & 3u) << 4u)) - 32)),
+            };
+            *reinterpret_cast<wmma_half2*>(&s_b[brow][64u + c2]) = wmma_half2{
+                (_Float16)(ds2 * (float)((int)((lo0a >> 4u) | (((qha >> 4u) & 3u) << 4u)) - 32)),
+                (_Float16)(ds2 * (float)((int)((lo0b >> 4u) | (((qhb >> 4u) & 3u) << 4u)) - 32)),
+            };
+            *reinterpret_cast<wmma_half2*>(&s_b[brow][96u + c2]) = wmma_half2{
+                (_Float16)(ds3 * (float)((int)((lo1a >> 4u) | (((qha >> 6u) & 3u) << 4u)) - 32)),
+                (_Float16)(ds3 * (float)((int)((lo1b >> 4u) | (((qhb >> 6u) & 3u) << 4u)) - 32)),
+            };
+        } else if constexpr (SCHEME == 7) {
+            // IQ4_XS: 136 B / 256 elems -> 1 header load (l<2) + 1 full 64B coalesced quant load
+            unsigned int k_blk = kb >> 1u;
+            unsigned int kb_half = kb & 1u;
+            unsigned int sub4 = l >> 2u;
+            unsigned int l_in = (l & 3u) * 4u;
+            unsigned int ib = kb_half * 4u + sub4;
+            const unsigned int* blk32 = reinterpret_cast<const unsigned int*>(
+                w_bytes + row_off + (unsigned long long)k_blk * 136ull
+            );
+            unsigned int hdr_w = (l < 2u) ? blk32[l] : 0u;
+            unsigned int hdr0 = __shfl(hdr_w, (int)(base16 + 0u), 32);
+            unsigned int hdr1 = __shfl(hdr_w, (int)(base16 + 1u), 32);
+            float d = bits_to_f16_f32((unsigned short)(hdr0 & 0xFFFFu));
+            unsigned int scales_h = hdr0 >> 16u;
+            unsigned int sl_byte = (hdr1 >> (8u * (ib >> 1u))) & 0xFFu;
+            unsigned int lo_s = (sl_byte >> (4u * (ib & 1u))) & 0x0Fu;
+            unsigned int hi_s = (scales_h >> (2u * ib)) & 0x03u;
+            float dl = d * (float)((int)(lo_s | (hi_s << 4u)) - 32);
+            unsigned int qw = blk32[2u + kb_half * 16u + l];
+            wmma_half4 out0, out1;
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                unsigned int q = (qw >> (b * 8)) & 0xFFu;
+                out0[b] = (_Float16)(dl * (float)iq4nl_decode(q & 0x0Fu));
+                out1[b] = (_Float16)(dl * (float)iq4nl_decode(q >> 4u));
+            }
+            *reinterpret_cast<wmma_half4*>(&s_b[brow][sub4 * 32u + l_in]) = out0;
+            *reinterpret_cast<wmma_half4*>(&s_b[brow][sub4 * 32u + 16u + l_in]) = out1;
+        } else if constexpr (SCHEME == 11) {
+            // NVFP4: 36 B / 64 elems, 2 blocks per BK=128
+            unsigned int sub_blk = l >> 3u;
+            unsigned int l8 = l & 7u;
+            unsigned int sb = l8 >> 1u;
+            unsigned int half_sb = l8 & 1u;
+            unsigned int blk_idx = kb * 2u + sub_blk;
+            if (blk_idx * 64u >= K) {
+                wmma_half4 z = {(_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f};
+                *reinterpret_cast<wmma_half4*>(&s_b[brow][sub_blk * 64u + sb * 16u + half_sb * 4u]) = z;
+                *reinterpret_cast<wmma_half4*>(&s_b[brow][sub_blk * 64u + sb * 16u + 8u + half_sb * 4u]) = z;
+                continue;
+            }
+            const unsigned char* blk = w_bytes + row_off + (unsigned long long)blk_idx * 36ull;
+            float s = ue4m3_decode((unsigned int)blk[sb]);
+            unsigned int qw = *reinterpret_cast<const unsigned int*>(blk + 4u + l8 * 4u);
+            wmma_half4 out0, out1;
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                unsigned int q = (qw >> (b * 8)) & 0xFFu;
+                out0[b] = (_Float16)(s * nvfp4_decode(q & 0x0Fu));
+                out1[b] = (_Float16)(s * nvfp4_decode(q >> 4u));
+            }
+            *reinterpret_cast<wmma_half4*>(&s_b[brow][sub_blk * 64u + sb * 16u + half_sb * 4u]) = out0;
+            *reinterpret_cast<wmma_half4*>(&s_b[brow][sub_blk * 64u + sb * 16u + 8u + half_sb * 4u]) = out1;
+        } else {
+            // Q8_0 (SCHEME == 20): 34 B / 32 elems, 4 blocks per BK=128
+            unsigned int sub_blk = l >> 2u;
+            unsigned int l4_idx = l & 3u;
+            unsigned int l_in = l4_idx * 8u;
+            unsigned int blk_idx = kb * 4u + sub_blk;
+            if (blk_idx * 32u >= K) {
+                wmma_half4 z = {(_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f};
+                *reinterpret_cast<wmma_half4*>(&s_b[brow][sub_blk * 32u + l_in]) = z;
+                *reinterpret_cast<wmma_half4*>(&s_b[brow][sub_blk * 32u + l_in + 4u]) = z;
+                continue;
+            }
+            const unsigned char* blk = w_bytes + row_off + (unsigned long long)blk_idx * 34ull;
+            const unsigned short* blk16 = reinterpret_cast<const unsigned short*>(blk);
+            unsigned int d_raw = (l4_idx == 0u) ? (unsigned int)blk16[0] : 0u;
+            float d = bits_to_f16_f32((unsigned short)__shfl(d_raw, (int)((t_wing & 31u) & ~3u), 32));
+            const gmma_u32_a2* qp32 = reinterpret_cast<const gmma_u32_a2*>(blk + 2u + l_in);
+            unsigned int q01 = qp32[0];
+            unsigned int q23 = qp32[1];
+            wmma_half4 out0 = {
+                (_Float16)(d * (float)(signed char)(q01 & 0xFFu)),
+                (_Float16)(d * (float)(signed char)((q01 >> 8u) & 0xFFu)),
+                (_Float16)(d * (float)(signed char)((q01 >> 16u) & 0xFFu)),
+                (_Float16)(d * (float)(signed char)(q01 >> 24u)),
+            };
+            wmma_half4 out1 = {
+                (_Float16)(d * (float)(signed char)(q23 & 0xFFu)),
+                (_Float16)(d * (float)(signed char)((q23 >> 8u) & 0xFFu)),
+                (_Float16)(d * (float)(signed char)((q23 >> 16u) & 0xFFu)),
+                (_Float16)(d * (float)(signed char)(q23 >> 24u)),
             };
             *reinterpret_cast<wmma_half4*>(&s_b[brow][sub_blk * 32u + l_in]) = out0;
             *reinterpret_cast<wmma_half4*>(&s_b[brow][sub_blk * 32u + l_in + 4u]) = out1;
@@ -592,9 +874,9 @@ __device__ __forceinline__ void gguf_wmma_tile_coop(
     unsigned int ksteps = K / GMMA_BK;
     unsigned int m_rows_tile = end - base;
     if (m_rows_tile > (unsigned int)BM_ROWS) m_rows_tile = (unsigned int)BM_ROWS;
-    bool m_active = (mw * (unsigned int)(MT * 16)) < m_rows_tile;
-    bool x_aligned = ((x_f32_off & 3ull) == 0ull);
     unsigned int bn_base = nw * 16u;
+    bool active = ((mw * (unsigned int)(MT * 16)) < m_rows_tile) && (bn_base < ncols);
+    bool x_aligned = ((x_f32_off & 3ull) == 0ull);
 
     for (unsigned int kb = 0u; kb < ksteps; ++kb) {
         gmma_load_b_f16_tile<SCHEME, BN_COLS, N_THREADS, USE_NT_W>(
@@ -624,24 +906,26 @@ __device__ __forceinline__ void gguf_wmma_tile_coop(
         }
         __syncthreads();
 
-        if (m_active) {
+        if (active) {
             #pragma unroll
             for (unsigned int kk = 0u; kk < GMMA_BK; kk += 16u) {
-                const _Float16* b_ptr = &s_b[bn_base][kk];
+                gmma_wmma_frag_t b_frag = gmma_load_frag(
+                    &s_b[bn_base][kk], GMMA_BK_PAD, r16, parity
+                );
                 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
-                    const _Float16* a_ptr =
-                        &s_a[mw * (unsigned int)(MT * 16) + (unsigned int)mt * 16u][kk];
-                    acc[mt] = gmma_wmma_16x16x16(
-                        a_ptr, GMMA_BK_PAD, b_ptr, GMMA_BK_PAD, r16, parity, acc[mt]
+                    gmma_wmma_frag_t a_frag = gmma_load_frag(
+                        &s_a[mw * (unsigned int)(MT * 16) + (unsigned int)mt * 16u][kk],
+                        GMMA_BK_PAD, r16, parity
                     );
+                    acc[mt] = gmma_wmma_mma(a_frag, b_frag, acc[mt]);
                 }
             }
         }
         __syncthreads();
     }
 
-    if (!m_active) return;
+    if (!active) return;
     unsigned int cn = n0 + bn_base + r16;
     if (cn >= N) return;
     #pragma unroll
@@ -659,10 +943,137 @@ __device__ __forceinline__ void gguf_wmma_tile_coop(
 #endif
 }
 
-// Fused gate + up + SwiGLU cooperative-LDS WMMA tile runner.
-// Loads X (`s_a`) ONCE per K-step, reuses `s_b` for W_gate then W_up.
-template <int SCHEME, int BM_ROWS, int BN_COLS, int N_THREADS, bool IS_GROUPED, bool USE_NT_W>
-__device__ __forceinline__ void gguf_wmma_swiglu_tile_coop(
+// BK=128 cooperative-LDS WMMA GEMM tile runner for Grouped MoE (BM=32, BN=64, 256 threads).
+// Half the barriers of BK=64, 64-byte full cache-line coalesced reads, cached L1/L2/MALL W,
+// single-read Q6_K halves, and CTA-uniform skip of unused s_a rows when m_rows_tile <= 16.
+template <int SCHEME, bool IS_GROUPED>
+__device__ __forceinline__ void gguf_wmma_tile_coop_128(
+    float* __restrict__ arena,
+    unsigned long long x_f32_off,
+    const unsigned char* __restrict__ w_bytes,
+    unsigned long long e_w_row_base,
+    unsigned long long out_f32_off,
+    const unsigned int* __restrict__ plan_perm,
+    unsigned int base,
+    unsigned int end,
+    unsigned int n0,
+    unsigned int K,
+    unsigned int N,
+    unsigned int x_row_div
+) {
+#if defined(__gfx1200__) || defined(__gfx1201__) \
+    || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) \
+    || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
+    __shared__ __attribute__((aligned(16))) _Float16 s_a[32][GMMA_BK128_PAD];
+    __shared__ __attribute__((aligned(16))) _Float16 s_b[64][GMMA_BK128_PAD];
+    __shared__ unsigned int s_pair[IS_GROUPED ? 32 : 1];
+    __shared__ unsigned int s_xrow[IS_GROUPED ? 32 : 1];
+
+    unsigned int t = threadIdx.x;
+    unsigned int warp = t >> 5u;
+    unsigned int lane = t & 31u;
+    unsigned int mw = warp >> 2u; // 0..1
+    unsigned int nw = warp & 3u;  // 0..3
+    unsigned int r16 = lane & 15u;
+    unsigned int parity = lane >> 4u;
+
+    if constexpr (IS_GROUPED) {
+        if (t < 32u) {
+            unsigned int slot = base + t;
+            if (slot < end) {
+                unsigned int pair = plan_perm[slot];
+                s_pair[t] = pair;
+                s_xrow[t] = (x_row_div > 1u) ? (pair / x_row_div) : pair;
+            } else {
+                s_pair[t] = 0u;
+                s_xrow[t] = 0u;
+            }
+        }
+        __syncthreads();
+    }
+
+    unsigned long long row_b = gmma_row_bytes<SCHEME>(K);
+    wmma_float8 acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    unsigned int ncols = N - n0;
+    unsigned int ksteps = (SCHEME == 11 || SCHEME == 20) ? ((K + 127u) >> 7u) : (K >> 7u);
+    unsigned int m_rows_tile = end - base;
+    if (m_rows_tile > 32u) m_rows_tile = 32u;
+    unsigned int active_m_rows = (m_rows_tile <= 16u) ? 16u : 32u;
+    unsigned int bn_base = nw * 16u;
+    bool active = (mw * 16u < m_rows_tile) && (bn_base < ncols);
+    bool x_aligned = ((x_f32_off & 3ull) == 0ull);
+
+    for (unsigned int kb = 0u; kb < ksteps; ++kb) {
+        gmma_load_b_f16_tile_128<SCHEME, 64, 256>(
+            s_b, w_bytes, e_w_row_base, n0, ncols, row_b, kb, K, t
+        );
+
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            unsigned int idx = t + (unsigned int)(j * 256);
+            unsigned int arow = idx >> 5u;
+            if (arow >= active_m_rows) break;
+            unsigned int chunk = idx & 31u;
+            unsigned int k_col = kb * 128u + chunk * 4u;
+            wmma_half4 ah = {(_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f};
+            if (arow < m_rows_tile && ((SCHEME != 11 && SCHEME != 20) || k_col < K)) {
+                unsigned int xrow = IS_GROUPED ? s_xrow[arow] : (base + arow);
+                const float* xp = arena + x_f32_off
+                    + (unsigned long long)xrow * (unsigned long long)K
+                    + (unsigned long long)k_col;
+                if (x_aligned) {
+                    float4 xv = *reinterpret_cast<const float4*>(xp);
+                    ah = wmma_half4{(_Float16)xv.x, (_Float16)xv.y, (_Float16)xv.z, (_Float16)xv.w};
+                } else {
+                    ah = wmma_half4{(_Float16)xp[0], (_Float16)xp[1], (_Float16)xp[2], (_Float16)xp[3]};
+                }
+            }
+            *reinterpret_cast<wmma_half4*>(&s_a[arow][chunk * 4u]) = ah;
+        }
+        __syncthreads();
+
+        if (active) {
+            #pragma unroll
+            for (unsigned int kk = 0u; kk < GMMA_BK128; kk += 16u) {
+                gmma_wmma_frag_t b_frag = gmma_load_frag(
+                    &s_b[bn_base][kk], GMMA_BK128_PAD, r16, parity
+                );
+                gmma_wmma_frag_t a_frag = gmma_load_frag(
+                    &s_a[mw * 16u][kk], GMMA_BK128_PAD, r16, parity
+                );
+                acc = gmma_wmma_mma(a_frag, b_frag, acc);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!active) return;
+    unsigned int cn = n0 + bn_base + r16;
+    if (cn >= N) return;
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        unsigned int local_m = mw * 16u + gmma_wmma_row(parity, e);
+        if (local_m < m_rows_tile) {
+            unsigned int pair = IS_GROUPED ? s_pair[local_m] : (base + local_m);
+            arena[out_f32_off + (unsigned long long)pair * (unsigned long long)N + (unsigned long long)cn] =
+                acc[e];
+        }
+    }
+#endif
+}
+
+union __attribute__((aligned(16))) GmmaAuShared {
+    _Float16 a[32][GMMA_BK128_PAD];
+    float u_ep[32][36];
+};
+
+// Dual-wing split-warp fused gate + up + SwiGLU WMMA (BM=32, BN=32, BK=128, 256 threads).
+// Warps 0..3 stream W_gate -> s_bg & accumulate gate; warps 4..7 stream W_up -> s_bu &
+// accumulate up IN PARALLEL. Only 8 accumulator VGPRs/thread, only 2 barriers per 128 K-elems
+// (4x fewer barriers than Wave 43!), and epilogue reuses s_a via union (25.8 KiB total LDS).
+template <int SCHEME, bool IS_GROUPED>
+__device__ __forceinline__ void gguf_wmma_swiglu_tile_dual128(
     float* __restrict__ arena,
     unsigned long long x_f32_off,
     const unsigned char* __restrict__ wg_bytes,
@@ -680,26 +1091,24 @@ __device__ __forceinline__ void gguf_wmma_swiglu_tile_coop(
 #if defined(__gfx1200__) || defined(__gfx1201__) \
     || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) \
     || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
-    constexpr int N_N_WARPS = BN_COLS / 16;
-    constexpr int N_M_WARPS = (N_THREADS / 32) / N_N_WARPS;
-    constexpr int MT = BM_ROWS / (N_M_WARPS * 16);
-    constexpr int A_ITERS = (BM_ROWS * 16) / N_THREADS;
-
-    __shared__ __attribute__((aligned(16))) _Float16 s_a[BM_ROWS][GMMA_BK_PAD];
-    __shared__ __attribute__((aligned(16))) _Float16 s_b[BN_COLS][GMMA_BK_PAD];
-    __shared__ unsigned int s_pair[IS_GROUPED ? BM_ROWS : 1];
-    __shared__ unsigned int s_xrow[IS_GROUPED ? BM_ROWS : 1];
+    __shared__ GmmaAuShared s_au;
+    __shared__ __attribute__((aligned(16))) _Float16 s_bg[32][GMMA_BK128_PAD];
+    __shared__ __attribute__((aligned(16))) _Float16 s_bu[32][GMMA_BK128_PAD];
+    __shared__ unsigned int s_pair[IS_GROUPED ? 32 : 1];
+    __shared__ unsigned int s_xrow[IS_GROUPED ? 32 : 1];
 
     unsigned int t = threadIdx.x;
-    unsigned int warp = t >> 5u;
+    unsigned int warp = t >> 5u;  // 0..7
     unsigned int lane = t & 31u;
-    unsigned int mw = warp / (unsigned int)N_N_WARPS;
-    unsigned int nw = warp - mw * (unsigned int)N_N_WARPS;
+    unsigned int is_up = warp >> 2u; // 0 = gate wing (warps 0..3), 1 = up wing (warps 4..7)
+    unsigned int w_in = warp & 3u;   // 0..3
+    unsigned int mw = w_in >> 1u;    // 0..1
+    unsigned int nw = w_in & 1u;     // 0..1
     unsigned int r16 = lane & 15u;
     unsigned int parity = lane >> 4u;
 
     if constexpr (IS_GROUPED) {
-        if (t < (unsigned int)BM_ROWS) {
+        if (t < 32u) {
             unsigned int slot = base + t;
             if (slot < end) {
                 unsigned int pair = plan_perm[slot];
@@ -714,35 +1123,41 @@ __device__ __forceinline__ void gguf_wmma_swiglu_tile_coop(
     }
 
     unsigned long long row_b = gmma_row_bytes<SCHEME>(K);
-    wmma_float8 acc_g[MT];
-    wmma_float8 acc_u[MT];
-    #pragma unroll
-    for (int mt = 0; mt < MT; ++mt) {
-        acc_g[mt] = wmma_float8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        acc_u[mt] = wmma_float8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    }
+    wmma_float8 acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     unsigned int ncols = N - n0;
-    unsigned int ksteps = K / GMMA_BK;
+    unsigned int ksteps = (SCHEME == 11 || SCHEME == 20) ? ((K + 127u) >> 7u) : (K >> 7u);
     unsigned int m_rows_tile = end - base;
-    if (m_rows_tile > (unsigned int)BM_ROWS) m_rows_tile = (unsigned int)BM_ROWS;
-    bool m_active = (mw * (unsigned int)(MT * 16)) < m_rows_tile;
-    bool x_aligned = ((x_f32_off & 3ull) == 0ull);
+    if (m_rows_tile > 32u) m_rows_tile = 32u;
+    unsigned int active_m_rows = (m_rows_tile <= 16u) ? 16u : 32u;
     unsigned int bn_base = nw * 16u;
+    bool active = (mw * 16u < m_rows_tile) && (bn_base < ncols);
+    bool x_aligned = ((x_f32_off & 3ull) == 0ull);
 
     for (unsigned int kb = 0u; kb < ksteps; ++kb) {
+        if (is_up == 0u) {
+            gmma_load_b_f16_tile_128<SCHEME, 32, 128>(
+                s_bg, wg_bytes, e_w_row_base, n0, ncols, row_b, kb, K, t
+            );
+        } else {
+            gmma_load_b_f16_tile_128<SCHEME, 32, 128>(
+                s_bu, wu_bytes, e_w_row_base, n0, ncols, row_b, kb, K, t - 128u
+            );
+        }
+
         #pragma unroll
-        for (int j = 0; j < A_ITERS; ++j) {
-            unsigned int idx = t + (unsigned int)(j * N_THREADS);
-            unsigned int arow = idx >> 4u;
-            unsigned int chunk = idx & 15u;
+        for (int j = 0; j < 4; ++j) {
+            unsigned int idx = t + (unsigned int)(j * 256);
+            unsigned int arow = idx >> 5u;
+            if (arow >= active_m_rows) break;
+            unsigned int chunk = idx & 31u;
+            unsigned int k_col = kb * 128u + chunk * 4u;
             wmma_half4 ah = {(_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f};
-            if (arow < m_rows_tile) {
+            if (arow < m_rows_tile && ((SCHEME != 11 && SCHEME != 20) || k_col < K)) {
                 unsigned int xrow = IS_GROUPED ? s_xrow[arow] : (base + arow);
                 const float* xp = arena + x_f32_off
                     + (unsigned long long)xrow * (unsigned long long)K
-                    + (unsigned long long)kb * 64ull
-                    + (unsigned long long)(chunk * 4u);
+                    + (unsigned long long)k_col;
                 if (x_aligned) {
                     float4 xv = *reinterpret_cast<const float4*>(xp);
                     ah = wmma_half4{(_Float16)xv.x, (_Float16)xv.y, (_Float16)xv.z, (_Float16)xv.w};
@@ -750,63 +1165,59 @@ __device__ __forceinline__ void gguf_wmma_swiglu_tile_coop(
                     ah = wmma_half4{(_Float16)xp[0], (_Float16)xp[1], (_Float16)xp[2], (_Float16)xp[3]};
                 }
             }
-            *reinterpret_cast<wmma_half4*>(&s_a[arow][chunk * 4u]) = ah;
+            *reinterpret_cast<wmma_half4*>(&s_au.a[arow][chunk * 4u]) = ah;
         }
-        gmma_load_b_f16_tile<SCHEME, BN_COLS, N_THREADS, USE_NT_W>(
-            s_b, wg_bytes, e_w_row_base, n0, ncols, row_b, kb, t
-        );
         __syncthreads();
 
-        if (m_active) {
-            #pragma unroll
-            for (unsigned int kk = 0u; kk < GMMA_BK; kk += 16u) {
-                const _Float16* b_ptr = &s_b[bn_base][kk];
+        if (active) {
+            if (is_up == 0u) {
                 #pragma unroll
-                for (int mt = 0; mt < MT; ++mt) {
-                    const _Float16* a_ptr =
-                        &s_a[mw * (unsigned int)(MT * 16) + (unsigned int)mt * 16u][kk];
-                    acc_g[mt] = gmma_wmma_16x16x16(
-                        a_ptr, GMMA_BK_PAD, b_ptr, GMMA_BK_PAD, r16, parity, acc_g[mt]
+                for (unsigned int kk = 0u; kk < GMMA_BK128; kk += 16u) {
+                    gmma_wmma_frag_t b_frag = gmma_load_frag(
+                        &s_bg[bn_base][kk], GMMA_BK128_PAD, r16, parity
                     );
+                    gmma_wmma_frag_t a_frag = gmma_load_frag(
+                        &s_au.a[mw * 16u][kk], GMMA_BK128_PAD, r16, parity
+                    );
+                    acc = gmma_wmma_mma(a_frag, b_frag, acc);
                 }
-            }
-        }
-        __syncthreads();
-
-        gmma_load_b_f16_tile<SCHEME, BN_COLS, N_THREADS, USE_NT_W>(
-            s_b, wu_bytes, e_w_row_base, n0, ncols, row_b, kb, t
-        );
-        __syncthreads();
-
-        if (m_active) {
-            #pragma unroll
-            for (unsigned int kk = 0u; kk < GMMA_BK; kk += 16u) {
-                const _Float16* b_ptr = &s_b[bn_base][kk];
+            } else {
                 #pragma unroll
-                for (int mt = 0; mt < MT; ++mt) {
-                    const _Float16* a_ptr =
-                        &s_a[mw * (unsigned int)(MT * 16) + (unsigned int)mt * 16u][kk];
-                    acc_u[mt] = gmma_wmma_16x16x16(
-                        a_ptr, GMMA_BK_PAD, b_ptr, GMMA_BK_PAD, r16, parity, acc_u[mt]
+                for (unsigned int kk = 0u; kk < GMMA_BK128; kk += 16u) {
+                    gmma_wmma_frag_t b_frag = gmma_load_frag(
+                        &s_bu[bn_base][kk], GMMA_BK128_PAD, r16, parity
                     );
+                    gmma_wmma_frag_t a_frag = gmma_load_frag(
+                        &s_au.a[mw * 16u][kk], GMMA_BK128_PAD, r16, parity
+                    );
+                    acc = gmma_wmma_mma(a_frag, b_frag, acc);
                 }
             }
         }
         __syncthreads();
     }
 
-    if (!m_active) return;
-    unsigned int cn = n0 + bn_base + r16;
-    if (cn >= N) return;
-    #pragma unroll
-    for (int mt = 0; mt < MT; ++mt) {
+    if (active && is_up == 1u) {
         #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            unsigned int local_m = mw * (unsigned int)(MT * 16) + (unsigned int)mt * 16u + gmma_wmma_row(parity, e);
-            if (local_m < m_rows_tile) {
-                unsigned int pair = IS_GROUPED ? s_pair[local_m] : (base + local_m);
-                arena[out_f32_off + (unsigned long long)pair * (unsigned long long)N + (unsigned long long)cn] =
-                    gmma_silu(acc_g[mt][e]) * acc_u[mt][e];
+            unsigned int local_m = mw * 16u + gmma_wmma_row(parity, e);
+            s_au.u_ep[local_m][bn_base + r16] = acc[e];
+        }
+    }
+    __syncthreads();
+
+    if (active && is_up == 0u) {
+        unsigned int cn = n0 + bn_base + r16;
+        if (cn < N) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                unsigned int local_m = mw * 16u + gmma_wmma_row(parity, e);
+                if (local_m < m_rows_tile) {
+                    unsigned int pair = IS_GROUPED ? s_pair[local_m] : (base + local_m);
+                    float u_val = s_au.u_ep[local_m][bn_base + r16];
+                    arena[out_f32_off + (unsigned long long)pair * (unsigned long long)N + (unsigned long long)cn] =
+                        gmma_silu(acc[e]) * u_val;
+                }
             }
         }
     }
@@ -851,7 +1262,7 @@ __device__ __forceinline__ void gguf_verify_wmma_impl(
     unsigned int bn_base = nw * 16u;
 
     for (unsigned int kb = 0u; kb < ksteps; ++kb) {
-        gmma_load_b_f16_tile<SCHEME, 32, 128, true>(s_b, w_bytes, 0ull, n0, ncols, row_b, kb, t);
+        gmma_load_b_f16_tile<SCHEME, 32, 128, false>(s_b, w_bytes, 0ull, n0, ncols, row_b, kb, t);
         // 16 rows * 16 float4s = 256 float4s / 128 threads = 2 iters
         #pragma unroll
         for (unsigned int j = 0u; j < 2u; ++j) {
@@ -1255,7 +1666,7 @@ extern "C" __global__ void __launch_bounds__(256) gguf_dense_wmma_f16_s(
 
 #elif GMMA_BUILD_MODE == 2
 
-extern "C" __global__ void __launch_bounds__(128) gguf_dense_skinny_wmma_f16_s(
+extern "C" __global__ void __launch_bounds__(64) gguf_dense_skinny_wmma_f16_s(
     float* arena,
     unsigned long long x_f32_off,
     unsigned long long w_byte_off,
@@ -1264,13 +1675,13 @@ extern "C" __global__ void __launch_bounds__(128) gguf_dense_skinny_wmma_f16_s(
     unsigned int K,
     unsigned int N
 ) {
-    unsigned int base = blockIdx.x * 32u;
+    unsigned int base = blockIdx.x * 16u;
     unsigned int n0 = blockIdx.y * 32u;
     if (n0 >= N || base >= M) return;
-    unsigned int end = base + 32u;
+    unsigned int end = base + 16u;
     if (end > M) end = M;
     const unsigned char* w_bytes = reinterpret_cast<const unsigned char*>(arena) + w_byte_off;
-    gguf_wmma_tile_coop<GMMA_SCHEME, 32, 32, 128, false, false>(
+    gguf_wmma_tile_coop<GMMA_SCHEME, 16, 32, 64, false, false>(
         arena, x_f32_off, w_bytes, 0ull, out_f32_off, nullptr, base, end, n0, K, N, 1u
     );
 }
@@ -1302,14 +1713,14 @@ extern "C" __global__ void __launch_bounds__(256) gguf_dense_swiglu_wmma_f16_s(
     unsigned int K,
     unsigned int N
 ) {
-    unsigned int base = blockIdx.x * GMMA_BM;
-    unsigned int n0 = blockIdx.y * GMMA_BN;
+    unsigned int base = blockIdx.x * 32u;
+    unsigned int n0 = blockIdx.y * 32u;
     if (n0 >= N || base >= M) return;
-    unsigned int end = base + GMMA_BM;
+    unsigned int end = base + 32u;
     if (end > M) end = M;
     const unsigned char* wg_bytes = reinterpret_cast<const unsigned char*>(arena) + wg_byte_off;
     const unsigned char* wu_bytes = reinterpret_cast<const unsigned char*>(arena) + wu_byte_off;
-    gguf_wmma_swiglu_tile_coop<GMMA_SCHEME, 64, 64, 256, false, false>(
+    gguf_wmma_swiglu_tile_dual128<GMMA_SCHEME, false>(
         arena, x_f32_off, wg_bytes, wu_bytes, 0ull, out_f32_off, nullptr, base, end, n0, K, N, 1u
     );
 }
@@ -1349,7 +1760,7 @@ extern "C" __global__ void __launch_bounds__(256) gguf_grouped_wmma_f16_s(
 
     const unsigned char* w_bytes = reinterpret_cast<const unsigned char*>(arena) + w_byte_off;
     unsigned long long e_w_row_base = (unsigned long long)e * (unsigned long long)N;
-    gguf_wmma_tile_coop<GMMA_SCHEME, 32, 64, 256, true, true>(
+    gguf_wmma_tile_coop_128<GMMA_SCHEME, true>(
         arena, x_f32_off, w_bytes, e_w_row_base, out_f32_off, plan_perm, base, end, n0, K, N, x_row_div
     );
 }
@@ -1385,13 +1796,13 @@ extern "C" __global__ void __launch_bounds__(256) gguf_grouped_swiglu_wmma_f16_s
     unsigned int e = task_e[task];
     unsigned int base = task_base[task];
     unsigned int end = plan_off[e + 1u];
-    unsigned int n0 = ntile * GMMA_BN;
+    unsigned int n0 = ntile * 32u;
     if (n0 >= N) return;
 
     const unsigned char* wg_bytes = reinterpret_cast<const unsigned char*>(arena) + wg_byte_off;
     const unsigned char* wu_bytes = reinterpret_cast<const unsigned char*>(arena) + wu_byte_off;
     unsigned long long e_w_row_base = (unsigned long long)e * (unsigned long long)N;
-    gguf_wmma_swiglu_tile_coop<GMMA_SCHEME, 32, 64, 256, true, true>(
+    gguf_wmma_swiglu_tile_dual128<GMMA_SCHEME, true>(
         arena, x_f32_off, wg_bytes, wu_bytes, e_w_row_base, out_f32_off, plan_perm, base, end, n0, K, N, x_row_div
     );
 }
