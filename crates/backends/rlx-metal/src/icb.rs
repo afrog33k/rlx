@@ -3193,7 +3193,7 @@ fn encode_head1b_builds(
         enc.dispatch_thread_groups(
             MTLSize {
                 width: j.n_dim as u64,
-                height: 1,
+                height: nb as u64,
                 depth: 1,
             },
             MTLSize {
@@ -3349,7 +3349,10 @@ pub fn q8_sk_count(m: u32, k: u32, n: u32, scheme: rlx_ir::quant::QuantScheme) -
             let n_grps = n.div_ceil(8);
             let ng4 = (k / 128).max(1);
             let max_scr = 524_288u32 / (m * n).max(1);
-            return 64u32.div_ceil(n_grps).min(ng4).min(max_scr).clamp(1, 16);
+            let sk = 64u32.div_ceil(n_grps).min(ng4).min(max_scr).clamp(1, 16);
+            if sk > 1 {
+                return sk;
+            }
         }
         if k >= 1024 && rlx_ir::env::flag("RLX_Q8_SK") {
             let max_n: u32 = rlx_ir::env::var("RLX_Q8_SK_MAX_N")

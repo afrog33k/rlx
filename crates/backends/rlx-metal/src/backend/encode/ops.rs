@@ -7230,7 +7230,7 @@ pub(crate) fn encode_q6k_head1b_argmax_wb(
     enc.dispatch_thread_groups(
         crate::mtl::MTLSize {
             width: n_u32 as u64,
-            height: 1,
+            height: nb as u64,
             depth: 1,
         },
         crate::mtl::MTLSize {
