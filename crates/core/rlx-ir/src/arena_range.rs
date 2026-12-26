@@ -112,3 +112,48 @@ mod tests {
         assert_eq!(ByteRange::f32_elems(16, 0).len, 0);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::ByteRange;
+
+    #[kani::proof]
+    fn byte_range_overlaps_commutative_and_panic_free() {
+        let a = ByteRange::new(kani::any(), kani::any());
+        let b = ByteRange::new(kani::any(), kani::any());
+        assert_eq!(a.overlaps(&b), b.overlaps(&a));
+    }
+
+    #[kani::proof]
+    fn byte_range_zero_length_never_overlaps() {
+        let a = ByteRange::new(kani::any(), 0);
+        let b = ByteRange::new(kani::any(), kani::any());
+        assert!(!a.overlaps(&b));
+        assert!(!b.overlaps(&a));
+    }
+
+    #[kani::proof]
+    fn byte_range_abutting_is_disjoint() {
+        let off: usize = kani::any();
+        let len1: usize = kani::any();
+        let len2: usize = kani::any();
+        if let Some(next) = off.checked_add(len1) {
+            let a = ByteRange::new(off, len1);
+            let b = ByteRange::new(next, len2);
+            assert!(!a.overlaps(&b));
+        }
+    }
+
+    #[kani::proof]
+    fn byte_range_containment_implies_overlap() {
+        let outer = ByteRange::new(kani::any(), kani::any());
+        let inner = ByteRange::new(kani::any(), kani::any());
+        if inner.len > 0
+            && outer.off <= inner.off
+            && inner.off < outer.end()
+            && inner.end() <= outer.end()
+        {
+            assert!(outer.overlaps(&inner));
+        }
+    }
+}

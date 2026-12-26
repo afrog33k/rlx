@@ -511,6 +511,11 @@ mtl_obj!(
     BlitCommandEncoder,
     BlitCommandEncoderRef
 );
+mtl_obj!(
+    /// `MTLResidencySet`.
+    ResidencySet,
+    ResidencySetRef
+);
 
 // ---------------------------------------------------------------------------
 // Device
@@ -672,6 +677,40 @@ impl DeviceRef {
         }
     }
 
+    /// `newLibraryWithData:error:` — +1 (AOT-embedded `.metallib` bytes).
+    pub fn new_library_with_data(&self, bytes: &[u8]) -> Result<Library, String> {
+        unsafe extern "C" {
+            fn dispatch_data_create(
+                buffer: *const c_void,
+                size: usize,
+                queue: *const c_void,
+                destructor: *const c_void,
+            ) -> *mut Object;
+            fn dispatch_release(object: *mut Object);
+        }
+        unsafe {
+            let data = dispatch_data_create(
+                bytes.as_ptr() as *const c_void,
+                bytes.len(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            if data.is_null() {
+                return Err("dispatch_data_create returned null".to_string());
+            }
+            let mut err: *mut Object = std::ptr::null_mut();
+            let lib: *mut Object = msg_send![self.as_ptr(),
+                newLibraryWithData: data
+                             error: &mut err];
+            dispatch_release(data);
+            if lib.is_null() {
+                Err(err_string(err))
+            } else {
+                Ok(Library::from_retained(lib))
+            }
+        }
+    }
+
     /// `newComputePipelineStateWithFunction:error:` — +1.
     pub fn new_compute_pipeline_state_with_function(
         &self,
@@ -745,6 +784,37 @@ impl DeviceRef {
             IndirectCommandBuffer::from_retained(ptr)
         }
     }
+
+    /// `newResidencySetWithDescriptor:error:` (macOS 15+) — +1, or `None` if unsupported/failed.
+    pub fn new_residency_set(&self, initial_capacity: u64) -> Option<ResidencySet> {
+        unsafe {
+            let cls = objc::runtime::Class::get("MTLResidencySetDescriptor")?;
+            let ok: bool = msg_send![
+                self.as_ptr(),
+                respondsToSelector: sel!(newResidencySetWithDescriptor:error:)
+            ];
+            if !ok {
+                return None;
+            }
+            let desc: *mut Object = msg_send![cls, new];
+            if desc.is_null() {
+                return None;
+            }
+            let _: () = msg_send![desc, setInitialCapacity: initial_capacity as usize];
+            let mut err: *mut Object = std::ptr::null_mut();
+            let ptr: *mut Object = msg_send![
+                self.as_ptr(),
+                newResidencySetWithDescriptor: desc
+                                        error: &mut err
+            ];
+            let _: () = msg_send![desc, release];
+            if ptr.is_null() {
+                None
+            } else {
+                Some(ResidencySet::from_retained(ptr))
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -760,6 +830,26 @@ impl CommandQueueRef {
         unsafe {
             let ptr: *mut Object = msg_send![self.as_ptr(), commandBuffer];
             CommandBufferRef::borrow(ptr)
+        }
+    }
+
+    /// `addResidencySet:` (macOS 15+).
+    pub fn add_residency_set(&self, set: &ResidencySetRef) {
+        unsafe {
+            let ok: bool = msg_send![self.as_ptr(), respondsToSelector: sel!(addResidencySet:)];
+            if ok {
+                let _: () = msg_send![self.as_ptr(), addResidencySet: set.as_ptr()];
+            }
+        }
+    }
+
+    /// `removeResidencySet:` (macOS 15+).
+    pub fn remove_residency_set(&self, set: &ResidencySetRef) {
+        unsafe {
+            let ok: bool = msg_send![self.as_ptr(), respondsToSelector: sel!(removeResidencySet:)];
+            if ok {
+                let _: () = msg_send![self.as_ptr(), removeResidencySet: set.as_ptr()];
+            }
         }
     }
 }
@@ -911,18 +1001,6 @@ impl ComputeCommandEncoderRef {
         }
     }
 
-    /// `memoryBarrierWithScope:` — order buffer accesses between dispatches in
-    /// one encoder. Dispatches in a compute encoder are not guaranteed to see
-    /// each other's buffer writes without it, so a multi-pass kernel (a
-    /// partition pass feeding a gather pass) must issue one between passes.
-    ///
-    /// `MTLBarrierScopeBuffers` = 1.
-    pub fn memory_barrier_buffers(&self) {
-        unsafe {
-            let _: () = msg_send![self.as_ptr(), memoryBarrierWithScope: 1u64];
-        }
-    }
-
     /// `dispatchThreads:threadsPerThreadgroup:` — non-uniform threadgroups.
     pub fn dispatch_threads(&self, threads_per_grid: MTLSize, threads_per_threadgroup: MTLSize) {
         if bind_validate::enabled() {
@@ -961,6 +1039,24 @@ impl ComputeCommandEncoderRef {
             let _: () = msg_send![self.as_ptr(),
                 useResource: resource.as_ptr()
                       usage: usage.bits()];
+        }
+    }
+
+    /// `memoryBarrierWithScope:MTLBarrierScopeBuffers` — order this encoder's
+    /// device-buffer writes against the dispatches that follow it.
+    ///
+    /// A `Serial` encoder already serialises its own dispatches, so the
+    /// barrier costs a message and changes nothing there; a `Concurrent`
+    /// encoder does **not** order them, and without this barrier a dispatch
+    /// that reads a buffer the previous one wrote may read the old value. That
+    /// is a real, measured difference for a multi-dispatch op (`ink2.dspark_markov`
+    /// drops from 96/96 accepted drafts to 12/96 under `RLX_USE_ICB=1`, whose
+    /// encoders are `Concurrent`).
+    ///
+    /// `MTLBarrierScopeBuffers` = 1.
+    pub fn memory_barrier_buffers(&self) {
+        unsafe {
+            let _: () = msg_send![self.as_ptr(), memoryBarrierWithScope: 1u64];
         }
     }
 
@@ -1046,10 +1142,67 @@ impl BlitCommandEncoderRef {
         }
     }
 
+    /// `optimizeIndirectCommandBuffer:withRange:`.
+    pub fn optimize_indirect_command_buffer(
+        &self,
+        icb: &IndirectCommandBufferRef,
+        range: NSRange,
+    ) {
+        unsafe {
+            let _: () = msg_send![self.as_ptr(),
+                optimizeIndirectCommandBuffer: icb.as_ptr()
+                                    withRange: range];
+        }
+    }
+
     pub fn end_encoding(&self) {
         unsafe {
             let _: () = msg_send![self.as_ptr(), endEncoding];
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ResidencySet
+// ---------------------------------------------------------------------------
+
+impl ResidencySetRef {
+    /// `addAllocation:` on any `MTLAllocation` (`MTLBuffer`, `MTLIndirectCommandBuffer`, etc.).
+    ///
+    /// # Safety
+    /// `alloc` must be a non-null Objective-C pointer implementing `MTLAllocation`.
+    pub unsafe fn add_allocation_ptr(&self, alloc: *mut Object) {
+        if !alloc.is_null() {
+            unsafe {
+                let _: () = msg_send![self.as_ptr(), addAllocation: alloc];
+            }
+        }
+    }
+
+    pub fn commit(&self) {
+        unsafe {
+            let _: () = msg_send![self.as_ptr(), commit];
+        }
+    }
+
+    pub fn request_residency(&self) {
+        unsafe {
+            let _: () = msg_send![self.as_ptr(), requestResidency];
+        }
+    }
+
+    pub fn end_residency(&self) {
+        unsafe {
+            let _: () = msg_send![self.as_ptr(), endResidency];
+        }
+    }
+
+    pub fn allocation_count(&self) -> usize {
+        unsafe { msg_send![self.as_ptr(), allocationCount] }
+    }
+
+    pub fn allocated_size(&self) -> u64 {
+        unsafe { msg_send![self.as_ptr(), allocatedSize] }
     }
 }
 
@@ -1496,6 +1649,15 @@ pub mod bind_validate {
         STATE.store(2, Ordering::Relaxed);
     }
 
+    /// Test hook: turn validation back off. `force_enable` is process-global,
+    /// so a test that leaves it on changes every other test's dispatch
+    /// semantics and turns a harmless unbound-but-never-read slot in an
+    /// unrelated encoder into a failure.
+    #[cfg(test)]
+    pub(super) fn force_disable() {
+        STATE.store(0, Ordering::Relaxed);
+    }
+
     pub(super) fn forget(target: *mut Object) {
         IN_FLIGHT.with(|m| {
             m.borrow_mut().remove(&(target as usize));
@@ -1630,6 +1792,7 @@ mod tests {
                 "dispatchThreads:threadsPerThreadgroup:",
                 "dispatchThreadgroups:threadsPerThreadgroup:",
                 "useResource:usage:",
+                "memoryBarrierWithScope:",
                 "executeCommandsInBuffer:withRange:",
                 "endEncoding",
             ],
@@ -1642,6 +1805,7 @@ mod tests {
             "MTLBlitCommandEncoder",
             &[
                 "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
+                "optimizeIndirectCommandBuffer:withRange:",
                 "endEncoding",
             ],
         );
@@ -1841,6 +2005,16 @@ mod tests {
             eprintln!("no Metal device; skipping");
             return;
         };
+        // Validation is process-global; restore the previous state on every
+        // exit path (including a failed assertion), or every later dispatch in
+        // this binary is judged by a test that only meant to check one.
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                bind_validate::force_disable();
+            }
+        }
+        let _restore = Restore;
         bind_validate::force_enable();
 
         // Must be a kernel from `kernels::msl_source()` — that is where the

@@ -1,0 +1,43 @@
+#![targets("x86_64-linux")]
+
+use std.list.List;
+
+/// Half-open byte range `[off, off + len)` mirroring `rlx_ir::arena_range::ByteRange`.
+pub struct ByteRange {
+    pub off: usize,
+    pub len: usize,
+}
+
+impl ByteRange {
+    #[total]
+    pub fn new(off: usize, len: usize) -> Self
+        ensures { result.off ≡ off ∧ result.len ≡ len }
+    {
+        Self { off, len }
+    }
+
+    #[total]
+    pub fn overlaps(&self, other: &Self) -> bool
+        requires { specs.fits_u64 self.off self.len ∧ specs.fits_u64 other.off other.len }
+        ensures { result ↔ specs.overlaps_spec self.off self.len other.off other.len }
+    {
+        self.len != 0
+            && other.len != 0
+            && self.off < other.off + other.len
+            && other.off < self.off + self.len
+    }
+
+    /// Read a byte inside `[off, off + len)` without a runtime bounds check because
+    /// the caller proves containment against `arena.len()`.
+    #[total]
+    pub fn read_in_slot(&self, arena: &[u8], rel: usize) -> u8
+        requires {
+            specs.fits_u64 self.off self.len ∧
+            self.off + self.len ≤ length arena.now ∧
+            rel < self.len
+        }
+        ensures { specs.is_byte_at arena.now (self.off + rel) result }
+    {
+        arena[self.off + rel]
+    }
+}

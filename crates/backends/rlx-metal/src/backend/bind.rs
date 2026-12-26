@@ -108,9 +108,31 @@ impl MetalExecutable {
     /// so subsequent `run` / `run_read_outputs` calls skip host→arena copies.
     /// [`Self::feed_kv_row`] then appends new tokens with an in-arena memcpy only.
     pub fn bind_gpu_handle(&mut self, name: &str, data: &[f32]) -> bool {
+        self.sync_pending_copies();
         let Some(&id) = self.input_ids.get(name) else {
             return false;
         };
+        if let Some(&shared_off) = self.shared_input_offsets.get(&id)
+            && let Some(ref sb) = self.shared_input_buffer
+        {
+            let cap = self.graph.node(id).shape.num_elements().unwrap_or(0);
+            if cap != data.len() {
+                return false;
+            }
+            if cap > 0 {
+                // SAFETY: `shared_off` was allocated for `cap` f32s in `sb`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        (sb.contents() as *mut u8).add(shared_off) as *mut f32,
+                        cap,
+                    );
+                }
+            }
+            self.gpu_handle_resident.insert(name.to_string());
+            self.gpu_handles.insert(name.to_string(), Vec::new());
+            return true;
+        }
         if !self.arena.has_buffer(id) {
             // Keep host mirror until the arena slot exists (rare).
             self.gpu_handle_resident.remove(name);
@@ -127,6 +149,57 @@ impl MetalExecutable {
         self.arena.write_from_f32(id, data);
         self.gpu_handle_resident.insert(name.to_string());
         // Empty host mirror: arena is the source of truth.
+        self.gpu_handles.insert(name.to_string(), Vec::new());
+        true
+    }
+
+    /// Keep input `name` resident on the device **with no host copy**, starting
+    /// from zeros. The 1.500 GiB K/V handles of a verify pass are written only
+    /// through device handles (`feed_kv_row`); materialising a host `Vec<f32>`
+    /// for them costs a full duplicate of the arena planes and a 1.5 GiB memcpy
+    /// at bind time that writes over the zeros `alloc_shared` already placed.
+    /// False when the graph has no such input (the caller keeps a host mirror).
+    pub fn bind_gpu_handle_zeroed(&mut self, name: &str) -> bool {
+        self.sync_pending_copies();
+        let Some(&id) = self.input_ids.get(name) else {
+            return false;
+        };
+        if let Some(&shared_off) = self.shared_input_offsets.get(&id)
+            && let Some(ref sb) = self.shared_input_buffer
+        {
+            let cap = self.graph.node(id).shape.num_elements().unwrap_or(0);
+            if cap == 0 {
+                return false;
+            }
+            let elem_bytes = self.graph.node(id).shape.dtype().size_bytes().max(1);
+            unsafe {
+                std::ptr::write_bytes(
+                    (sb.contents() as *mut u8).add(shared_off),
+                    0,
+                    cap * elem_bytes,
+                );
+            }
+            self.gpu_handle_resident.insert(name.to_string());
+            self.gpu_handles.insert(name.to_string(), Vec::new());
+            return true;
+        }
+        if !self.arena.has_buffer(id) {
+            return false;
+        }
+        let cap = *self.arena.element_counts.get(&id).unwrap_or(&0);
+        let bytes = cap * self.arena.bytes_per_elem(id).max(1);
+        if cap == 0 {
+            return false;
+        }
+        let off = self.arena.byte_offset(id);
+        // SAFETY: `[off, off + bytes)` is this input's slot in the shared arena
+        // buffer; `bytes` is its slot capacity in bytes.
+        unsafe {
+            std::ptr::write_bytes((self.arena.buffer.contents() as *mut u8).add(off), 0, bytes);
+        }
+        self.gpu_handle_resident.insert(name.to_string());
+        // Empty host mirror: the arena is the source of truth, and `run` skips
+        // the upload for a resident handle.
         self.gpu_handles.insert(name.to_string(), Vec::new());
         true
     }

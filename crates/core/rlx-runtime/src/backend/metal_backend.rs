@@ -125,6 +125,12 @@ impl ExecutableGraph for MetalExecutableWrapper {
     fn bind_gpu_handle(&mut self, name: &str, data: &[f32]) -> bool {
         self.inner.bind_gpu_handle(name, data)
     }
+    fn bind_gpu_handle_zeroed(&mut self, name: &str) -> bool {
+        self.inner.bind_gpu_handle_zeroed(name)
+    }
+    fn prepare_resident_gpu_handle(&mut self, name: &str) -> bool {
+        self.inner.prepare_resident_gpu_handle(name)
+    }
     fn optimizer_step_resident(
         &mut self,
         trainable: &[(String, Vec<usize>)],
@@ -136,6 +142,11 @@ impl ExecutableGraph for MetalExecutableWrapper {
     }
     fn has_gpu_handle(&self, name: &str) -> bool {
         self.inner.has_gpu_handle(name)
+    }
+    fn export_gpu_handle(&self, name: &str) -> Option<crate::SharedGpuHandle> {
+        self.inner
+            .export_gpu_handle(name)
+            .map(|h| crate::SharedGpuHandle(std::sync::Arc::new(h)))
     }
     fn set_gpu_handle_feed(&mut self, handle_name: &str, output_index: usize) -> bool {
         self.inner.set_gpu_handle_feed(handle_name, output_index);
@@ -161,6 +172,59 @@ impl ExecutableGraph for MetalExecutableWrapper {
         };
         self.inner.copy_gpu_handles_from(&src_wrap.inner, names)
     }
+    fn copy_gpu_handles_capped_from(
+        &mut self,
+        src: &dyn ExecutableGraph,
+        items: &[(&str, usize)],
+    ) -> bool {
+        let Some(src_any) = src.executable_as_any() else {
+            return false;
+        };
+        let Some(src_wrap) = src_any.downcast_ref::<MetalExecutableWrapper>() else {
+            return false;
+        };
+        self.inner
+            .copy_gpu_handles_capped_from(&src_wrap.inner, items)
+    }
+    fn copy_outputs_to_handles_from(
+        &mut self,
+        src: &dyn ExecutableGraph,
+        items: &[(&str, usize, usize, usize, usize)],
+    ) -> bool {
+        let Some(src_any) = src.executable_as_any() else {
+            return false;
+        };
+        let Some(src_wrap) = src_any.downcast_ref::<MetalExecutableWrapper>() else {
+            return false;
+        };
+        self.inner
+            .copy_outputs_to_handles_from(&src_wrap.inner, items)
+    }
+    fn commit_kv_q8_batch(
+        &mut self,
+        items: &[(usize, &str, &str, &str, &str)],
+        pos: usize,
+        commit: usize,
+        s: usize,
+        kv_w: usize,
+        scale_b: usize,
+    ) -> bool {
+        self.inner
+            .commit_kv_q8_batch(items, pos, commit, s, kv_w, scale_b)
+    }
+    fn commit_qsa_batch(
+        &mut self,
+        items: &[(usize, usize, &str, &str)],
+        pos: usize,
+        commit: usize,
+        s: usize,
+        r: usize,
+        hd_idx: usize,
+        sel_stride: usize,
+    ) -> bool {
+        self.inner
+            .commit_qsa_batch(items, pos, commit, s, r, hd_idx, sel_stride)
+    }
     fn read_gpu_handle(&self, name: &str) -> Option<Vec<f32>> {
         self.inner.read_gpu_handle(name)
     }
@@ -171,6 +235,90 @@ impl ExecutableGraph for MetalExecutableWrapper {
     fn feed_kv_row(&mut self, src_row: usize, dst_row: usize, row_elems: usize) -> bool {
         self.inner.feed_kv_row(src_row, dst_row, row_elems);
         true
+    }
+    fn queue_kv_rows_strided(
+        &mut self,
+        visits: usize,
+        pos: usize,
+        ctx_stride: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.inner.queue_kv_rows_strided(visits, pos, ctx_stride, row_elems)
+    }
+    fn feed_kv_rows_strided(
+        &mut self,
+        visits: usize,
+        pos: usize,
+        ctx_stride: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.inner.feed_kv_rows_strided(visits, pos, ctx_stride, row_elems);
+        true
+    }
+    fn feed_kv_range(
+        &mut self,
+        src_row: usize,
+        dst_row: usize,
+        rows: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.inner.feed_kv_range(src_row, dst_row, rows, row_elems);
+        true
+    }
+    fn queue_kv_slots(
+        &mut self,
+        k_name: &str,
+        v_name: &str,
+        jobs: &[(usize, usize, usize)],
+    ) -> bool {
+        self.inner.queue_kv_slots(k_name, v_name, jobs)
+    }
+    fn queue_kv_range(
+        &mut self,
+        src_row: usize,
+        dst_row: usize,
+        rows: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.inner.queue_kv_range(src_row, dst_row, rows, row_elems)
+    }
+    fn queue_handle_slice(
+        &mut self,
+        handle_name: &str,
+        out_idx: usize,
+        dst_elem: usize,
+        src_elem: usize,
+        elems: usize,
+    ) -> bool {
+        self.inner
+            .queue_handle_slice(handle_name, out_idx, dst_elem, src_elem, elems)
+    }
+    fn flush_copies(&mut self) -> bool {
+        self.inner.flush_copies()
+    }
+    fn feed_handle_slice(
+        &mut self,
+        handle_name: &str,
+        out_idx: usize,
+        dst_elem: usize,
+        src_elem: usize,
+        elems: usize,
+    ) -> bool {
+        self.inner
+            .feed_handle_slice(handle_name, out_idx, dst_elem, src_elem, elems)
+    }
+    fn output_device_ptr(&self, out_idx: usize) -> Option<u64> {
+        self.inner.output_device_ptr(out_idx)
+    }
+    fn write_handle_slice_from_dev(
+        &mut self,
+        handle_name: &str,
+        dst_elem: usize,
+        src: u64,
+        elems: usize,
+    ) -> bool {
+        self.inner
+            .write_handle_slice_from_dev(handle_name, dst_elem, src, elems)
     }
     fn feed_kv_batch_major(
         &mut self,
@@ -378,5 +526,48 @@ impl ExecutableGraph for MetalExecutableWrapper {
             inner: self.inner.clone_for_cache(),
             io_manifest: self.io_manifest.clone(),
         })
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use crate::{Device, Session};
+    use rlx_ir::{op::BinaryOp, DType, Graph, Op, Shape};
+
+    #[test]
+    fn metal_copy_outputs_to_handles_from_roundtrip() {
+        if rlx_ir::env::skip_unless_device(
+            "metal",
+            cfg!(target_os = "macos"),
+            crate::is_available(Device::Metal),
+        ) {
+            return;
+        }
+        let mut ga = Graph::new("producer");
+        let x = ga.input("x", Shape::new(&[4], DType::F32));
+        let a_out = ga.add_node(Op::Binary(BinaryOp::Add), vec![x, x], Shape::new(&[4], DType::F32));
+        ga.set_outputs(vec![a_out]);
+
+        let mut gb = Graph::new("consumer");
+        let h = gb.input("h", Shape::new(&[6], DType::F32));
+        let y = gb.input("y", Shape::new(&[6], DType::F32));
+        let b_out = gb.add_node(Op::Binary(BinaryOp::Add), vec![h, y], Shape::new(&[6], DType::F32));
+        gb.set_outputs(vec![b_out]);
+
+        let mut prod = Session::new(Device::Metal).compile(ga);
+        let mut cons = Session::new(Device::Metal).compile(gb);
+        assert!(cons.prepare_resident_gpu_handle("h"));
+
+        prod.run_read_outputs(&[("x", &[1.0, 2.0, 3.0, 4.0])], Some(&[]));
+        assert!(cons.copy_outputs_to_handles_from(&prod, &[("h", 2, 0, 1, 3)]));
+        assert_eq!(
+            cons.read_gpu_handle("h"),
+            Some(vec![0.0, 0.0, 4.0, 6.0, 8.0, 0.0])
+        );
+
+        let out = cons
+            .run(&[("y", &[10.0, 20.0, 30.0, 40.0, 50.0, 60.0])])
+            .remove(0);
+        assert_eq!(out, vec![10.0, 20.0, 34.0, 46.0, 58.0, 60.0]);
     }
 }

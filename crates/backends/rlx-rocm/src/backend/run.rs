@@ -283,6 +283,7 @@ impl RocmExecutable {
         // index (= ord/3) for the hot/cold residency table. Matches rlx-cuda + CPU.
         let mut moe_gmm_ord = 0usize;
         let mut cached_moe_dedup: Option<(usize, usize, usize, usize, usize)> = None;
+        let mut cached_wmma_plan: Option<(usize, usize, usize, usize, usize)> = None;
         for (step_i, step) in self.schedule.iter().enumerate() {
             // A static weight pack (fused QKV / gate+up `Concat` over `Param`s)
             // is invariant across runs — materialise it once, then skip.
@@ -302,6 +303,23 @@ impl RocmExecutable {
                     | Step::Matmul { .. }
             ) {
                 cached_moe_dedup = None;
+            }
+            if let Some((idx_off, ..)) = cached_wmma_plan {
+                let keep_plan = match step {
+                    Step::DequantGroupedMatmulGguf { out_byte_off, .. }
+                    | Step::DequantGroupedSwiGluGguf { out_byte_off, .. }
+                    | Step::DequantMatmulGguf { out_byte_off, .. } => {
+                        *out_byte_off as usize != idx_off
+                    }
+                    Step::DequantMatmulGgufMulti { out_byte_offs, .. } => {
+                        out_byte_offs.iter().all(|&o| o as usize != idx_off)
+                    }
+                    Step::Qwen4SwiGlu2 { out_off, .. } => (*out_off as usize) * 4 != idx_off,
+                    _ => false,
+                };
+                if !keep_plan {
+                    cached_wmma_plan = None;
+                }
             }
             if self.static_once_done
                 && rlx_opt::memory::static_weight_pack_skip_enabled()
@@ -1806,17 +1824,106 @@ impl RocmExecutable {
                     v_prefix_off,
                     kv_prefix_len,
                 } => {
+                    let legacy_row = rlx_ir::env::flag("RLX_ROCM_LEGACY_ATTENTION_ROW");
+                    if !legacy_row
+                        && crate::gguf_gpu::supports_attention_wmma_prefill(*seq_q, *head_dim)
+                    {
+                        crate::gguf_gpu::run_attention_wmma_prefill(
+                            &self.ctx,
+                            stream,
+                            arena_ptr,
+                            *batch,
+                            *heads,
+                            *seq_q,
+                            *seq_k,
+                            *head_dim,
+                            *q_off,
+                            *k_off,
+                            *v_off,
+                            *out_off,
+                            *mask_off,
+                            *mask_kind,
+                            *scale_bits,
+                            *window,
+                            *seq_q_stride,
+                            *seq_k_stride,
+                            *mask_batch_stride,
+                            *mask_head_stride,
+                            *q_batch_stride,
+                            *q_head_stride,
+                            *q_seq_stride,
+                            *k_batch_stride,
+                            *k_head_stride,
+                            *k_seq_stride,
+                            *v_batch_stride,
+                            *v_head_stride,
+                            *v_seq_stride,
+                            *o_batch_stride,
+                            *o_head_stride,
+                            *o_seq_stride,
+                            *softcap_bits,
+                            *kv_group_size,
+                            *k_prefix_off,
+                            *v_prefix_off,
+                            *kv_prefix_len,
+                        );
+                        continue;
+                    }
+                    if !legacy_row
+                        && crate::gguf_gpu::supports_attention_gqa_decode(
+                            *batch,
+                            *heads,
+                            *seq_q,
+                            *seq_k,
+                            *head_dim,
+                            *kv_group_size,
+                        )
+                        && crate::gguf_gpu::run_attention_gqa_decode(
+                            &self.ctx,
+                            stream,
+                            arena_ptr,
+                            *batch,
+                            *heads,
+                            *seq_q,
+                            *seq_k,
+                            *head_dim,
+                            *q_off,
+                            *k_off,
+                            *v_off,
+                            *out_off,
+                            *mask_off,
+                            *mask_kind,
+                            *scale_bits,
+                            *window,
+                            *seq_q_stride,
+                            *seq_k_stride,
+                            *mask_batch_stride,
+                            *mask_head_stride,
+                            *q_batch_stride,
+                            *q_head_stride,
+                            *q_seq_stride,
+                            *k_batch_stride,
+                            *k_head_stride,
+                            *k_seq_stride,
+                            *v_batch_stride,
+                            *v_head_stride,
+                            *v_seq_stride,
+                            *o_batch_stride,
+                            *o_head_stride,
+                            *o_seq_stride,
+                            *softcap_bits,
+                            *kv_group_size,
+                            *k_prefix_off,
+                            *v_prefix_off,
+                            *kv_prefix_len,
+                        )
+                    {
+                        continue;
+                    }
                     let use_row = rlx_ir::attention_dispatch_use_row(
                         *head_dim,
                         "RLX_ROCM_FORCE_ATTENTION_ROW",
                     );
-                    // Split-KV decode (`attention_warp_split`, one block per
-                    // row, seq_k divided across its groups) when the row count
-                    // is too small to fill the device; replaces both the flash
-                    // kernel and `attention_warp` there. Shape rule shared with
-                    // rlx-cuda; `RLX_ROCM_ATTENTION_KV_SPLITS=<n>` pins the
-                    // group count (0 = off).
-                    let legacy_row = rlx_ir::env::flag("RLX_ROCM_LEGACY_ATTENTION_ROW");
                     let split_groups = if legacy_row {
                         0
                     } else {
@@ -3272,9 +3379,29 @@ impl RocmExecutable {
                         // twin of rlx-cuda's `RLX_CUDA_GGUF_HOST`, which ROCm lacked.
                         // Bisects "is the GPU dequant/gemm wrong?" from "are the
                         // packed weights even right in the arena?".
+                        let host_forced = rlx_ir::env::flag("RLX_ROCM_GGUF_HOST");
+                        let dense_wmma = !host_forced
+                            && crate::gguf_gpu::supports_gguf_dense_wmma(
+                                *scheme_id,
+                                *m as usize,
+                                *k as usize,
+                            );
+                        let verify_wmma = !host_forced
+                            && crate::gguf_gpu::supports_gguf_verify_wmma(
+                                *scheme_id,
+                                *m as usize,
+                                *k as usize,
+                            );
                         let use_gpu = self.dequant_scratch_off > 0
                             && self.blas.is_some()
-                            && !rlx_ir::env::flag("RLX_ROCM_GGUF_HOST");
+                            && !host_forced;
+                        let dense_f16_blas = use_gpu
+                            && crate::gguf_gpu::supports_gguf_dense_f16_blas(
+                                *scheme_id,
+                                *m as usize,
+                                *k as usize,
+                                *n as usize,
+                            );
                         let mut cap_status: i32 = 0;
                         let recording = unsafe {
                             (self.ctx.runtime.hip_stream_is_capturing)(stream, &mut cap_status)
@@ -3289,7 +3416,7 @@ impl RocmExecutable {
                              recording; check RLX_ROCM_KERNEL_LIBS."
                             );
                         }
-                        if recording && !use_gpu {
+                        if recording && !use_gpu && !dense_wmma && !verify_wmma {
                             panic!(
                                 "rlx-rocm: DequantMatmulGguf (scheme {scheme_id}, m {m}, n {n}, k {k}) \
                              cannot fall back to host while this stream is recording"
@@ -3298,23 +3425,20 @@ impl RocmExecutable {
                         if rlx_ir::env::flag("RLX_ROCM_GGUF_DIAG") {
                             eprintln!(
                                 "[rlx-rocm] DequantMatmulGguf m={m} k={k} n={n} scheme={scheme_id} \
-                             use_gpu={use_gpu} scratch_off={} blas={}",
+                             use_gpu={use_gpu} f16_blas={dense_f16_blas} wmma={dense_wmma} \
+                             scratch_off={} blas={}",
                                 self.dequant_scratch_off,
                                 self.blas.is_some()
                             );
                         }
                         // Fused m==1 GEMV first: reads the packed weight directly,
                         // so it skips the f32 dequant scratch entirely.
-                        if use_gpu
+                        if !host_forced
                         && crate::gguf_gpu::gguf_fused_gemv_m1_supported(
                             *scheme_id,
                             *m as usize,
                             *k as usize,
                         )
-                        // Default ON since the shared kernel is now HIP-clean
-                        // (see RLX_SHFL_ALL_LANES in dequant_matmul_gguf.cu).
-                        // 12.5 s -> 1.14 s per token on an MI100, bit-identical
-                        // output. Disable with RLX_ROCM_GGUF_FUSED_DISABLE=1.
                         && !rlx_ir::env::flag("RLX_ROCM_GGUF_FUSED_DISABLE")
                         {
                             crate::gguf_gpu::run_dequant_matmul_gguf_gemv_m1(
@@ -3329,7 +3453,20 @@ impl RocmExecutable {
                                 self.dequant_scratch_off,
                                 *out_byte_off as usize,
                             );
-                        } else if use_gpu
+                        } else if verify_wmma {
+                            crate::gguf_gpu::run_dequant_matmul_gguf_wmma(
+                                &self.ctx,
+                                stream,
+                                &self.arena.buffer,
+                                *m as usize,
+                                *k as usize,
+                                *n as usize,
+                                *scheme_id,
+                                *x_byte_off as usize,
+                                *w_byte_off as usize,
+                                *out_byte_off as usize,
+                            );
+                        } else if !host_forced
                             && crate::gguf_gpu::gguf_gemv_rows_supported(
                                 *scheme_id,
                                 *m as usize,
@@ -3337,7 +3474,7 @@ impl RocmExecutable {
                             )
                             && !rlx_ir::env::flag("RLX_ROCM_GGUF_FUSED_DISABLE")
                         {
-                            // A verify step's 2–4 rows: the GEMV, each row as at m = 1.
+                            // A verify step's 2–8 rows: the GEMV, each row as at m = 1.
                             crate::gguf_gpu::run_dequant_matmul_gguf_gemv_rows(
                                 &self.ctx,
                                 stream,
@@ -3349,6 +3486,35 @@ impl RocmExecutable {
                                 *x_byte_off as usize,
                                 *w_byte_off as usize,
                                 self.dequant_scratch_off,
+                                *out_byte_off as usize,
+                            );
+                        } else if dense_f16_blas {
+                            let blas = self.blas.as_ref().unwrap();
+                            crate::gguf_gpu::run_dequant_matmul_gguf_f16_blas(
+                                &self.ctx,
+                                stream,
+                                &self.arena.buffer,
+                                blas,
+                                *m as usize,
+                                *k as usize,
+                                *n as usize,
+                                *scheme_id,
+                                *x_byte_off as usize,
+                                *w_byte_off as usize,
+                                self.dequant_scratch_off,
+                                *out_byte_off as usize,
+                            );
+                        } else if dense_wmma {
+                            crate::gguf_gpu::run_dequant_matmul_gguf_wmma(
+                                &self.ctx,
+                                stream,
+                                &self.arena.buffer,
+                                *m as usize,
+                                *k as usize,
+                                *n as usize,
+                                *scheme_id,
+                                *x_byte_off as usize,
+                                *w_byte_off as usize,
                                 *out_byte_off as usize,
                             );
                         } else if use_gpu {
@@ -3437,7 +3603,7 @@ impl RocmExecutable {
                     k,
                     n,
                     num_experts,
-                    scheme_id: _,
+                    scheme_id,
                     x_byte_off,
                     w_gate_byte_off,
                     w_up_byte_off,
@@ -3448,15 +3614,20 @@ impl RocmExecutable {
                     idx_row_stride,
                     pad_off,
                 } => {
-                    let dedup_key = (
+                    let plan_key = (
                         *idx_byte_off as usize,
                         *m as usize,
                         *num_experts as usize,
                         *idx_width as usize,
                         *idx_row_stride as usize,
                     );
-                    let dedup_ok =
-                        crate::gguf_gpu::run_dequant_grouped_swiglu_gguf_strided_dedup_pad(
+                    if crate::gguf_gpu::supports_gguf_grouped_wmma(
+                        *scheme_id,
+                        *m as usize,
+                        *k as usize,
+                        *num_experts as usize,
+                    ) {
+                        let plan_ok = crate::gguf_gpu::run_dequant_grouped_swiglu_gguf_wmma_opt(
                             &self.ctx,
                             stream,
                             &self.arena.buffer,
@@ -3464,6 +3635,29 @@ impl RocmExecutable {
                             *k as usize,
                             *n as usize,
                             *num_experts as usize,
+                            *scheme_id,
+                            *x_byte_off as usize,
+                            *w_gate_byte_off as usize,
+                            *w_up_byte_off as usize,
+                            *idx_byte_off as usize,
+                            self.dequant_scratch_off,
+                            *out_byte_off as usize,
+                            *x_row_div as usize,
+                            *idx_width as usize,
+                            *idx_row_stride as usize,
+                            cached_wmma_plan == Some(plan_key),
+                        );
+                        cached_wmma_plan = plan_ok.then_some(plan_key);
+                    } else {
+                        let dedup_ok = crate::gguf_gpu::run_dequant_grouped_swiglu_gguf_scheme(
+                            &self.ctx,
+                            stream,
+                            &self.arena.buffer,
+                            *m as usize,
+                            *k as usize,
+                            *n as usize,
+                            *num_experts as usize,
+                            *scheme_id,
                             *x_byte_off as usize,
                             *w_gate_byte_off as usize,
                             *w_up_byte_off as usize,
@@ -3474,9 +3668,10 @@ impl RocmExecutable {
                             *idx_width as usize,
                             *idx_row_stride as usize,
                             *pad_off,
-                            cached_moe_dedup == Some(dedup_key),
+                            cached_moe_dedup == Some(plan_key),
                         );
-                    cached_moe_dedup = dedup_ok.then_some(dedup_key);
+                        cached_moe_dedup = dedup_ok.then_some(plan_key);
+                    }
                 }
                 Step::DequantGroupedSwiGluRideQ8Gguf {
                     m,
@@ -3617,9 +3812,11 @@ impl RocmExecutable {
                     cached_moe_dedup = dedup_ok.then_some(dedup_key);
                 }
                 Step::DequantGroupedMoeCombineGguf {
+                    k,
                     n,
                     num_experts,
                     top_k,
+                    scheme_id,
                     x_byte_off,
                     w_byte_off,
                     idx_byte_off,
@@ -3630,13 +3827,15 @@ impl RocmExecutable {
                     sgate_off,
                     out_off,
                 } => {
-                    crate::gguf_gpu::run_dequant_grouped_moe_combine_gguf(
+                    crate::gguf_gpu::run_dequant_grouped_moe_combine_gguf_s(
                         &self.ctx,
                         stream,
                         &self.arena.buffer,
+                        *k as usize,
                         *n as usize,
                         *num_experts as usize,
                         *top_k as usize,
+                        *scheme_id,
                         *x_byte_off as usize,
                         *w_byte_off as usize,
                         *idx_byte_off as usize,
@@ -3753,7 +3952,15 @@ impl RocmExecutable {
                         );
                     }
                     if !served {
-                        let use_routed = !rlx_ir::env::flag("RLX_ROCM_GGUF_HOST")
+                        let host_forced = rlx_ir::env::flag("RLX_ROCM_GGUF_HOST");
+                        let use_grouped_wmma = !host_forced
+                            && crate::gguf_gpu::supports_gguf_grouped_wmma(
+                                *scheme_id,
+                                *m as usize,
+                                *k as usize,
+                                *num_experts as usize,
+                            );
+                        let use_routed = !host_forced
                             && !crate::gguf_gpu::gguf_routed_env_disabled()
                             && crate::gguf_gpu::gguf_routed_gemv_supported(
                                 *scheme_id,
@@ -3762,8 +3969,36 @@ impl RocmExecutable {
                             );
                         let use_gpu = self.dequant_scratch_off > 0
                             && self.blas.is_some()
-                            && !rlx_ir::env::flag("RLX_ROCM_GGUF_HOST");
-                        if use_gpu
+                            && !host_forced;
+                        if use_grouped_wmma {
+                            let plan_key = (
+                                *idx_byte_off as usize,
+                                *m as usize,
+                                *num_experts as usize,
+                                *idx_width as usize,
+                                *idx_row_stride as usize,
+                            );
+                            let plan_ok = crate::gguf_gpu::run_dequant_grouped_matmul_gguf_wmma_opt(
+                                &self.ctx,
+                                stream,
+                                &self.arena.buffer,
+                                *m as usize,
+                                *k as usize,
+                                *n as usize,
+                                *num_experts as usize,
+                                *scheme_id,
+                                *x_byte_off as usize,
+                                *w_byte_off as usize,
+                                *idx_byte_off as usize,
+                                self.dequant_scratch_off,
+                                *out_byte_off as usize,
+                                *x_row_div as usize,
+                                *idx_width as usize,
+                                *idx_row_stride as usize,
+                                cached_wmma_plan == Some(plan_key),
+                            );
+                            cached_wmma_plan = plan_ok.then_some(plan_key);
+                        } else if use_gpu
                             && crate::gguf_gpu::nvfp4_fused_supported(
                                 *scheme_id,
                                 *m as usize,
@@ -4295,6 +4530,32 @@ impl RocmExecutable {
                     save_checkpoints,
                     v_row_stride,
                 } if super::step::gdn_on_device(*use_carry, *state_size) => {
+                    if crate::gguf_gpu::supports_gdn_chunk32_wmma(
+                        *batch as usize,
+                        *seq as usize,
+                        *heads as usize,
+                        *state_size as usize,
+                        *gate_per_channel,
+                        *save_checkpoints,
+                    ) && crate::gguf_gpu::run_gdn_chunk32_wmma(
+                        &self.ctx,
+                        stream,
+                        arena_ptr,
+                        *q_byte_off as usize,
+                        *k_byte_off as usize,
+                        *v_byte_off as usize,
+                        *g_byte_off as usize,
+                        *beta_byte_off as usize,
+                        *state_byte_off as usize,
+                        *dst_byte_off as usize,
+                        *batch as usize,
+                        *seq as usize,
+                        *heads as usize,
+                        true,
+                        *v_row_stride as usize,
+                    ) {
+                        // Chunk-32 WY-parallel WMMA forward completed on GPU.
+                    } else {
                     // On the GPU, with the state carried in the arena (a decode
                     // step's recurrent state). The host path below downloaded
                     // the operands, ran the recurrence on the CPU and uploaded
@@ -4375,6 +4636,7 @@ impl RocmExecutable {
                                 &gate_pc_u
                             ]
                         );
+                    }
                     }
                 }
                 Step::GatedDeltaNet {
@@ -9514,11 +9776,13 @@ impl RocmExecutable {
                 ..
             } => format!("DequantGroupedRideQ8:{m}x{k}x{n}:e{num_experts}"),
             Step::DequantGroupedMoeCombineGguf {
+                k,
                 n,
                 num_experts,
                 top_k,
+                scheme_id,
                 ..
-            } => format!("DequantGroupedMoeCombine:{top_k}x512x{n}:e{num_experts}:s0"),
+            } => format!("DequantGroupedMoeCombine:{top_k}x{k}x{n}:e{num_experts}:s{scheme_id}"),
             Step::DequantGroupedMatmulGguf {
                 m,
                 k,

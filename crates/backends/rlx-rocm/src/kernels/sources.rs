@@ -6,8 +6,18 @@
 
 pub use rlx_gpu_kernels::*;
 
+pub use rlx_gpu_kernels::rocm::DEQUANT_GROUPED_WMMA_GGUF_HIP;
+pub use rlx_gpu_kernels::rocm::GATED_DELTA_NET_CHUNK32_WMMA_HIP;
 pub use rlx_gpu_kernels::rocm::GEMV_SPLITK_CU;
 pub use rlx_gpu_kernels::rocm::MATMUL_MFMA_CU;
+
+/// Wave 43 RDNA3/4 Wave32 WMMA FlashAttention-2 Prefill + GQA-Shared Split-KV Decode.
+pub const ATTENTION_WMMA_ROCM_HIP: &str =
+    include_str!("../../../rlx-gpu-kernels/kernels/rocm/attention_wmma_rocm.hip");
+
+/// Wave 43 RDNA3/4 SOTA GGUF Decode & Verify GEMV/MoE kernels.
+pub const DEQUANT_DECODE_ROCM_HIP: &str =
+    include_str!("../../../rlx-gpu-kernels/kernels/rocm/dequant_decode_rocm.hip");
 
 /// HIP entry points compiled from shared sources (+ `matmul_mfma`).
 /// Includes the on-device complex-simulation kernels `complex_cast` +
