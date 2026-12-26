@@ -12032,7 +12032,7 @@ kernel void mlx_affine4_g64_mv_f32_sg(
     }
 }
 
-// Dense 2 <= m <= 4: Shuffle-Row NR0=4, NSG=2 (8 cols/TG, 64 threads/TG), 4 groups/iter = 128B loads.
+// Dense 2 <= m <= 4: 32-K-lane coalesced NR0=2, NSG=4 (8 cols/TG, 128 thr/TG, 0 SMEM, 0 shuffle).
 kernel void mlx_affine4_g64_mm_f32_sg_tm4(
     device const float* x      [[buffer(0)]],
     device const uchar* wq     [[buffer(1)]],
@@ -12047,74 +12047,58 @@ kernel void mlx_affine4_g64_mm_f32_sg_tm4(
     ushort slid                [[thread_index_in_simdgroup]]
 ) {
     if (m == 0u || n == 0u || k == 0u) return;
-    const uint col0 = (tgid.x * 2u + (uint)sgid) * 4u;
+    const uint col0 = (tgid.x * 4u + (uint)sgid) * 2u;
     if (col0 >= n) return;
-    const uint lid_m = (uint)slid & 3u;
-    const uint lid_k = (uint)slid >> 2u;
-    const uint base  = lid_k << 2u;
-    const uint my_m  = min(lid_m, m - 1u);
-    const uint g_sub = lid_k >> 1u;
-    const uint half_g = lid_k & 1u;
+    const bool has1 = (col0 + 1u) < n;
+    const uint col1 = has1 ? (col0 + 1u) : col0;
     const uint n_groups = k / 64u;
     const ulong row_bytes = (ulong)n_groups * 32ul;
-    const uint byte_in_g = half_g * 16u + lid_m * 4u;
-    device const float* x_row = x + (ulong)my_m * k;
-    device const uchar* w0 = wq + (ulong)col0 * row_bytes + byte_in_g;
-    device const uchar* w1 = wq + (ulong)min(col0 + 1u, n - 1u) * row_bytes + byte_in_g;
-    device const uchar* w2 = wq + (ulong)min(col0 + 2u, n - 1u) * row_bytes + byte_in_g;
-    device const uchar* w3 = wq + (ulong)min(col0 + 3u, n - 1u) * row_bytes + byte_in_g;
-    const uint col_h = min(col0 + lid_m, n - 1u);
-    device const float* sch = scales + (ulong)col_h * n_groups;
-    device const float* bih = biases + (ulong)col_h * n_groups;
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    const uint g_sub = (uint)slid >> 3u;
+    const uint l8 = (uint)slid & 7u;
+    device const uchar* w0 = wq + (ulong)col0 * row_bytes + (ulong)l8 * 4ul;
+    device const uchar* w1 = wq + (ulong)col1 * row_bytes + (ulong)l8 * 4ul;
+    device const float* sc0_p = scales + (ulong)col0 * n_groups;
+    device const float* bi0_p = biases + (ulong)col0 * n_groups;
+    device const float* sc1_p = scales + (ulong)col1 * n_groups;
+    device const float* bi1_p = biases + (ulong)col1 * n_groups;
+    const ulong ks = (ulong)k;
+    float a0_0 = 0.0f, a0_1 = 0.0f, a0_2 = 0.0f, a0_3 = 0.0f;
+    float a1_0 = 0.0f, a1_1 = 0.0f, a1_2 = 0.0f, a1_3 = 0.0f;
     for (uint g = g_sub; g < n_groups; g += 4u) {
         const ulong goff = (ulong)g * 32ul;
-        const uint q0 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w0 + goff)));
-        const uint q1 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w1 + goff)));
-        const uint q2 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w2 + goff)));
-        const uint q3 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w3 + goff)));
-        const float my_sc = sch[g];
-        const float my_bi = bih[g];
-        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f, sx = 0.0f;
-        device const float* xb = x_row + (ulong)g * 64ul + (ulong)half_g * 32ul;
-        #pragma unroll
-        for (uint t = 0u; t < 4u; ++t) {
-            const float4 x0 = *(device const float4*)(xb + t * 8u);
-            const float4 x1 = *(device const float4*)(xb + t * 8u + 4u);
-            sx += ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w));
-            const ushort lane = ushort(base | t);
-            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q0, lane));
-              p0 += dot(float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u)), x0)
-                  + dot(float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u)), x1); }
-            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q1, lane));
-              p1 += dot(float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u)), x0)
-                  + dot(float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u)), x1); }
-            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q2, lane));
-              p2 += dot(float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u)), x0)
-                  + dot(float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u)), x1); }
-            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q3, lane));
-              p3 += dot(float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u)), x0)
-                  + dot(float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u)), x1); }
-        }
-        a0 += simd_shuffle(my_sc, ushort(base | 0u)) * p0 + simd_shuffle(my_bi, ushort(base | 0u)) * sx;
-        a1 += simd_shuffle(my_sc, ushort(base | 1u)) * p1 + simd_shuffle(my_bi, ushort(base | 1u)) * sx;
-        a2 += simd_shuffle(my_sc, ushort(base | 2u)) * p2 + simd_shuffle(my_bi, ushort(base | 2u)) * sx;
-        a3 += simd_shuffle(my_sc, ushort(base | 3u)) * p3 + simd_shuffle(my_bi, ushort(base | 3u)) * sx;
+        const uchar4 qb0 = uchar4(*(device const packed_uchar4*)(w0 + goff));
+        const float sc0 = sc0_p[g], bi0 = bi0_p[g];
+        const float4 u0a = float4(float(qb0.x & 0x0Fu), float(qb0.x >> 4u), float(qb0.y & 0x0Fu), float(qb0.y >> 4u)) * sc0 + bi0;
+        const float4 u0b = float4(float(qb0.z & 0x0Fu), float(qb0.z >> 4u), float(qb0.w & 0x0Fu), float(qb0.w >> 4u)) * sc0 + bi0;
+        const uchar4 qb1 = uchar4(*(device const packed_uchar4*)(w1 + goff));
+        const float sc1 = sc1_p[g], bi1 = bi1_p[g];
+        const float4 u1a = float4(float(qb1.x & 0x0Fu), float(qb1.x >> 4u), float(qb1.y & 0x0Fu), float(qb1.y >> 4u)) * sc1 + bi1;
+        const float4 u1b = float4(float(qb1.z & 0x0Fu), float(qb1.z >> 4u), float(qb1.w & 0x0Fu), float(qb1.w >> 4u)) * sc1 + bi1;
+        device const float* xb = x + (ulong)g * 64ul + (ulong)l8 * 8ul;
+        { const float4 x0 = *(device const float4*)(xb), x1 = *(device const float4*)(xb + 4u);
+          a0_0 += dot(u0a, x0) + dot(u0b, x1);
+          a1_0 += dot(u1a, x0) + dot(u1b, x1); }
+        if (m > 1u) { const float4 x0 = *(device const float4*)(xb + ks), x1 = *(device const float4*)(xb + ks + 4u);
+          a0_1 += dot(u0a, x0) + dot(u0b, x1);
+          a1_1 += dot(u1a, x0) + dot(u1b, x1); }
+        if (m > 2u) { const float4 x0 = *(device const float4*)(xb + 2ul * ks), x1 = *(device const float4*)(xb + 2ul * ks + 4u);
+          a0_2 += dot(u0a, x0) + dot(u0b, x1);
+          a1_2 += dot(u1a, x0) + dot(u1b, x1); }
+        if (m > 3u) { const float4 x0 = *(device const float4*)(xb + 3ul * ks), x1 = *(device const float4*)(xb + 3ul * ks + 4u);
+          a0_3 += dot(u0a, x0) + dot(u0b, x1);
+          a1_3 += dot(u1a, x0) + dot(u1b, x1); }
     }
-    a0 += simd_shuffle_xor(a0, ushort(4u)); a0 += simd_shuffle_xor(a0, ushort(8u)); a0 += simd_shuffle_xor(a0, ushort(16u));
-    a1 += simd_shuffle_xor(a1, ushort(4u)); a1 += simd_shuffle_xor(a1, ushort(8u)); a1 += simd_shuffle_xor(a1, ushort(16u));
-    a2 += simd_shuffle_xor(a2, ushort(4u)); a2 += simd_shuffle_xor(a2, ushort(8u)); a2 += simd_shuffle_xor(a2, ushort(16u));
-    a3 += simd_shuffle_xor(a3, ushort(4u)); a3 += simd_shuffle_xor(a3, ushort(8u)); a3 += simd_shuffle_xor(a3, ushort(16u));
-    if (lid_k == 0u && lid_m < m) {
-        device float* drow = out + (ulong)lid_m * n;
-        drow[col0] = a0;
-        if (col0 + 1u < n) drow[col0 + 1u] = a1;
-        if (col0 + 2u < n) drow[col0 + 2u] = a2;
-        if (col0 + 3u < n) drow[col0 + 3u] = a3;
-    }
+    { const float t0 = simd_sum(a0_0), t1 = simd_sum(a1_0);
+      if (slid == 0u) { out[col0] = t0; if (has1) out[col1] = t1; } }
+    if (m > 1u) { const float t0 = simd_sum(a0_1), t1 = simd_sum(a1_1);
+      if (slid == 0u) { out[(ulong)n + col0] = t0; if (has1) out[(ulong)n + col1] = t1; } }
+    if (m > 2u) { const float t0 = simd_sum(a0_2), t1 = simd_sum(a1_2);
+      if (slid == 0u) { out[2ul * (ulong)n + col0] = t0; if (has1) out[2ul * (ulong)n + col1] = t1; } }
+    if (m > 3u) { const float t0 = simd_sum(a0_3), t1 = simd_sum(a1_3);
+      if (slid == 0u) { out[3ul * (ulong)n + col0] = t0; if (has1) out[3ul * (ulong)n + col1] = t1; } }
 }
 
-// Dense m >= 5 (tiled by 8 rows along tgid.y): Shuffle-Row NR0=4, NSG=2 (8 cols/TG, 64 threads/TG).
+// Dense m >= 5 (tiled by 8 rows along tgid.y): 32-K-lane coalesced NR0=1, NSG=4 (4 cols/TG, 128 thr/TG, 0 SMEM, 0 shuffle).
 kernel void mlx_affine4_g64_mm_f32_sg_tm8(
     device const float* x      [[buffer(0)]],
     device const uchar* wq     [[buffer(1)]],
@@ -12129,70 +12113,53 @@ kernel void mlx_affine4_g64_mm_f32_sg_tm8(
     ushort slid                [[thread_index_in_simdgroup]]
 ) {
     if (m == 0u || n == 0u || k == 0u) return;
-    const uint col0 = (tgid.x * 2u + (uint)sgid) * 4u;
+    const uint col0 = tgid.x * 4u + (uint)sgid;
     const uint row0 = tgid.y * 8u;
     if (col0 >= n || row0 >= m) return;
-    const uint lid_m = (uint)slid & 7u;
-    const uint lid_k = (uint)slid >> 3u;
-    const uint base  = lid_k << 3u;
-    const uint my_row = min(row0 + lid_m, m - 1u);
+    const uint r_cnt = min(8u, m - row0);
     const uint n_groups = k / 64u;
     const ulong row_bytes = (ulong)n_groups * 32ul;
-    const uint byte_in_g = lid_m * 4u;
-    device const float* x_row = x + (ulong)my_row * k;
-    device const uchar* w0 = wq + (ulong)col0 * row_bytes + byte_in_g;
-    device const uchar* w1 = wq + (ulong)min(col0 + 1u, n - 1u) * row_bytes + byte_in_g;
-    device const uchar* w2 = wq + (ulong)min(col0 + 2u, n - 1u) * row_bytes + byte_in_g;
-    device const uchar* w3 = wq + (ulong)min(col0 + 3u, n - 1u) * row_bytes + byte_in_g;
-    const uint col_h = min(col0 + (lid_m & 3u), n - 1u);
-    device const float* sch = scales + (ulong)col_h * n_groups;
-    device const float* bih = biases + (ulong)col_h * n_groups;
+    const uint g_sub = (uint)slid >> 3u;
+    const uint l8 = (uint)slid & 7u;
+    device const uchar* w0 = wq + (ulong)col0 * row_bytes + (ulong)l8 * 4ul;
+    device const float* sc0_p = scales + (ulong)col0 * n_groups;
+    device const float* bi0_p = biases + (ulong)col0 * n_groups;
+    device const float* x_base = x + (ulong)row0 * k + (ulong)l8 * 8ul;
+    const ulong ks = (ulong)k;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (uint g = lid_k; g < n_groups; g += 4u) {
-        const ulong goff = (ulong)g * 32ul;
-        const uint q0 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w0 + goff)));
-        const uint q1 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w1 + goff)));
-        const uint q2 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w2 + goff)));
-        const uint q3 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w3 + goff)));
-        const float my_sc = sch[g];
-        const float my_bi = bih[g];
-        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f, sx = 0.0f;
-        device const float* xb = x_row + (ulong)g * 64ul;
-        #pragma unroll
-        for (uint t = 0u; t < 8u; ++t) {
-            const float4 x0 = *(device const float4*)(xb + t * 8u);
-            const float4 x1 = *(device const float4*)(xb + t * 8u + 4u);
-            sx += ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w));
-            const ushort lane = ushort(base | t);
-            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q0, lane));
-              p0 += dot(float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u)), x0)
-                  + dot(float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u)), x1); }
-            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q1, lane));
-              p1 += dot(float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u)), x0)
-                  + dot(float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u)), x1); }
-            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q2, lane));
-              p2 += dot(float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u)), x0)
-                  + dot(float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u)), x1); }
-            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q3, lane));
-              p3 += dot(float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u)), x0)
-                  + dot(float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u)), x1); }
-        }
-        a0 += simd_shuffle(my_sc, ushort(base | 0u)) * p0 + simd_shuffle(my_bi, ushort(base | 0u)) * sx;
-        a1 += simd_shuffle(my_sc, ushort(base | 1u)) * p1 + simd_shuffle(my_bi, ushort(base | 1u)) * sx;
-        a2 += simd_shuffle(my_sc, ushort(base | 2u)) * p2 + simd_shuffle(my_bi, ushort(base | 2u)) * sx;
-        a3 += simd_shuffle(my_sc, ushort(base | 3u)) * p3 + simd_shuffle(my_bi, ushort(base | 3u)) * sx;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (uint g = g_sub; g < n_groups; g += 4u) {
+        const uchar4 qb0 = uchar4(*(device const packed_uchar4*)(w0 + (ulong)g * 32ul));
+        const float sc0 = sc0_p[g], bi0 = bi0_p[g];
+        const float4 u0a = float4(float(qb0.x & 0x0Fu), float(qb0.x >> 4u), float(qb0.y & 0x0Fu), float(qb0.y >> 4u)) * sc0 + bi0;
+        const float4 u0b = float4(float(qb0.z & 0x0Fu), float(qb0.z >> 4u), float(qb0.w & 0x0Fu), float(qb0.w >> 4u)) * sc0 + bi0;
+        device const float* xb = x_base + (ulong)g * 64ul;
+        { const float4 x0 = *(device const float4*)(xb), x1 = *(device const float4*)(xb + 4u);
+          a0 += dot(u0a, x0) + dot(u0b, x1); }
+        if (r_cnt > 1u) { const float4 x0 = *(device const float4*)(xb + ks), x1 = *(device const float4*)(xb + ks + 4u);
+          a1 += dot(u0a, x0) + dot(u0b, x1); }
+        if (r_cnt > 2u) { const float4 x0 = *(device const float4*)(xb + 2ul * ks), x1 = *(device const float4*)(xb + 2ul * ks + 4u);
+          a2 += dot(u0a, x0) + dot(u0b, x1); }
+        if (r_cnt > 3u) { const float4 x0 = *(device const float4*)(xb + 3ul * ks), x1 = *(device const float4*)(xb + 3ul * ks + 4u);
+          a3 += dot(u0a, x0) + dot(u0b, x1); }
+        if (r_cnt > 4u) { const float4 x0 = *(device const float4*)(xb + 4ul * ks), x1 = *(device const float4*)(xb + 4ul * ks + 4u);
+          a4 += dot(u0a, x0) + dot(u0b, x1); }
+        if (r_cnt > 5u) { const float4 x0 = *(device const float4*)(xb + 5ul * ks), x1 = *(device const float4*)(xb + 5ul * ks + 4u);
+          a5 += dot(u0a, x0) + dot(u0b, x1); }
+        if (r_cnt > 6u) { const float4 x0 = *(device const float4*)(xb + 6ul * ks), x1 = *(device const float4*)(xb + 6ul * ks + 4u);
+          a6 += dot(u0a, x0) + dot(u0b, x1); }
+        if (r_cnt > 7u) { const float4 x0 = *(device const float4*)(xb + 7ul * ks), x1 = *(device const float4*)(xb + 7ul * ks + 4u);
+          a7 += dot(u0a, x0) + dot(u0b, x1); }
     }
-    a0 += simd_shuffle_xor(a0, ushort(8u)); a0 += simd_shuffle_xor(a0, ushort(16u));
-    a1 += simd_shuffle_xor(a1, ushort(8u)); a1 += simd_shuffle_xor(a1, ushort(16u));
-    a2 += simd_shuffle_xor(a2, ushort(8u)); a2 += simd_shuffle_xor(a2, ushort(16u));
-    a3 += simd_shuffle_xor(a3, ushort(8u)); a3 += simd_shuffle_xor(a3, ushort(16u));
-    if (lid_k == 0u && (row0 + lid_m) < m) {
-        device float* drow = out + (ulong)(row0 + lid_m) * n;
-        drow[col0] = a0;
-        if (col0 + 1u < n) drow[col0 + 1u] = a1;
-        if (col0 + 2u < n) drow[col0 + 2u] = a2;
-        if (col0 + 3u < n) drow[col0 + 3u] = a3;
-    }
+    device float* dbase = out + (ulong)row0 * n;
+    { const float t0 = simd_sum(a0); if (slid == 0u) dbase[col0] = t0; }
+    if (r_cnt > 1u) { const float t1 = simd_sum(a1); if (slid == 0u) dbase[(ulong)n + col0] = t1; }
+    if (r_cnt > 2u) { const float t2 = simd_sum(a2); if (slid == 0u) dbase[2ul * (ulong)n + col0] = t2; }
+    if (r_cnt > 3u) { const float t3 = simd_sum(a3); if (slid == 0u) dbase[3ul * (ulong)n + col0] = t3; }
+    if (r_cnt > 4u) { const float t4 = simd_sum(a4); if (slid == 0u) dbase[4ul * (ulong)n + col0] = t4; }
+    if (r_cnt > 5u) { const float t5 = simd_sum(a5); if (slid == 0u) dbase[5ul * (ulong)n + col0] = t5; }
+    if (r_cnt > 6u) { const float t6 = simd_sum(a6); if (slid == 0u) dbase[6ul * (ulong)n + col0] = t6; }
+    if (r_cnt > 7u) { const float t7 = simd_sum(a7); if (slid == 0u) dbase[7ul * (ulong)n + col0] = t7; }
 }
 
 // Grouped MoE MlxAffine4_g64 (any m >= 1): grid = (ceil(n/8), m, 1), 128 thr/TG, 64-bit expert slab offsets.

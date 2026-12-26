@@ -4094,12 +4094,16 @@ pub(crate) fn encode_mlx_affine4_g64_dense(
     enc.set_bytes(6, sz, &k as *const u32 as *const _);
     enc.set_bytes(7, sz, &n as *const u32 as *const _);
     let grid = crate::mtl::MTLSize {
-        width: (n as u64).div_ceil(8),
+        width: if m <= 4 {
+            (n as u64).div_ceil(8)
+        } else {
+            (n as u64).div_ceil(4)
+        },
         height: if m <= 4 { 1 } else { m.div_ceil(8) as u64 },
         depth: 1,
     };
     let tg = crate::mtl::MTLSize {
-        width: 64,
+        width: 128,
         height: 1,
         depth: 1,
     };
@@ -7043,19 +7047,18 @@ pub(crate) fn encode_direct_f32_sg_mm_wb(
         enc.set_bytes(6, 4, &n_u as *const u32 as *const _);
         enc.set_buffer(7, Some(w_buffer), 0);
         enc.set_bytes(8, 4, &sk as *const u32 as *const _);
-        let tg_w = if m_dim == 1 && !matches!(scheme, Q::GgufQ8_0) {
-            128
-        } else {
-            64
-        };
         enc.dispatch_thread_groups(
             crate::mtl::MTLSize {
-                width: (n_dim as u64).div_ceil(8),
+                width: if m_dim <= 4 {
+                    (n_dim as u64).div_ceil(8)
+                } else {
+                    (n_dim as u64).div_ceil(4)
+                },
                 height: sk as u64,
                 depth: 1,
             },
             crate::mtl::MTLSize {
-                width: tg_w,
+                width: 128,
                 height: 1,
                 depth: 1,
             },
@@ -7107,12 +7110,16 @@ pub(crate) fn encode_direct_f32_sg_mm_wb(
     enc.set_buffer(7, Some(w_buffer), 0);
     enc.dispatch_thread_groups(
         crate::mtl::MTLSize {
-            width: (n_dim as u64).div_ceil(8),
+            width: if m_dim <= 4 {
+                (n_dim as u64).div_ceil(8)
+            } else {
+                (n_dim as u64).div_ceil(4)
+            },
             height: 1,
             depth: 1,
         },
         crate::mtl::MTLSize {
-            width: 64,
+            width: 128,
             height: 1,
             depth: 1,
         },
@@ -7162,7 +7169,11 @@ pub(crate) fn encode_q8_0_mm_gate_up_swiglu_m8_wb(
     enc.set_buffer(2, Some(w_buffer), 0);
     enc.dispatch_thread_groups(
         crate::mtl::MTLSize {
-            width: (n_dim as u64).div_ceil(8),
+            width: if use_direct {
+                (n_dim as u64).div_ceil(4)
+            } else {
+                (n_dim as u64).div_ceil(8)
+            },
             height: 1,
             depth: 1,
         },

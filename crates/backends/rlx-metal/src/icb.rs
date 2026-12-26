@@ -3258,14 +3258,31 @@ pub fn kquant_sk_count(m: u32, k: u32, n: u32, scheme: rlx_ir::quant::QuantSchem
                 return 1;
             }
             let nb = k / 256;
-            let max_n = if m == 1 { 512 } else { 2048 };
-            let min_nb = 4;
-            if nb < min_nb || n > max_n {
+            if nb < 4 {
                 return 1;
             }
-            let n_grps = n.div_ceil(8);
+            if m == 1 {
+                // Live M2U ceiling: Q5_K wins +30% with SK at n=512; Q4_K/Q6_K/IQ4_XS
+                // beat SK at n=512 via single-launch *_mv_f32_sg (save SK for n<=256).
+                let max_n = if matches!(scheme, Q::GgufQ5K) { 512 } else { 256 };
+                if n > max_n {
+                    return 1;
+                }
+                let n_grps = n.div_ceil(8);
+                let max_scr = 524_288u32 / n.max(1);
+                return 256u32.div_ceil(n_grps).min(nb).min(max_scr).clamp(1, 8);
+            }
+            let (cols_per_tg, max_n, target_tgs, max_sk) = if m <= 4 {
+                (8u32, 1024u32, 128u32, 4u32)
+            } else {
+                (4u32, 512u32, 256u32, 2u32)
+            };
+            if n > max_n {
+                return 1;
+            }
+            let n_grps = n.div_ceil(cols_per_tg);
             let max_scr = 524_288u32 / (m * n).max(1);
-            256u32.div_ceil(n_grps).min(nb).min(max_scr).clamp(1, 8)
+            target_tgs.div_ceil(n_grps).min(nb).min(max_scr).clamp(1, max_sk)
         }
         Q::GgufQ8_0 => {
             if m == 1
@@ -3276,13 +3293,21 @@ pub fn kquant_sk_count(m: u32, k: u32, n: u32, scheme: rlx_ir::quant::QuantSchem
             {
                 return 1;
             }
-            let nb4 = k / 128;
-            if nb4 < 4 || n > 1024 {
+            let nb8 = k / 256;
+            if nb8 < 4 {
                 return 1;
             }
-            let n_grps = n.div_ceil(8);
+            let (cols_per_tg, max_n, target_tgs, max_sk) = if m <= 4 {
+                (8u32, 1024u32, 128u32, 4u32)
+            } else {
+                (4u32, 512u32, 256u32, 2u32)
+            };
+            if n > max_n {
+                return 1;
+            }
+            let n_grps = n.div_ceil(cols_per_tg);
             let max_scr = 524_288u32 / (m * n).max(1);
-            256u32.div_ceil(n_grps).min(nb4).min(max_scr).clamp(1, 8)
+            target_tgs.div_ceil(n_grps).min(nb8).min(max_scr).clamp(1, max_sk)
         }
         _ => 1,
     }
@@ -4580,7 +4605,11 @@ fn encode_thunk_into_icb(
             cmd.set_kernel_buffer(2, Some(&**w_buf), 0);
             cmd.concurrent_dispatch_threadgroups(
                 MTLSize {
-                    width: (*n as u64).div_ceil(8),
+                    width: if use_direct {
+                        (*n as u64).div_ceil(4)
+                    } else {
+                        (*n as u64).div_ceil(8)
+                    },
                     height: 1,
                     depth: 1,
                 },
@@ -5181,12 +5210,16 @@ fn encode_thunk_into_icb(
                         cmd.set_kernel_buffer(8, Some(&**constants_buf), cb_at(36));
                         cmd.concurrent_dispatch_threadgroups(
                             MTLSize {
-                                width: (*n as u64).div_ceil(8),
+                                width: if *m <= 4 {
+                                    (*n as u64).div_ceil(8)
+                                } else {
+                                    (*n as u64).div_ceil(4)
+                                },
                                 height: sk as u64,
                                 depth: 1,
                             },
                             MTLSize {
-                                width: 64,
+                                width: 128,
                                 height: 1,
                                 depth: 1,
                             },
@@ -5239,12 +5272,16 @@ fn encode_thunk_into_icb(
                     cmd.set_kernel_buffer(7, Some(&**w_buf), 0);
                     cmd.concurrent_dispatch_threadgroups(
                         MTLSize {
-                            width: (*n as u64).div_ceil(8),
+                            width: if *m <= 4 {
+                                (*n as u64).div_ceil(8)
+                            } else {
+                                (*n as u64).div_ceil(4)
+                            },
                             height: 1,
                             depth: 1,
                         },
                         MTLSize {
-                            width: 64,
+                            width: 128,
                             height: 1,
                             depth: 1,
                         },

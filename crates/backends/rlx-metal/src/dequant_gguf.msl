@@ -11928,10 +11928,7 @@ inline float iq4_xs_dequant_lane_const(
     return iq4_xs_dequant_from_raw(hdr, q4, ib, wl, wh);
 }
 
-// Fused MoE grouped IQ4_XS gate + up + SwiGLU (m <= 64, 4 simdgroups x 1 col = 4 cols/TG).
-// Zero local C arrays (no rmap[8] / sumg[8] / sumu[8]) so register count stays minimal across
-// all tiles — especially len==1/2 singletons (~75% of active experts at m=8) — with reads-first
-// dual-stream (gate + up) loads.
+// Fused MoE grouped IQ4_XS gate + up + SwiGLU (m <= 64, 4 simdgroups x 1 col = 4 cols/TG, zero TGP/barrier via constant LUT + register rmap).
 kernel void iq4_xs_mm_grouped_gate_up_swiglu_m8_sg(
     device float* arena              [[buffer(0)]],
     constant Iq4XsGateUpArgs& args   [[buffer(1)]],
@@ -11956,7 +11953,10 @@ kernel void iq4_xs_mm_grouped_gate_up_swiglu_m8_sg(
     const uint col_base = tgid.x * 4u + (uint)sgid;
     if (col_base >= args.n_dim || len == 0u) return;
 
-    device const uint* rmap = route + args.sorted_at + start;
+    uint rmap[8];
+    for (uint rr = 0u; rr < len; ++rr) {
+        rmap[rr] = route[args.sorted_at + start + rr];
+    }
 
     device float* dst = (device float*)((device char*)arena + args.dst_off);
     if (expert >= args.num_experts) {
@@ -11974,7 +11974,6 @@ kernel void iq4_xs_mm_grouped_gate_up_swiglu_m8_sg(
     const ulong row_bytes = (ulong)nblocks * 136ul;
     const uint ib = (uint)slid >> 2u;
     const uint j0 = 4u * ((uint)slid & 3u);
-    const uint q_lane_off = 8u + 16u * ib + j0;
     device const float* x_base = (device const float*)((device char*)arena + args.x_off) + 32u * ib + j0;
     device const uchar* wg_base = wbuf + args.w_gate_off + (ulong)expert * args.slab_bytes + (ulong)col_base * row_bytes;
     device const uchar* wu_base = wbuf + args.w_up_off   + (ulong)expert * args.slab_bytes + (ulong)col_base * row_bytes;
@@ -11985,17 +11984,11 @@ kernel void iq4_xs_mm_grouped_gate_up_swiglu_m8_sg(
         float sumg = 0.f;
         float sumu = 0.f;
         for (uint b = 0u; b < nblocks; ++b) {
-            device const uchar* bg = wg_base + (ulong)b * 136ul;
-            device const uchar* bu = wu_base + (ulong)b * 136ul;
             const float4 yl = *(device const float4*)(xb0);
             const float4 yh = *(device const float4*)(xb0 + 16u);
-            const packed_uint2 hdr_g = *(device const packed_uint2*)bg;
-            const uint q4_g = *(device const uint*)(bg + q_lane_off);
-            const packed_uint2 hdr_u = *(device const packed_uint2*)bu;
-            const uint q4_u = *(device const uint*)(bu + q_lane_off);
             float4 wgl, wgh, wul, wuh;
-            const float dg = iq4_xs_dequant_from_raw(hdr_g, q4_g, ib, wgl, wgh);
-            const float du = iq4_xs_dequant_from_raw(hdr_u, q4_u, ib, wul, wuh);
+            const float dg = iq4_xs_dequant_lane_const(wg_base + (ulong)b * 136ul, ib, j0, wgl, wgh);
+            const float du = iq4_xs_dequant_lane_const(wu_base + (ulong)b * 136ul, ib, j0, wul, wuh);
             sumg += dg * (dot(wgl, yl) + dot(wgh, yh));
             sumu += du * (dot(wul, yl) + dot(wuh, yh));
             xb0 += DQ_QK_K;
@@ -12017,19 +12010,13 @@ kernel void iq4_xs_mm_grouped_gate_up_swiglu_m8_sg(
         float sumg0 = 0.f, sumg1 = 0.f;
         float sumu0 = 0.f, sumu1 = 0.f;
         for (uint b = 0u; b < nblocks; ++b) {
-            device const uchar* bg = wg_base + (ulong)b * 136ul;
-            device const uchar* bu = wu_base + (ulong)b * 136ul;
             const float4 yl0 = *(device const float4*)(xb0);
             const float4 yh0 = *(device const float4*)(xb0 + 16u);
             const float4 yl1 = *(device const float4*)(xb1);
             const float4 yh1 = *(device const float4*)(xb1 + 16u);
-            const packed_uint2 hdr_g = *(device const packed_uint2*)bg;
-            const uint q4_g = *(device const uint*)(bg + q_lane_off);
-            const packed_uint2 hdr_u = *(device const packed_uint2*)bu;
-            const uint q4_u = *(device const uint*)(bu + q_lane_off);
             float4 wgl, wgh, wul, wuh;
-            const float dg = iq4_xs_dequant_from_raw(hdr_g, q4_g, ib, wgl, wgh);
-            const float du = iq4_xs_dequant_from_raw(hdr_u, q4_u, ib, wul, wuh);
+            const float dg = iq4_xs_dequant_lane_const(wg_base + (ulong)b * 136ul, ib, j0, wgl, wgh);
+            const float du = iq4_xs_dequant_lane_const(wu_base + (ulong)b * 136ul, ib, j0, wul, wuh);
             sumg0 += dg * (dot(wgl, yl0) + dot(wgh, yh0));
             sumg1 += dg * (dot(wgl, yl1) + dot(wgh, yh1));
             sumu0 += du * (dot(wul, yl0) + dot(wuh, yh0));
@@ -12050,83 +12037,28 @@ kernel void iq4_xs_mm_grouped_gate_up_swiglu_m8_sg(
         return;
     }
 
-    // len >= 3: process 4 rows per chunk with scalar accumulators (zero C arrays).
-    for (uint r_base = 0u; r_base < len; r_base += 4u) {
-        const uint chunk = min(4u, len - r_base);
-        const uint r0 = rmap[r_base];
-        const uint r1 = (chunk > 1u) ? rmap[r_base + 1u] : r0;
-        const uint r2 = (chunk > 2u) ? rmap[r_base + 2u] : r0;
-        const uint r3 = (chunk > 3u) ? rmap[r_base + 3u] : r0;
-        device const float* xb0 = x_base + (ulong)r0 * args.k_dim;
-        device const float* xb1 = x_base + (ulong)r1 * args.k_dim;
-        device const float* xb2 = x_base + (ulong)r2 * args.k_dim;
-        device const float* xb3 = x_base + (ulong)r3 * args.k_dim;
-        float sg0 = 0.f, sg1 = 0.f, sg2 = 0.f, sg3 = 0.f;
-        float su0 = 0.f, su1 = 0.f, su2 = 0.f, su3 = 0.f;
-        for (uint b = 0u; b < nblocks; ++b) {
-            device const uchar* bg = wg_base + (ulong)b * 136ul;
-            device const uchar* bu = wu_base + (ulong)b * 136ul;
-            const packed_uint2 hdr_g = *(device const packed_uint2*)bg;
-            const uint q4_g = *(device const uint*)(bg + q_lane_off);
-            const packed_uint2 hdr_u = *(device const packed_uint2*)bu;
-            const uint q4_u = *(device const uint*)(bu + q_lane_off);
-            float4 wgl, wgh, wul, wuh;
-            const float dg = iq4_xs_dequant_from_raw(hdr_g, q4_g, ib, wgl, wgh);
-            const float du = iq4_xs_dequant_from_raw(hdr_u, q4_u, ib, wul, wuh);
-            wgl *= dg; wgh *= dg;
-            wul *= du; wuh *= du;
-            const float4 yl0 = *(device const float4*)(xb0);
-            const float4 yh0 = *(device const float4*)(xb0 + 16u);
-            sg0 += dot(wgl, yl0) + dot(wgh, yh0);
-            su0 += dot(wul, yl0) + dot(wuh, yh0);
-            if (chunk > 1u) {
-                const float4 yl1 = *(device const float4*)(xb1);
-                const float4 yh1 = *(device const float4*)(xb1 + 16u);
-                sg1 += dot(wgl, yl1) + dot(wgh, yh1);
-                su1 += dot(wul, yl1) + dot(wuh, yh1);
-            }
-            if (chunk > 2u) {
-                const float4 yl2 = *(device const float4*)(xb2);
-                const float4 yh2 = *(device const float4*)(xb2 + 16u);
-                sg2 += dot(wgl, yl2) + dot(wgh, yh2);
-                su2 += dot(wul, yl2) + dot(wuh, yh2);
-            }
-            if (chunk > 3u) {
-                const float4 yl3 = *(device const float4*)(xb3);
-                const float4 yh3 = *(device const float4*)(xb3 + 16u);
-                sg3 += dot(wgl, yl3) + dot(wgh, yh3);
-                su3 += dot(wul, yl3) + dot(wuh, yh3);
-            }
-            xb0 += DQ_QK_K;
-            xb1 += DQ_QK_K;
-            xb2 += DQ_QK_K;
-            xb3 += DQ_QK_K;
+    float sumg[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float sumu[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (uint b = 0u; b < nblocks; ++b) {
+        float4 wgl, wgh, wul, wuh;
+        const float dg = iq4_xs_dequant_lane_const(wg_base + (ulong)b * 136ul, ib, j0, wgl, wgh);
+        const float du = iq4_xs_dequant_lane_const(wu_base + (ulong)b * 136ul, ib, j0, wul, wuh);
+        wgl *= dg; wgh *= dg;
+        wul *= du; wuh *= du;
+        for (uint rr = 0u; rr < len; ++rr) {
+            device const float* xb = x_base + (ulong)rmap[rr] * args.k_dim + (ulong)b * DQ_QK_K;
+            const float4 yl = *(device const float4*)(xb);
+            const float4 yh = *(device const float4*)(xb + 16u);
+            sumg[rr] += dot(wgl, yl) + dot(wgh, yh);
+            sumu[rr] += dot(wul, yl) + dot(wuh, yh);
         }
-        const float tg0 = simd_sum(sg0) * es_g;
-        const float tu0 = simd_sum(su0) * es_u;
+    }
+    for (uint rr = 0u; rr < len; ++rr) {
+        const float tg = simd_sum(sumg[rr]) * es_g;
+        const float tu = simd_sum(sumu[rr]) * es_u;
         if (slid == 0u) {
-            dst[(ulong)r0 * args.n_dim + col_base] = (tg0 / (1.0f + exp(clamp(-tg0, -88.0f, 88.0f)))) * tu0;
-        }
-        if (chunk > 1u) {
-            const float tg1 = simd_sum(sg1) * es_g;
-            const float tu1 = simd_sum(su1) * es_u;
-            if (slid == 0u) {
-                dst[(ulong)r1 * args.n_dim + col_base] = (tg1 / (1.0f + exp(clamp(-tg1, -88.0f, 88.0f)))) * tu1;
-            }
-        }
-        if (chunk > 2u) {
-            const float tg2 = simd_sum(sg2) * es_g;
-            const float tu2 = simd_sum(su2) * es_u;
-            if (slid == 0u) {
-                dst[(ulong)r2 * args.n_dim + col_base] = (tg2 / (1.0f + exp(clamp(-tg2, -88.0f, 88.0f)))) * tu2;
-            }
-        }
-        if (chunk > 3u) {
-            const float tg3 = simd_sum(sg3) * es_g;
-            const float tu3 = simd_sum(su3) * es_u;
-            if (slid == 0u) {
-                dst[(ulong)r3 * args.n_dim + col_base] = (tg3 / (1.0f + exp(clamp(-tg3, -88.0f, 88.0f)))) * tu3;
-            }
+            const float sg = tg / (1.0f + exp(clamp(-tg, -88.0f, 88.0f)));
+            dst[(ulong)rmap[rr] * args.n_dim + col_base] = sg * tu;
         }
     }
 }
@@ -12296,102 +12228,39 @@ kernel void q4k_mm_grouped_m8_sg(
     device const uchar* w_base = wbuf + w_off + (ulong)expert * slab_bytes;
 
     if (nb <= 2u) {
-        // 128B-coalesced streaming half-warp path (zero yl[16]/yh[16], zero Q4kBlockSlice).
-        // Each half-warp (16 lanes) covers 4 output columns across up to 2 superblocks:
-        // h_ix in {0, 1}, h_it in {0..7} => g = h_it >> 1 (0..3), hg = h_it & 1 (0..1),
-        // reading 16 contiguous bytes of qs (128B/superblock across the 8 lanes).
         const uint hw = (uint)slid >> 4u;
         const uint h_lane = (uint)slid & 15u;
-        const uint h_ix = h_lane >> 3u;
-        const uint h_it = h_lane & 7u;
-        const uint g = h_it >> 1u;
-        const uint hg = h_it & 1u;
-        const uint qs_off = Q4K_QS_OFF + 32u * g + 16u * hg;
-        const uint x_sub_off = h_ix * DQ_QK_K + 64u * g + 16u * hg;
+        const short h_ix = (short)(h_lane >> 3u);
+        const short h_it = (short)(h_lane & 7u);
+        const short h_iq = h_it >> 2;
+        const short h_ir = h_it & 3;
         const uint my_col0 = col_base + hw * 4u;
-        const bool active_x = h_ix < nb;
+        const bool active_x = (uint)h_ix < nb;
 
         if (len == 1u) {
             const uint r0 = rmap[0];
-            const bool v0 = active_x && (my_col0 + 0u) < n_dim;
-            const bool v1 = active_x && (my_col0 + 1u) < n_dim;
-            const bool v2 = active_x && (my_col0 + 2u) < n_dim;
-            const bool v3 = active_x && (my_col0 + 3u) < n_dim;
-            device const uchar* blk0 = w_base + ((ulong)(my_col0 + 0u) * nb + h_ix) * Q4K_BLK_BYTES;
-            device const uchar* blk1 = w_base + ((ulong)(my_col0 + 1u) * nb + h_ix) * Q4K_BLK_BYTES;
-            device const uchar* blk2 = w_base + ((ulong)(my_col0 + 2u) * nb + h_ix) * Q4K_BLK_BYTES;
-            device const uchar* blk3 = w_base + ((ulong)(my_col0 + 3u) * nb + h_ix) * Q4K_BLK_BYTES;
-
-            float4 dl0 = float4(0.f), dl1 = float4(0.f), ml0 = float4(0.f), ml1 = float4(0.f);
-            if (v0) {
-                const half2 dd = *(device const half2*)blk0;
-                uint sc0, mn0, sc1, mn1;
-                dq_get_scale_min_k4_pair(blk0 + Q4K_KSCALE_OFF, g, sc0, mn0, sc1, mn1);
-                dl0.x = float(dd.x) * float(sc0); dl1.x = float(dd.x) * float(sc1);
-                ml0.x = float(dd.y) * float(mn0); ml1.x = float(dd.y) * float(mn1);
-            }
-            if (v1) {
-                const half2 dd = *(device const half2*)blk1;
-                uint sc0, mn0, sc1, mn1;
-                dq_get_scale_min_k4_pair(blk1 + Q4K_KSCALE_OFF, g, sc0, mn0, sc1, mn1);
-                dl0.y = float(dd.x) * float(sc0); dl1.y = float(dd.x) * float(sc1);
-                ml0.y = float(dd.y) * float(mn0); ml1.y = float(dd.y) * float(mn1);
-            }
-            if (v2) {
-                const half2 dd = *(device const half2*)blk2;
-                uint sc0, mn0, sc1, mn1;
-                dq_get_scale_min_k4_pair(blk2 + Q4K_KSCALE_OFF, g, sc0, mn0, sc1, mn1);
-                dl0.z = float(dd.x) * float(sc0); dl1.z = float(dd.x) * float(sc1);
-                ml0.z = float(dd.y) * float(mn0); ml1.z = float(dd.y) * float(mn1);
-            }
-            if (v3) {
-                const half2 dd = *(device const half2*)blk3;
-                uint sc0, mn0, sc1, mn1;
-                dq_get_scale_min_k4_pair(blk3 + Q4K_KSCALE_OFF, g, sc0, mn0, sc1, mn1);
-                dl0.w = float(dd.x) * float(sc0); dl1.w = float(dd.x) * float(sc1);
-                ml0.w = float(dd.y) * float(mn0); ml1.w = float(dd.y) * float(mn1);
-            }
-
-            float4 alo = float4(0.f), ahi = float4(0.f);
-            float sum_xl = 0.f, sum_xh = 0.f;
+            float yl[16];
+            float yh[16];
+            float4 sumy = float4(0.f);
             if (active_x) {
-                device const float* xlo_p = x_base + (ulong)r0 * k_dim + x_sub_off;
-                device const float* xhi_p = xlo_p + 32u;
-                #pragma unroll
-                for (uint k4 = 0u; k4 < 4u; ++k4) {
-                    const float4 xl = *(device const float4*)(xlo_p + 4u * k4);
-                    const float4 xh = *(device const float4*)(xhi_p + 4u * k4);
-                    const uint q0 = v0 ? as_type<uint>(uchar4(*(device const packed_uchar4*)(blk0 + qs_off + 4u * k4))) : 0u;
-                    const uint q1 = v1 ? as_type<uint>(uchar4(*(device const packed_uchar4*)(blk1 + qs_off + 4u * k4))) : 0u;
-                    const uint q2 = v2 ? as_type<uint>(uchar4(*(device const packed_uchar4*)(blk2 + qs_off + 4u * k4))) : 0u;
-                    const uint q3 = v3 ? as_type<uint>(uchar4(*(device const packed_uchar4*)(blk3 + qs_off + 4u * k4))) : 0u;
-                    sum_xl += (xl.x + xl.y) + (xl.z + xl.w);
-                    sum_xh += (xh.x + xh.y) + (xh.z + xh.w);
-                    if (v0) {
-                        alo.x += dot(float4(float(q0 & 0xFu), float((q0 >> 8u) & 0xFu), float((q0 >> 16u) & 0xFu), float((q0 >> 24u) & 0xFu)), xl);
-                        ahi.x += dot(float4(float((q0 >> 4u) & 0xFu), float((q0 >> 12u) & 0xFu), float((q0 >> 20u) & 0xFu), float((q0 >> 28u) & 0xFu)), xh);
-                    }
-                    if (v1) {
-                        alo.y += dot(float4(float(q1 & 0xFu), float((q1 >> 8u) & 0xFu), float((q1 >> 16u) & 0xFu), float((q1 >> 24u) & 0xFu)), xl);
-                        ahi.y += dot(float4(float((q1 >> 4u) & 0xFu), float((q1 >> 12u) & 0xFu), float((q1 >> 20u) & 0xFu), float((q1 >> 28u) & 0xFu)), xh);
-                    }
-                    if (v2) {
-                        alo.z += dot(float4(float(q2 & 0xFu), float((q2 >> 8u) & 0xFu), float((q2 >> 16u) & 0xFu), float((q2 >> 24u) & 0xFu)), xl);
-                        ahi.z += dot(float4(float((q2 >> 4u) & 0xFu), float((q2 >> 12u) & 0xFu), float((q2 >> 20u) & 0xFu), float((q2 >> 28u) & 0xFu)), xh);
-                    }
-                    if (v3) {
-                        alo.w += dot(float4(float(q3 & 0xFu), float((q3 >> 8u) & 0xFu), float((q3 >> 16u) & 0xFu), float((q3 >> 24u) & 0xFu)), xl);
-                        ahi.w += dot(float4(float((q3 >> 4u) & 0xFu), float((q3 >> 12u) & 0xFu), float((q3 >> 20u) & 0xFu), float((q3 >> 28u) & 0xFu)), xh);
-                    }
-                }
+                device const float* hy4 = x_base + (ulong)r0 * k_dim
+                    + (uint)h_ix * DQ_QK_K + 64u * h_iq + 8u * h_ir;
+                q4k_load_x_slice(hy4, yl, yh, sumy);
             }
-            float4 s = dl0 * alo + dl1 * ahi - ml0 * sum_xl - ml1 * sum_xh;
+            float4 s = float4(0.0f);
             #pragma unroll
             for (uint cc = 0u; cc < 4u; ++cc) {
-                s[cc] += simd_shuffle_xor(s[cc], ushort(8u));
-                s[cc] += simd_shuffle_xor(s[cc], ushort(4u));
-                s[cc] += simd_shuffle_xor(s[cc], ushort(2u));
-                s[cc] += simd_shuffle_xor(s[cc], ushort(1u));
+                if (active_x && (my_col0 + cc) < n_dim) {
+                    device const uchar* blk = w_base + ((ulong)(my_col0 + cc) * nb + (uint)h_ix) * Q4K_BLK_BYTES;
+                    s[cc] = q4k_block_dot_sg(blk, yl, yh, sumy, h_iq, h_ir);
+                }
+            }
+            #pragma unroll
+            for (uint cc = 0u; cc < 4u; ++cc) {
+                s[cc] += simd_shuffle_xor(s[cc], 8u);
+                s[cc] += simd_shuffle_xor(s[cc], 4u);
+                s[cc] += simd_shuffle_xor(s[cc], 2u);
+                s[cc] += simd_shuffle_xor(s[cc], 1u);
             }
             if (h_lane == 0u) {
                 device float* drow = dst + (ulong)r0 * n_dim;
@@ -12403,76 +12272,47 @@ kernel void q4k_mm_grouped_m8_sg(
             return;
         }
 
-        // len >= 2: hold 2 columns' 16B qs in uint4 registers (zero Q4kBlockSlice / yl[16]) and
-        // stream X once per row across both columns.
         for (uint p = 0u; p < 2u; ++p) {
             const uint c0 = my_col0 + p * 2u;
+            if (c0 >= n_dim) break;
             const bool col0_valid = active_x && (c0 < n_dim);
             const bool col1_valid = active_x && ((c0 + 1u) < n_dim);
-            float dl0_0 = 0.f, dl1_0 = 0.f, ml0_0 = 0.f, ml1_0 = 0.f;
-            float dl0_1 = 0.f, dl1_1 = 0.f, ml0_1 = 0.f, ml1_1 = 0.f;
-            uint4 qw0 = uint4(0u), qw1 = uint4(0u);
+            Q4kBlockSlice bs0;
+            Q4kBlockSlice bs1;
             if (col0_valid) {
-                device const uchar* blk0 = w_base + ((ulong)c0 * nb + h_ix) * Q4K_BLK_BYTES;
-                const half2 dd = *(device const half2*)blk0;
-                uint sc0, mn0, sc1, mn1;
-                dq_get_scale_min_k4_pair(blk0 + Q4K_KSCALE_OFF, g, sc0, mn0, sc1, mn1);
-                dl0_0 = float(dd.x) * float(sc0); dl1_0 = float(dd.x) * float(sc1);
-                ml0_0 = float(dd.y) * float(mn0); ml1_0 = float(dd.y) * float(mn1);
-                qw0.x = as_type<uint>(uchar4(*(device const packed_uchar4*)(blk0 + qs_off + 0u)));
-                qw0.y = as_type<uint>(uchar4(*(device const packed_uchar4*)(blk0 + qs_off + 4u)));
-                qw0.z = as_type<uint>(uchar4(*(device const packed_uchar4*)(blk0 + qs_off + 8u)));
-                qw0.w = as_type<uint>(uchar4(*(device const packed_uchar4*)(blk0 + qs_off + 12u)));
+                device const uchar* blk0 = w_base + ((ulong)c0 * nb + (uint)h_ix) * Q4K_BLK_BYTES;
+                bs0 = q4k_load_block_sg(blk0, h_iq, h_ir);
             }
             if (col1_valid) {
-                device const uchar* blk1 = w_base + ((ulong)(c0 + 1u) * nb + h_ix) * Q4K_BLK_BYTES;
-                const half2 dd = *(device const half2*)blk1;
-                uint sc0, mn0, sc1, mn1;
-                dq_get_scale_min_k4_pair(blk1 + Q4K_KSCALE_OFF, g, sc0, mn0, sc1, mn1);
-                dl0_1 = float(dd.x) * float(sc0); dl1_1 = float(dd.x) * float(sc1);
-                ml0_1 = float(dd.y) * float(mn0); ml1_1 = float(dd.y) * float(mn1);
-                qw1.x = as_type<uint>(uchar4(*(device const packed_uchar4*)(blk1 + qs_off + 0u)));
-                qw1.y = as_type<uint>(uchar4(*(device const packed_uchar4*)(blk1 + qs_off + 4u)));
-                qw1.z = as_type<uint>(uchar4(*(device const packed_uchar4*)(blk1 + qs_off + 8u)));
-                qw1.w = as_type<uint>(uchar4(*(device const packed_uchar4*)(blk1 + qs_off + 12u)));
+                device const uchar* blk1 = w_base + ((ulong)(c0 + 1u) * nb + (uint)h_ix) * Q4K_BLK_BYTES;
+                bs1 = q4k_load_block_sg(blk1, h_iq, h_ir);
             }
             for (uint rr = 0u; rr < len; ++rr) {
                 const uint r_idx = rmap[rr];
                 float s0 = 0.0f;
                 float s1 = 0.0f;
                 if (col0_valid || col1_valid) {
-                    device const float* xlo_p = x_base + (ulong)r_idx * k_dim + x_sub_off;
-                    device const float* xhi_p = xlo_p + 32u;
-                    float al0 = 0.f, ah0 = 0.f, al1 = 0.f, ah1 = 0.f;
-                    float sum_xl = 0.f, sum_xh = 0.f;
-                    #pragma unroll
-                    for (uint k4 = 0u; k4 < 4u; ++k4) {
-                        const float4 xl = *(device const float4*)(xlo_p + 4u * k4);
-                        const float4 xh = *(device const float4*)(xhi_p + 4u * k4);
-                        sum_xl += (xl.x + xl.y) + (xl.z + xl.w);
-                        sum_xh += (xh.x + xh.y) + (xh.z + xh.w);
-                        if (col0_valid) {
-                            const uint q = qw0[k4];
-                            al0 += dot(float4(float(q & 0xFu), float((q >> 8u) & 0xFu), float((q >> 16u) & 0xFu), float((q >> 24u) & 0xFu)), xl);
-                            ah0 += dot(float4(float((q >> 4u) & 0xFu), float((q >> 12u) & 0xFu), float((q >> 20u) & 0xFu), float((q >> 28u) & 0xFu)), xh);
-                        }
-                        if (col1_valid) {
-                            const uint q = qw1[k4];
-                            al1 += dot(float4(float(q & 0xFu), float((q >> 8u) & 0xFu), float((q >> 16u) & 0xFu), float((q >> 24u) & 0xFu)), xl);
-                            ah1 += dot(float4(float((q >> 4u) & 0xFu), float((q >> 12u) & 0xFu), float((q >> 20u) & 0xFu), float((q >> 28u) & 0xFu)), xh);
-                        }
+                    float yl[16];
+                    float yh[16];
+                    float4 sumy = float4(0.f);
+                    device const float* hy4 = x_base + (ulong)r_idx * k_dim
+                        + (uint)h_ix * DQ_QK_K + 64u * h_iq + 8u * h_ir;
+                    q4k_load_x_slice(hy4, yl, yh, sumy);
+                    if (col0_valid) {
+                        s0 = q4k_eval_block_sg(bs0, yl, yh, sumy);
                     }
-                    if (col0_valid) s0 = dl0_0 * al0 + dl1_0 * ah0 - ml0_0 * sum_xl - ml1_0 * sum_xh;
-                    if (col1_valid) s1 = dl0_1 * al1 + dl1_1 * ah1 - ml0_1 * sum_xl - ml1_1 * sum_xh;
+                    if (col1_valid) {
+                        s1 = q4k_eval_block_sg(bs1, yl, yh, sumy);
+                    }
                 }
-                s0 += simd_shuffle_xor(s0, ushort(8u));
-                s0 += simd_shuffle_xor(s0, ushort(4u));
-                s0 += simd_shuffle_xor(s0, ushort(2u));
-                s0 += simd_shuffle_xor(s0, ushort(1u));
-                s1 += simd_shuffle_xor(s1, ushort(8u));
-                s1 += simd_shuffle_xor(s1, ushort(4u));
-                s1 += simd_shuffle_xor(s1, ushort(2u));
-                s1 += simd_shuffle_xor(s1, ushort(1u));
+                s0 += simd_shuffle_xor(s0, 8u);
+                s0 += simd_shuffle_xor(s0, 4u);
+                s0 += simd_shuffle_xor(s0, 2u);
+                s0 += simd_shuffle_xor(s0, 1u);
+                s1 += simd_shuffle_xor(s1, 8u);
+                s1 += simd_shuffle_xor(s1, 4u);
+                s1 += simd_shuffle_xor(s1, 2u);
+                s1 += simd_shuffle_xor(s1, 1u);
                 if (h_lane == 0u) {
                     device float* drow = dst + (ulong)r_idx * n_dim;
                     if (c0 < n_dim) drow[c0] = s0 * es;
@@ -12483,92 +12323,27 @@ kernel void q4k_mm_grouped_m8_sg(
         return;
     }
 
-    // nb > 2u: same 128B-coalesced streaming layout with ZERO local C arrays
-    // (no yl[16]/yh[16]/sumf[8]/Q4kBlockSlice so peak kernel register count stays low for nb<=2 too).
-    const uint ix = (uint)slid >> 3u;
-    const uint it = (uint)slid & 7u;
-    const uint g = it >> 1u;
-    const uint hg = it & 1u;
-    const uint qs_off = Q4K_QS_OFF + 32u * g + 16u * hg;
-    const uint x_in_blk = 64u * g + 16u * hg;
+    const short ix = (short)(slid >> 3u);
+    const short it = (short)(slid & 7u);
+    const short iq = it >> 2;
+    const short ir = it & 3;
 
     if (len == 1u) {
         const uint r0 = rmap[0];
-        const bool v1 = nr_act > 1u;
-        const bool v2 = nr_act > 2u;
-        const bool v3 = nr_act > 3u;
-        const ulong row_bytes = (ulong)nb * Q4K_BLK_BYTES;
-        device const uchar* w0 = w_base + (ulong)(col_base + 0u) * row_bytes;
-        device const uchar* w1 = w_base + (ulong)(col_base + (v1 ? 1u : 0u)) * row_bytes;
-        device const uchar* w2 = w_base + (ulong)(col_base + (v2 ? 2u : 0u)) * row_bytes;
-        device const uchar* w3 = w_base + (ulong)(col_base + (v3 ? 3u : 0u)) * row_bytes;
-        device const float* xr = x_base + (ulong)r0 * k_dim + x_in_blk;
-        float4 sumf = float4(0.f);
-        for (uint ib = ix; ib < nb; ib += 4u) {
-            const ulong boff = (ulong)ib * Q4K_BLK_BYTES;
-            device const uchar* blk0 = w0 + boff;
-            device const uchar* blk1 = w1 + boff;
-            device const uchar* blk2 = w2 + boff;
-            device const uchar* blk3 = w3 + boff;
-            float4 dl0 = float4(0.f), dl1 = float4(0.f), ml0 = float4(0.f), ml1 = float4(0.f);
-            {
-                const half2 dd = *(device const half2*)blk0;
-                uint sc0, mn0, sc1, mn1;
-                dq_get_scale_min_k4_pair(blk0 + Q4K_KSCALE_OFF, g, sc0, mn0, sc1, mn1);
-                dl0.x = float(dd.x) * float(sc0); dl1.x = float(dd.x) * float(sc1);
-                ml0.x = float(dd.y) * float(mn0); ml1.x = float(dd.y) * float(mn1);
-            }
-            if (v1) {
-                const half2 dd = *(device const half2*)blk1;
-                uint sc0, mn0, sc1, mn1;
-                dq_get_scale_min_k4_pair(blk1 + Q4K_KSCALE_OFF, g, sc0, mn0, sc1, mn1);
-                dl0.y = float(dd.x) * float(sc0); dl1.y = float(dd.x) * float(sc1);
-                ml0.y = float(dd.y) * float(mn0); ml1.y = float(dd.y) * float(mn1);
-            }
-            if (v2) {
-                const half2 dd = *(device const half2*)blk2;
-                uint sc0, mn0, sc1, mn1;
-                dq_get_scale_min_k4_pair(blk2 + Q4K_KSCALE_OFF, g, sc0, mn0, sc1, mn1);
-                dl0.z = float(dd.x) * float(sc0); dl1.z = float(dd.x) * float(sc1);
-                ml0.z = float(dd.y) * float(mn0); ml1.z = float(dd.y) * float(mn1);
-            }
-            if (v3) {
-                const half2 dd = *(device const half2*)blk3;
-                uint sc0, mn0, sc1, mn1;
-                dq_get_scale_min_k4_pair(blk3 + Q4K_KSCALE_OFF, g, sc0, mn0, sc1, mn1);
-                dl0.w = float(dd.x) * float(sc0); dl1.w = float(dd.x) * float(sc1);
-                ml0.w = float(dd.y) * float(mn0); ml1.w = float(dd.y) * float(mn1);
-            }
-            device const float* xlo_p = xr + (ulong)ib * DQ_QK_K;
-            device const float* xhi_p = xlo_p + 32u;
-            float4 alo = float4(0.f), ahi = float4(0.f);
-            float sum_xl = 0.f, sum_xh = 0.f;
+        device const float* y4 = x_base + (ulong)r0 * k_dim + ix * DQ_QK_K + 64u * iq + 8u * ir;
+        float yl[16];
+        float yh[16];
+        float sumf[4] = {0.f, 0.f, 0.f, 0.f};
+        for (uint ib = (uint)ix; ib < nb; ib += 4u) {
+            float4 sumy = float4(0.f);
+            q4k_load_x_slice(y4, yl, yh, sumy);
             #pragma unroll
-            for (uint k4 = 0u; k4 < 4u; ++k4) {
-                const float4 xl = *(device const float4*)(xlo_p + 4u * k4);
-                const float4 xh = *(device const float4*)(xhi_p + 4u * k4);
-                const uint q0 = as_type<uint>(uchar4(*(device const packed_uchar4*)(blk0 + qs_off + 4u * k4)));
-                const uint q1 = v1 ? as_type<uint>(uchar4(*(device const packed_uchar4*)(blk1 + qs_off + 4u * k4))) : 0u;
-                const uint q2 = v2 ? as_type<uint>(uchar4(*(device const packed_uchar4*)(blk2 + qs_off + 4u * k4))) : 0u;
-                const uint q3 = v3 ? as_type<uint>(uchar4(*(device const packed_uchar4*)(blk3 + qs_off + 4u * k4))) : 0u;
-                sum_xl += (xl.x + xl.y) + (xl.z + xl.w);
-                sum_xh += (xh.x + xh.y) + (xh.z + xh.w);
-                alo.x += dot(float4(float(q0 & 0xFu), float((q0 >> 8u) & 0xFu), float((q0 >> 16u) & 0xFu), float((q0 >> 24u) & 0xFu)), xl);
-                ahi.x += dot(float4(float((q0 >> 4u) & 0xFu), float((q0 >> 12u) & 0xFu), float((q0 >> 20u) & 0xFu), float((q0 >> 28u) & 0xFu)), xh);
-                if (v1) {
-                    alo.y += dot(float4(float(q1 & 0xFu), float((q1 >> 8u) & 0xFu), float((q1 >> 16u) & 0xFu), float((q1 >> 24u) & 0xFu)), xl);
-                    ahi.y += dot(float4(float((q1 >> 4u) & 0xFu), float((q1 >> 12u) & 0xFu), float((q1 >> 20u) & 0xFu), float((q1 >> 28u) & 0xFu)), xh);
-                }
-                if (v2) {
-                    alo.z += dot(float4(float(q2 & 0xFu), float((q2 >> 8u) & 0xFu), float((q2 >> 16u) & 0xFu), float((q2 >> 24u) & 0xFu)), xl);
-                    ahi.z += dot(float4(float((q2 >> 4u) & 0xFu), float((q2 >> 12u) & 0xFu), float((q2 >> 20u) & 0xFu), float((q2 >> 28u) & 0xFu)), xh);
-                }
-                if (v3) {
-                    alo.w += dot(float4(float(q3 & 0xFu), float((q3 >> 8u) & 0xFu), float((q3 >> 16u) & 0xFu), float((q3 >> 24u) & 0xFu)), xl);
-                    ahi.w += dot(float4(float((q3 >> 4u) & 0xFu), float((q3 >> 12u) & 0xFu), float((q3 >> 20u) & 0xFu), float((q3 >> 28u) & 0xFu)), xh);
-                }
+            for (uint c = 0u; c < 4u; ++c) {
+                if (c >= nr_act) break;
+                device const uchar* blk = w_base + ((ulong)(col_base + c) * nb + ib) * Q4K_BLK_BYTES;
+                sumf[c] += q4k_block_dot_sg(blk, yl, yh, sumy, iq, ir);
             }
-            sumf += dl0 * alo + dl1 * ahi - ml0 * sum_xl - ml1 * sum_xh;
+            y4 += 4u * DQ_QK_K;
         }
         device float* drow = dst + (ulong)r0 * n_dim + col_base;
         for (uint c = 0u; c < nr_act; ++c) {
@@ -12580,60 +12355,24 @@ kernel void q4k_mm_grouped_m8_sg(
 
     for (uint c = 0u; c < nr_act; ++c) {
         device const uchar* wcol = w_base + (ulong)(col_base + c) * nb * Q4K_BLK_BYTES;
-        for (uint r_base = 0u; r_base < len; r_base += 4u) {
-            const uint chunk = min(4u, len - r_base);
-            const uint r0 = rmap[r_base];
-            const uint r1 = (chunk > 1u) ? rmap[r_base + 1u] : r0;
-            const uint r2 = (chunk > 2u) ? rmap[r_base + 2u] : r0;
-            const uint r3 = (chunk > 3u) ? rmap[r_base + 3u] : r0;
-            float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
-            for (uint ib = ix; ib < nb; ib += 4u) {
-                device const uchar* blk = wcol + (ulong)ib * Q4K_BLK_BYTES;
-                const half2 dd = *(device const half2*)blk;
-                uint sc0, mn0, sc1, mn1;
-                dq_get_scale_min_k4_pair(blk + Q4K_KSCALE_OFF, g, sc0, mn0, sc1, mn1);
-                const float dl0 = float(dd.x) * float(sc0), dl1 = float(dd.x) * float(sc1);
-                const float ml0 = float(dd.y) * float(mn0), ml1 = float(dd.y) * float(mn1);
-                uint4 qw;
-                qw.x = as_type<uint>(uchar4(*(device const packed_uchar4*)(blk + qs_off + 0u)));
-                qw.y = as_type<uint>(uchar4(*(device const packed_uchar4*)(blk + qs_off + 4u)));
-                qw.z = as_type<uint>(uchar4(*(device const packed_uchar4*)(blk + qs_off + 8u)));
-                qw.w = as_type<uint>(uchar4(*(device const packed_uchar4*)(blk + qs_off + 12u)));
-                const ulong x_blk_off = (ulong)ib * DQ_QK_K + x_in_blk;
-                #define Q4K_GRP_ROW_ACC(RIDX, OUT_S) \
-                    { device const float* xlo_p = x_base + (ulong)(RIDX) * k_dim + x_blk_off; \
-                      device const float* xhi_p = xlo_p + 32u; \
-                      float al = 0.f, ah = 0.f, sxl = 0.f, sxh = 0.f; \
-                      _Pragma("unroll") \
-                      for (uint k4 = 0u; k4 < 4u; ++k4) { \
-                          const float4 xl = *(device const float4*)(xlo_p + 4u * k4); \
-                          const float4 xh = *(device const float4*)(xhi_p + 4u * k4); \
-                          const uint q = qw[k4]; \
-                          sxl += (xl.x + xl.y) + (xl.z + xl.w); \
-                          sxh += (xh.x + xh.y) + (xh.z + xh.w); \
-                          al += dot(float4(float(q & 0xFu), float((q >> 8u) & 0xFu), float((q >> 16u) & 0xFu), float((q >> 24u) & 0xFu)), xl); \
-                          ah += dot(float4(float((q >> 4u) & 0xFu), float((q >> 12u) & 0xFu), float((q >> 20u) & 0xFu), float((q >> 28u) & 0xFu)), xh); \
-                      } \
-                      (OUT_S) += dl0 * al + dl1 * ah - ml0 * sxl - ml1 * sxh; }
-                Q4K_GRP_ROW_ACC(r0, s0)
-                if (chunk > 1u) Q4K_GRP_ROW_ACC(r1, s1)
-                if (chunk > 2u) Q4K_GRP_ROW_ACC(r2, s2)
-                if (chunk > 3u) Q4K_GRP_ROW_ACC(r3, s3)
-                #undef Q4K_GRP_ROW_ACC
+        float sumf[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (uint ib = (uint)ix; ib < nb; ib += 4u) {
+            device const uchar* blk = wcol + (ulong)ib * Q4K_BLK_BYTES;
+            const Q4kBlockSlice bs = q4k_load_block_sg(blk, iq, ir);
+            for (uint rr = 0u; rr < len; ++rr) {
+                float yl[16];
+                float yh[16];
+                float4 sumy = float4(0.f);
+                device const float* hy4 = x_base + (ulong)rmap[rr] * k_dim
+                    + ib * DQ_QK_K + 64u * iq + 8u * ir;
+                q4k_load_x_slice(hy4, yl, yh, sumy);
+                sumf[rr] += q4k_eval_block_sg(bs, yl, yh, sumy);
             }
-            const float t0 = simd_sum(s0);
-            if (slid == 0u) dst[(ulong)r0 * n_dim + col_base + c] = t0 * es;
-            if (chunk > 1u) {
-                const float t1 = simd_sum(s1);
-                if (slid == 0u) dst[(ulong)r1 * n_dim + col_base + c] = t1 * es;
-            }
-            if (chunk > 2u) {
-                const float t2 = simd_sum(s2);
-                if (slid == 0u) dst[(ulong)r2 * n_dim + col_base + c] = t2 * es;
-            }
-            if (chunk > 3u) {
-                const float t3 = simd_sum(s3);
-                if (slid == 0u) dst[(ulong)r3 * n_dim + col_base + c] = t3 * es;
+        }
+        for (uint rr = 0u; rr < len; ++rr) {
+            const float total = simd_sum(sumf[rr]);
+            if (slid == 0u) {
+                dst[(ulong)rmap[rr] * n_dim + col_base + c] = total * es;
             }
         }
     }
@@ -16261,847 +16000,472 @@ kernel void head1b_argmax_reduce(
     }
 }
 
-// ── T-3213 Shuffle-Row 100%-FP32 Direct Register-Dot Small-M (2..=8) + Split-K ──
+// ── T-3213 32-K-Lane Coalesced Zero-SMEM Zero-Barrier Zero-Shuffle Direct FP32 (2..=8) + Split-K ──
 //
-// Splits each 32-lane simdgroup across (lid_m, lid_k):
-//   TM=4: lid_m = slid & 3 (4 rows), lid_k = slid >> 2 (8 K-groups, 4 steps/iter)
-//   TM=8: lid_m = slid & 7 (8 rows), lid_k = slid >> 3 (4 K-groups, 8 steps/iter)
-// Each lane owns ONE output row and NR0=4 columns (NSG=2 -> 8 cols/TG, 64 threads/TG):
-//   - 100% coalesced 128-byte contiguous superblock weight loads across all 32 lanes
-//   - 4x L1 activation reuse (X loaded once per t-step across all 4 columns)
-//   - Zero threadgroup memory, zero barriers, zero inner-loop branches
-//   - ~38-44 regs/thread -> zero stack spills, maximum core occupancy
-//   - 100% FP32 accumulation -> bit-exact parity with m=1 AR
-//   - Final reduction across lid_k via 2-3 simd_shuffle_xor instructions.
+// All 32 lanes of each simdgroup stream 128B–272B contiguous weight chunks along K of ONE column
+// at a time (matching our 413–558 GB/s m=1 GEMV coalescing), unpack each weight block ONCE into
+// float4 registers, and multiply across all active rows (m=2..4 or m=5..8) in pure scalar regs:
+//   - TM=4: NSG=4, NR0=2 -> 8 cols/TG, 128 threads/TG (2x L1 X reuse, ~32 regs, 0 spills)
+//   - TM=8: NSG=4, NR0=1 -> 4 cols/TG, 128 threads/TG (~24 regs, 0 spills, 2x TG count)
+//   - Zero simd_shuffle in inner loop, zero threadgroup SMEM, zero barriers, 100% FP32 exact.
 
-#define KQ_SR_REDUCE_TM4(V) \
-    (V) += simd_shuffle_xor((V), ushort(4u)); \
-    (V) += simd_shuffle_xor((V), ushort(8u)); \
-    (V) += simd_shuffle_xor((V), ushort(16u));
+#define KQ_COAL_ACC_TM4(XP_BASE, X_HI_OFF) \
+    { device const float* xp = (XP_BASE); \
+      { const float4 xlo = *(device const float4*)(xp); \
+        const float4 xhi = *(device const float4*)(xp + (X_HI_OFF)); \
+        a0_0 += dot(w0l, xlo) + dot(w0h, xhi); \
+        a1_0 += dot(w1l, xlo) + dot(w1h, xhi); } \
+      if (m_dim > 1u) { \
+        const float4 xlo = *(device const float4*)(xp + (ulong)k_dim); \
+        const float4 xhi = *(device const float4*)(xp + (ulong)k_dim + (X_HI_OFF)); \
+        a0_1 += dot(w0l, xlo) + dot(w0h, xhi); \
+        a1_1 += dot(w1l, xlo) + dot(w1h, xhi); } \
+      if (m_dim > 2u) { \
+        const float4 xlo = *(device const float4*)(xp + 2ul * (ulong)k_dim); \
+        const float4 xhi = *(device const float4*)(xp + 2ul * (ulong)k_dim + (X_HI_OFF)); \
+        a0_2 += dot(w0l, xlo) + dot(w0h, xhi); \
+        a1_2 += dot(w1l, xlo) + dot(w1h, xhi); } \
+      if (m_dim > 3u) { \
+        const float4 xlo = *(device const float4*)(xp + 3ul * (ulong)k_dim); \
+        const float4 xhi = *(device const float4*)(xp + 3ul * (ulong)k_dim + (X_HI_OFF)); \
+        a0_3 += dot(w0l, xlo) + dot(w0h, xhi); \
+        a1_3 += dot(w1l, xlo) + dot(w1h, xhi); } }
 
-#define KQ_SR_REDUCE_TM8(V) \
-    (V) += simd_shuffle_xor((V), ushort(8u)); \
-    (V) += simd_shuffle_xor((V), ushort(16u));
+#define KQ_COAL_ACC_TM8(XP_BASE, X_HI_OFF) \
+    { device const float* xp = (XP_BASE); \
+      const ulong ks = (ulong)k_dim; \
+      { const float4 xlo = *(device const float4*)(xp); \
+        const float4 xhi = *(device const float4*)(xp + (X_HI_OFF)); \
+        a0 += dot(wl, xlo) + dot(wh, xhi); } \
+      if (m_dim > 1u) { \
+        const float4 xlo = *(device const float4*)(xp + ks); \
+        const float4 xhi = *(device const float4*)(xp + ks + (X_HI_OFF)); \
+        a1 += dot(wl, xlo) + dot(wh, xhi); } \
+      if (m_dim > 2u) { \
+        const float4 xlo = *(device const float4*)(xp + 2ul * ks); \
+        const float4 xhi = *(device const float4*)(xp + 2ul * ks + (X_HI_OFF)); \
+        a2 += dot(wl, xlo) + dot(wh, xhi); } \
+      if (m_dim > 3u) { \
+        const float4 xlo = *(device const float4*)(xp + 3ul * ks); \
+        const float4 xhi = *(device const float4*)(xp + 3ul * ks + (X_HI_OFF)); \
+        a3 += dot(wl, xlo) + dot(wh, xhi); } \
+      if (m_dim > 4u) { \
+        const float4 xlo = *(device const float4*)(xp + 4ul * ks); \
+        const float4 xhi = *(device const float4*)(xp + 4ul * ks + (X_HI_OFF)); \
+        a4 += dot(wl, xlo) + dot(wh, xhi); } \
+      if (m_dim > 5u) { \
+        const float4 xlo = *(device const float4*)(xp + 5ul * ks); \
+        const float4 xhi = *(device const float4*)(xp + 5ul * ks + (X_HI_OFF)); \
+        a5 += dot(wl, xlo) + dot(wh, xhi); } \
+      if (m_dim > 6u) { \
+        const float4 xlo = *(device const float4*)(xp + 6ul * ks); \
+        const float4 xhi = *(device const float4*)(xp + 6ul * ks + (X_HI_OFF)); \
+        a6 += dot(wl, xlo) + dot(wh, xhi); } \
+      if (m_dim > 7u) { \
+        const float4 xlo = *(device const float4*)(xp + 7ul * ks); \
+        const float4 xhi = *(device const float4*)(xp + 7ul * ks + (X_HI_OFF)); \
+        a7 += dot(wl, xlo) + dot(wh, xhi); } }
 
-#define KQ_SR_STORE_DST(REDUCE_OP) \
-    REDUCE_OP(a0) REDUCE_OP(a1) REDUCE_OP(a2) REDUCE_OP(a3) \
-    if (lid_k == 0u && lid_m < m_dim) { \
-        device float* drow = (device float*)((device char*)arena + dst_off) + (ulong)lid_m * n_dim; \
-        drow[col0] = a0; \
-        if (col0 + 1u < n_dim) drow[col0 + 1u] = a1; \
-        if (col0 + 2u < n_dim) drow[col0 + 2u] = a2; \
-        if (col0 + 3u < n_dim) drow[col0 + 3u] = a3; \
-    }
+#define KQ_COAL_STORE_TM4(BASE_PTR) \
+    { device float* dbase = (BASE_PTR); \
+      { const float s0 = simd_sum(a0_0), s1 = simd_sum(a1_0); \
+        if (slid == 0u) { dbase[col0] = s0; if (ok1) dbase[col1] = s1; } } \
+      if (m_dim > 1u) { const float s0 = simd_sum(a0_1), s1 = simd_sum(a1_1); \
+        if (slid == 0u) { dbase[(ulong)n_dim + col0] = s0; if (ok1) dbase[(ulong)n_dim + col1] = s1; } } \
+      if (m_dim > 2u) { const float s0 = simd_sum(a0_2), s1 = simd_sum(a1_2); \
+        if (slid == 0u) { dbase[2ul * (ulong)n_dim + col0] = s0; if (ok1) dbase[2ul * (ulong)n_dim + col1] = s1; } } \
+      if (m_dim > 3u) { const float s0 = simd_sum(a0_3), s1 = simd_sum(a1_3); \
+        if (slid == 0u) { dbase[3ul * (ulong)n_dim + col0] = s0; if (ok1) dbase[3ul * (ulong)n_dim + col1] = s1; } } }
 
-#define KQ_SR_STORE_SK(REDUCE_OP) \
-    REDUCE_OP(a0) REDUCE_OP(a1) REDUCE_OP(a2) REDUCE_OP(a3) \
-    if (lid_k == 0u && lid_m < m_dim) { \
-        device float* drow = scr + ((ulong)s * m_dim + lid_m) * n_dim; \
-        drow[col0] = a0; \
-        if (col0 + 1u < n_dim) drow[col0 + 1u] = a1; \
-        if (col0 + 2u < n_dim) drow[col0 + 2u] = a2; \
-        if (col0 + 3u < n_dim) drow[col0 + 3u] = a3; \
-    }
+#define KQ_COAL_STORE_TM8(BASE_PTR) \
+    { device float* dbase = (BASE_PTR); \
+      { const float s0 = simd_sum(a0); if (slid == 0u) dbase[col0] = s0; } \
+      if (m_dim > 1u) { const float s1 = simd_sum(a1); if (slid == 0u) dbase[(ulong)n_dim + col0] = s1; } \
+      if (m_dim > 2u) { const float s2 = simd_sum(a2); if (slid == 0u) dbase[2ul * (ulong)n_dim + col0] = s2; } \
+      if (m_dim > 3u) { const float s3 = simd_sum(a3); if (slid == 0u) dbase[3ul * (ulong)n_dim + col0] = s3; } \
+      if (m_dim > 4u) { const float s4 = simd_sum(a4); if (slid == 0u) dbase[4ul * (ulong)n_dim + col0] = s4; } \
+      if (m_dim > 5u) { const float s5 = simd_sum(a5); if (slid == 0u) dbase[5ul * (ulong)n_dim + col0] = s5; } \
+      if (m_dim > 6u) { const float s6 = simd_sum(a6); if (slid == 0u) dbase[6ul * (ulong)n_dim + col0] = s6; } \
+      if (m_dim > 7u) { const float s7 = simd_sum(a7); if (slid == 0u) dbase[7ul * (ulong)n_dim + col0] = s7; } }
 
-// ── Q4_K Shuffle-Row Direct FP32 (144 B / 256 elems, NR0=4, NSG=2 -> 8 cols/TG) ──
-#define Q4K_SR_BODY(LID_M_MASK, LID_K_SHIFT, T_STEPS, G_EXPR, KBASE_EXPR) \
+#define KQ_COAL_DEFINE(KNAME, BLK_ELEMS, BODY, STORE) \
+kernel void KNAME( \
+    device float* arena      [[buffer(0)]], \
+    constant ulong& x_off    [[buffer(1)]], \
+    constant ulong& w_off    [[buffer(2)]], \
+    constant ulong& dst_off  [[buffer(3)]], \
+    constant uint& m_dim     [[buffer(4)]], \
+    constant uint& k_dim     [[buffer(5)]], \
+    constant uint& n_dim     [[buffer(6)]], \
+    device const uchar* wbuf [[buffer(7)]], \
+    uint2 tgid  [[threadgroup_position_in_grid]], \
+    ushort sgid [[simdgroup_index_in_threadgroup]], \
+    ushort slid [[thread_index_in_simdgroup]] \
+) { \
+    const uint b_start = 0u; \
+    const uint b_end = k_dim / (BLK_ELEMS); \
+    BODY \
+    STORE((device float*)((device char*)arena + dst_off)) \
+}
+
+#define KQ_COAL_DEFINE_SK(KNAME, BLK_ELEMS, BODY, STORE) \
+kernel void KNAME( \
+    device float* arena      [[buffer(0)]], \
+    constant ulong& x_off    [[buffer(1)]], \
+    constant ulong& w_off    [[buffer(2)]], \
+    device float* scr        [[buffer(3)]], \
+    constant uint& m_dim     [[buffer(4)]], \
+    constant uint& k_dim     [[buffer(5)]], \
+    constant uint& n_dim     [[buffer(6)]], \
+    device const uchar* wbuf [[buffer(7)]], \
+    constant uint& sk        [[buffer(8)]], \
+    uint2 tgid  [[threadgroup_position_in_grid]], \
+    ushort sgid [[simdgroup_index_in_threadgroup]], \
+    ushort slid [[thread_index_in_simdgroup]] \
+) { \
+    const uint s = tgid.y; \
+    const uint nb_tot = k_dim / (BLK_ELEMS); \
+    const uint b_per_s = (nb_tot + sk - 1u) / sk; \
+    const uint b_start = s * b_per_s; \
+    const uint b_end = min(b_start + b_per_s, nb_tot); \
+    BODY \
+    STORE(scr + (ulong)s * (ulong)m_dim * (ulong)n_dim) \
+}
+
+// ── Q4_K 32-K-Lane Direct FP32 (144 B / 256 elems, 128B contiguous qs/SG) ──
+#define Q4K_UNPACK_LANE(BLK, G, QSOFF, WL, WH) \
+    { const half2 dd = *(device const half2*)(BLK); \
+      uint sc0, mn0, sc1, mn1; \
+      dq_get_scale_min_k4_pair((BLK) + 4u, (G), sc0, mn0, sc1, mn1); \
+      const uint q = as_type<uint>(uchar4(*(device const packed_uchar4*)((BLK) + (QSOFF)))); \
+      const float dl0 = float(dd.x) * float(sc0), ml0 = float(dd.y) * float(mn0); \
+      const float dl1 = float(dd.x) * float(sc1), ml1 = float(dd.y) * float(mn1); \
+      (WL) = float4(float(q & 0xFu), float((q >> 8u) & 0xFu), float((q >> 16u) & 0xFu), float((q >> 24u) & 0xFu)) * dl0 - ml0; \
+      (WH) = float4(float((q >> 4u) & 0xFu), float((q >> 12u) & 0xFu), float((q >> 20u) & 0xFu), float((q >> 28u) & 0xFu)) * dl1 - ml1; }
+
+#define Q4K_COAL_TM4_BODY \
     if (m_dim == 0u || n_dim == 0u) return; \
-    const uint col0 = (tgid.x * 2u + (uint)sgid) * 4u; \
+    const uint col0 = (tgid.x * 4u + (uint)sgid) * 2u; \
     if (col0 >= n_dim) return; \
-    const uint lid_m = (uint)slid & (LID_M_MASK); \
-    const uint lid_k = (uint)slid >> (LID_K_SHIFT); \
-    const uint base  = lid_k << (LID_K_SHIFT); \
-    const uint my_m  = min(lid_m, m_dim - 1u); \
-    const uint nb    = k_dim / DQ_QK_K; \
+    const bool ok1 = (col0 + 1u) < n_dim; \
+    const uint col1 = ok1 ? (col0 + 1u) : col0; \
+    const uint nb = k_dim / DQ_QK_K; \
     const ulong row_bytes = (ulong)nb * 144ul; \
-    device const float* x_row = (device const float*)((device char*)arena + x_off) + (ulong)my_m * k_dim; \
-    device const uchar* wb = wbuf + w_off; \
-    device const uchar* w0 = wb + (ulong)col0 * row_bytes; \
-    device const uchar* w1 = wb + (ulong)min(col0 + 1u, n_dim - 1u) * row_bytes; \
-    device const uchar* w2 = wb + (ulong)min(col0 + 2u, n_dim - 1u) * row_bytes; \
-    device const uchar* w3 = wb + (ulong)min(col0 + 3u, n_dim - 1u) * row_bytes; \
-    device const uchar* wh = wb + (ulong)min(col0 + (lid_m & 3u), n_dim - 1u) * row_bytes; \
-    const uint g      = (G_EXPR); \
-    const uint k_base = (KBASE_EXPR); \
+    const uint g = (uint)slid >> 3u; \
+    const uint l4 = ((uint)slid & 7u) * 4u; \
     const uint qs_off = 16u + (uint)slid * 4u; \
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f; \
+    device const float* x_base = (device const float*)((device char*)arena + x_off) + (64u * g + l4); \
+    device const uchar* w0 = wbuf + w_off + (ulong)col0 * row_bytes; \
+    device const uchar* w1 = wbuf + w_off + (ulong)col1 * row_bytes; \
+    float a0_0 = 0.0f, a0_1 = 0.0f, a0_2 = 0.0f, a0_3 = 0.0f; \
+    float a1_0 = 0.0f, a1_1 = 0.0f, a1_2 = 0.0f, a1_3 = 0.0f; \
     for (uint b = b_start; b < b_end; ++b) { \
         const ulong boff = (ulong)b * 144ul; \
-        const uint q0 = *(device const uint*)(w0 + boff + qs_off); \
-        const uint q1 = *(device const uint*)(w1 + boff + qs_off); \
-        const uint q2 = *(device const uint*)(w2 + boff + qs_off); \
-        const uint q3 = *(device const uint*)(w3 + boff + qs_off); \
-        device const uchar* blkh = wh + boff; \
-        const half2 ddh = *(device const half2*)blkh; \
-        uint sc0, mn0, sc1, mn1; \
-        dq_get_scale_min_k4_pair(blkh + 4u, g, sc0, mn0, sc1, mn1); \
-        const float my_dl0 = float(ddh.x) * float(sc0); \
-        const float my_dl1 = float(ddh.x) * float(sc1); \
-        const float my_ml0 = float(ddh.y) * float(mn0); \
-        const float my_ml1 = float(ddh.y) * float(mn1); \
-        float p0l = 0.0f, p0h = 0.0f, p1l = 0.0f, p1h = 0.0f; \
-        float p2l = 0.0f, p2h = 0.0f, p3l = 0.0f, p3h = 0.0f; \
-        float sxl = 0.0f, sxh = 0.0f; \
-        device const float* xb = x_row + (ulong)b * 256ul + k_base; \
-        _Pragma("unroll") \
-        for (uint t = 0u; t < (T_STEPS); ++t) { \
-            const float4 xlo = *(device const float4*)(xb + t * 4u); \
-            const float4 xhi = *(device const float4*)(xb + 32u + t * 4u); \
-            sxl += (xlo.x + xlo.y) + (xlo.z + xlo.w); \
-            sxh += (xhi.x + xhi.y) + (xhi.z + xhi.w); \
-            const ushort lane = ushort(base | t); \
-            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q0, lane)); \
-              p0l += dot(float4(qb & uchar4(0x0Fu)), xlo); \
-              p0h += dot(float4(qb >> uchar4(4u)),   xhi); } \
-            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q1, lane)); \
-              p1l += dot(float4(qb & uchar4(0x0Fu)), xlo); \
-              p1h += dot(float4(qb >> uchar4(4u)),   xhi); } \
-            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q2, lane)); \
-              p2l += dot(float4(qb & uchar4(0x0Fu)), xlo); \
-              p2h += dot(float4(qb >> uchar4(4u)),   xhi); } \
-            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q3, lane)); \
-              p3l += dot(float4(qb & uchar4(0x0Fu)), xlo); \
-              p3h += dot(float4(qb >> uchar4(4u)),   xhi); } \
-        } \
-        a0 += simd_shuffle(my_dl0, ushort(base | 0u)) * p0l + simd_shuffle(my_dl1, ushort(base | 0u)) * p0h \
-            - simd_shuffle(my_ml0, ushort(base | 0u)) * sxl - simd_shuffle(my_ml1, ushort(base | 0u)) * sxh; \
-        a1 += simd_shuffle(my_dl0, ushort(base | 1u)) * p1l + simd_shuffle(my_dl1, ushort(base | 1u)) * p1h \
-            - simd_shuffle(my_ml0, ushort(base | 1u)) * sxl - simd_shuffle(my_ml1, ushort(base | 1u)) * sxh; \
-        a2 += simd_shuffle(my_dl0, ushort(base | 2u)) * p2l + simd_shuffle(my_dl1, ushort(base | 2u)) * p2h \
-            - simd_shuffle(my_ml0, ushort(base | 2u)) * sxl - simd_shuffle(my_ml1, ushort(base | 2u)) * sxh; \
-        a3 += simd_shuffle(my_dl0, ushort(base | 3u)) * p3l + simd_shuffle(my_dl1, ushort(base | 3u)) * p3h \
-            - simd_shuffle(my_ml0, ushort(base | 3u)) * sxl - simd_shuffle(my_ml1, ushort(base | 3u)) * sxh; \
+        float4 w0l, w0h, w1l, w1h; \
+        Q4K_UNPACK_LANE(w0 + boff, g, qs_off, w0l, w0h) \
+        Q4K_UNPACK_LANE(w1 + boff, g, qs_off, w1l, w1h) \
+        KQ_COAL_ACC_TM4(x_base + (ulong)b * 256ul, 32u) \
     }
 
-#define DEFINE_Q4K_SR(KNAME, LM, LS, TS, GE, KE, RED) \
-kernel void KNAME( \
-    device float* arena      [[buffer(0)]], \
-    constant ulong& x_off    [[buffer(1)]], \
-    constant ulong& w_off    [[buffer(2)]], \
-    constant ulong& dst_off  [[buffer(3)]], \
-    constant uint& m_dim     [[buffer(4)]], \
-    constant uint& k_dim     [[buffer(5)]], \
-    constant uint& n_dim     [[buffer(6)]], \
-    device const uchar* wbuf [[buffer(7)]], \
-    uint2 tgid  [[threadgroup_position_in_grid]], \
-    ushort sgid [[simdgroup_index_in_threadgroup]], \
-    ushort slid [[thread_index_in_simdgroup]] \
-) { \
-    const uint b_start = 0u; \
-    const uint b_end = k_dim / DQ_QK_K; \
-    Q4K_SR_BODY(LM, LS, TS, GE, KE) \
-    KQ_SR_STORE_DST(RED) \
-}
-
-#define DEFINE_Q4K_SR_SK(KNAME, LM, LS, TS, GE, KE, RED) \
-kernel void KNAME( \
-    device float* arena      [[buffer(0)]], \
-    constant ulong& x_off    [[buffer(1)]], \
-    constant ulong& w_off    [[buffer(2)]], \
-    device float* scr        [[buffer(3)]], \
-    constant uint& m_dim     [[buffer(4)]], \
-    constant uint& k_dim     [[buffer(5)]], \
-    constant uint& n_dim     [[buffer(6)]], \
-    device const uchar* wbuf [[buffer(7)]], \
-    constant uint& sk        [[buffer(8)]], \
-    uint2 tgid  [[threadgroup_position_in_grid]], \
-    ushort sgid [[simdgroup_index_in_threadgroup]], \
-    ushort slid [[thread_index_in_simdgroup]] \
-) { \
-    const uint s = tgid.y; \
-    const uint nb_tot = k_dim / DQ_QK_K; \
-    const uint b_per_s = (nb_tot + sk - 1u) / sk; \
-    const uint b_start = s * b_per_s; \
-    const uint b_end = min(b_start + b_per_s, nb_tot); \
-    Q4K_SR_BODY(LM, LS, TS, GE, KE) \
-    KQ_SR_STORE_SK(RED) \
-}
-
-DEFINE_Q4K_SR(q4k_mm_f32_sg_tm4, 3u, 2u, 4u, (lid_k >> 1u), ((lid_k >> 1u) * 64u + (lid_k & 1u) * 16u), KQ_SR_REDUCE_TM4)
-DEFINE_Q4K_SR(q4k_mm_f32_sg_tm8, 7u, 3u, 8u, lid_k,         (lid_k * 64u),                              KQ_SR_REDUCE_TM8)
-DEFINE_Q4K_SR_SK(q4k_mm_f32_sg_tm4_sk, 3u, 2u, 4u, (lid_k >> 1u), ((lid_k >> 1u) * 64u + (lid_k & 1u) * 16u), KQ_SR_REDUCE_TM4)
-DEFINE_Q4K_SR_SK(q4k_mm_f32_sg_tm8_sk, 7u, 3u, 8u, lid_k,         (lid_k * 64u),                              KQ_SR_REDUCE_TM8)
-#undef Q4K_SR_BODY
-#undef DEFINE_Q4K_SR
-#undef DEFINE_Q4K_SR_SK
-
-// ── Q5_K Shuffle-Row Direct FP32 (176 B / 256 elems, NR0=4, NSG=2 -> 8 cols/TG) ──
-#define Q5K_SR_BODY(LID_M_MASK, LID_K_SHIFT, T_STEPS, G_EXPR, KBASE_EXPR, QHOFF_EXPR) \
+#define Q4K_COAL_TM8_BODY \
     if (m_dim == 0u || n_dim == 0u) return; \
-    const uint col0 = (tgid.x * 2u + (uint)sgid) * 4u; \
+    const uint col0 = tgid.x * 4u + (uint)sgid; \
     if (col0 >= n_dim) return; \
-    const uint lid_m = (uint)slid & (LID_M_MASK); \
-    const uint lid_k = (uint)slid >> (LID_K_SHIFT); \
-    const uint base  = lid_k << (LID_K_SHIFT); \
-    const uint my_m  = min(lid_m, m_dim - 1u); \
-    const uint nb    = k_dim / DQ_QK_K; \
-    const ulong row_bytes = (ulong)nb * 176ul; \
-    device const float* x_row = (device const float*)((device char*)arena + x_off) + (ulong)my_m * k_dim; \
-    device const uchar* wb = wbuf + w_off; \
-    device const uchar* w0 = wb + (ulong)col0 * row_bytes; \
-    device const uchar* w1 = wb + (ulong)min(col0 + 1u, n_dim - 1u) * row_bytes; \
-    device const uchar* w2 = wb + (ulong)min(col0 + 2u, n_dim - 1u) * row_bytes; \
-    device const uchar* w3 = wb + (ulong)min(col0 + 3u, n_dim - 1u) * row_bytes; \
-    device const uchar* wh = wb + (ulong)min(col0 + (lid_m & 3u), n_dim - 1u) * row_bytes; \
-    const uint g      = (G_EXPR); \
-    const uint k_base = (KBASE_EXPR); \
-    const uint ql_off = 48u + (uint)slid * 4u; \
-    const uint qh_off = (QHOFF_EXPR); \
-    const uchar4 sh_lo = uchar4(uchar(2u * g)); \
-    const uchar4 sh_hi = uchar4(uchar(2u * g + 1u)); \
+    const uint nb = k_dim / DQ_QK_K; \
+    const ulong row_bytes = (ulong)nb * 144ul; \
+    const uint g = (uint)slid >> 3u; \
+    const uint l4 = ((uint)slid & 7u) * 4u; \
+    const uint qs_off = 16u + (uint)slid * 4u; \
+    device const float* x_base = (device const float*)((device char*)arena + x_off) + (64u * g + l4); \
+    device const uchar* w0 = wbuf + w_off + (ulong)col0 * row_bytes; \
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f; \
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f; \
+    for (uint b = b_start; b < b_end; ++b) { \
+        float4 wl, wh; \
+        Q4K_UNPACK_LANE(w0 + (ulong)b * 144ul, g, qs_off, wl, wh) \
+        KQ_COAL_ACC_TM8(x_base + (ulong)b * 256ul, 32u) \
+    }
+
+KQ_COAL_DEFINE(q4k_mm_f32_sg_tm4, DQ_QK_K, Q4K_COAL_TM4_BODY, KQ_COAL_STORE_TM4)
+KQ_COAL_DEFINE(q4k_mm_f32_sg_tm8, DQ_QK_K, Q4K_COAL_TM8_BODY, KQ_COAL_STORE_TM8)
+KQ_COAL_DEFINE_SK(q4k_mm_f32_sg_tm4_sk, DQ_QK_K, Q4K_COAL_TM4_BODY, KQ_COAL_STORE_TM4)
+KQ_COAL_DEFINE_SK(q4k_mm_f32_sg_tm8_sk, DQ_QK_K, Q4K_COAL_TM8_BODY, KQ_COAL_STORE_TM8)
+#undef Q4K_UNPACK_LANE
+#undef Q4K_COAL_TM4_BODY
+#undef Q4K_COAL_TM8_BODY
+
+// ── Q5_K 32-K-Lane Direct FP32 (176 B / 256 elems, 128B contiguous ql/SG) ──
+#define Q5K_UNPACK_LANE(BLK, G, QLOFF, QHOFF, SHLO, SHHI, WL, WH) \
+    { const half2 dd = *(device const half2*)(BLK); \
+      uint sc0, mn0, sc1, mn1; \
+      dq_get_scale_min_k4_pair((BLK) + 4u, (G), sc0, mn0, sc1, mn1); \
+      const uint qh = as_type<uint>(uchar4(*(device const packed_uchar4*)((BLK) + (QHOFF)))); \
+      const uint ql = as_type<uint>(uchar4(*(device const packed_uchar4*)((BLK) + (QLOFF)))); \
+      const uint qhl = qh >> (SHLO); \
+      const uint qhh = qh >> (SHHI); \
+      const float dl0 = float(dd.x) * float(sc0), ml0 = float(dd.y) * float(mn0); \
+      const float dl1 = float(dd.x) * float(sc1), ml1 = float(dd.y) * float(mn1); \
+      (WL) = float4( \
+          float((ql & 0x0Fu) | ((qhl << 4u) & 0x10u)), \
+          float(((ql >> 8u) & 0x0Fu) | ((qhl >> 4u) & 0x10u)), \
+          float(((ql >> 16u) & 0x0Fu) | ((qhl >> 12u) & 0x10u)), \
+          float(((ql >> 24u) & 0x0Fu) | ((qhl >> 20u) & 0x10u))) * dl0 - ml0; \
+      (WH) = float4( \
+          float(((ql >> 4u) & 0x0Fu) | ((qhh << 4u) & 0x10u)), \
+          float(((ql >> 12u) & 0x0Fu) | ((qhh >> 4u) & 0x10u)), \
+          float(((ql >> 20u) & 0x0Fu) | ((qhh >> 12u) & 0x10u)), \
+          float(((ql >> 28u) & 0x0Fu) | ((qhh >> 20u) & 0x10u))) * dl1 - ml1; }
+
+#define Q5K_COAL_TM4_BODY \
+    if (m_dim == 0u || n_dim == 0u) return; \
+    const uint col0 = (tgid.x * 4u + (uint)sgid) * 2u; \
+    if (col0 >= n_dim) return; \
+    const bool ok1 = (col0 + 1u) < n_dim; \
+    const uint col1 = ok1 ? (col0 + 1u) : col0; \
+    const uint nb = k_dim / DQ_QK_K; \
+    const ulong row_bytes = (ulong)nb * 176ul; \
+    const uint g = (uint)slid >> 3u; \
+    const uint l4 = ((uint)slid & 7u) * 4u; \
+    const uint ql_off = 48u + (uint)slid * 4u; \
+    const uint qh_off = 16u + l4; \
+    const uint sh_lo = 2u * g; \
+    const uint sh_hi = 2u * g + 1u; \
+    device const float* x_base = (device const float*)((device char*)arena + x_off) + (64u * g + l4); \
+    device const uchar* w0 = wbuf + w_off + (ulong)col0 * row_bytes; \
+    device const uchar* w1 = wbuf + w_off + (ulong)col1 * row_bytes; \
+    float a0_0 = 0.0f, a0_1 = 0.0f, a0_2 = 0.0f, a0_3 = 0.0f; \
+    float a1_0 = 0.0f, a1_1 = 0.0f, a1_2 = 0.0f, a1_3 = 0.0f; \
     for (uint b = b_start; b < b_end; ++b) { \
         const ulong boff = (ulong)b * 176ul; \
-        const uint ql0 = *(device const uint*)(w0 + boff + ql_off); \
-        const uint qh0 = *(device const uint*)(w0 + boff + qh_off); \
-        const uint ql1 = *(device const uint*)(w1 + boff + ql_off); \
-        const uint qh1 = *(device const uint*)(w1 + boff + qh_off); \
-        const uint ql2 = *(device const uint*)(w2 + boff + ql_off); \
-        const uint qh2 = *(device const uint*)(w2 + boff + qh_off); \
-        const uint ql3 = *(device const uint*)(w3 + boff + ql_off); \
-        const uint qh3 = *(device const uint*)(w3 + boff + qh_off); \
-        device const uchar* blkh = wh + boff; \
-        const half2 ddh = *(device const half2*)blkh; \
-        uint sc0, mn0, sc1, mn1; \
-        dq_get_scale_min_k4_pair(blkh + 4u, g, sc0, mn0, sc1, mn1); \
-        const float my_dl0 = float(ddh.x) * float(sc0); \
-        const float my_dl1 = float(ddh.x) * float(sc1); \
-        const float my_ml0 = float(ddh.y) * float(mn0); \
-        const float my_ml1 = float(ddh.y) * float(mn1); \
-        float p0l = 0.0f, p0h = 0.0f, p1l = 0.0f, p1h = 0.0f; \
-        float p2l = 0.0f, p2h = 0.0f, p3l = 0.0f, p3h = 0.0f; \
-        float sxl = 0.0f, sxh = 0.0f; \
-        device const float* xb = x_row + (ulong)b * 256ul + k_base; \
-        _Pragma("unroll") \
-        for (uint t = 0u; t < (T_STEPS); ++t) { \
-            const float4 xlo = *(device const float4*)(xb + t * 4u); \
-            const float4 xhi = *(device const float4*)(xb + 32u + t * 4u); \
-            sxl += (xlo.x + xlo.y) + (xlo.z + xlo.w); \
-            sxh += (xhi.x + xhi.y) + (xhi.z + xhi.w); \
-            const ushort lane = ushort(base | t); \
-            { const uchar4 l4 = as_type<uchar4>(simd_shuffle(ql0, lane)); \
-              const uchar4 h4 = as_type<uchar4>(simd_shuffle(qh0, lane)); \
-              const uchar4 lo5 = (l4 & uchar4(0x0Fu)) | (((h4 >> sh_lo) & uchar4(1u)) << uchar4(4u)); \
-              const uchar4 hi5 = (l4 >> uchar4(4u))   | (((h4 >> sh_hi) & uchar4(1u)) << uchar4(4u)); \
-              p0l += dot(float4(lo5), xlo); p0h += dot(float4(hi5), xhi); } \
-            { const uchar4 l4 = as_type<uchar4>(simd_shuffle(ql1, lane)); \
-              const uchar4 h4 = as_type<uchar4>(simd_shuffle(qh1, lane)); \
-              const uchar4 lo5 = (l4 & uchar4(0x0Fu)) | (((h4 >> sh_lo) & uchar4(1u)) << uchar4(4u)); \
-              const uchar4 hi5 = (l4 >> uchar4(4u))   | (((h4 >> sh_hi) & uchar4(1u)) << uchar4(4u)); \
-              p1l += dot(float4(lo5), xlo); p1h += dot(float4(hi5), xhi); } \
-            { const uchar4 l4 = as_type<uchar4>(simd_shuffle(ql2, lane)); \
-              const uchar4 h4 = as_type<uchar4>(simd_shuffle(qh2, lane)); \
-              const uchar4 lo5 = (l4 & uchar4(0x0Fu)) | (((h4 >> sh_lo) & uchar4(1u)) << uchar4(4u)); \
-              const uchar4 hi5 = (l4 >> uchar4(4u))   | (((h4 >> sh_hi) & uchar4(1u)) << uchar4(4u)); \
-              p2l += dot(float4(lo5), xlo); p2h += dot(float4(hi5), xhi); } \
-            { const uchar4 l4 = as_type<uchar4>(simd_shuffle(ql3, lane)); \
-              const uchar4 h4 = as_type<uchar4>(simd_shuffle(qh3, lane)); \
-              const uchar4 lo5 = (l4 & uchar4(0x0Fu)) | (((h4 >> sh_lo) & uchar4(1u)) << uchar4(4u)); \
-              const uchar4 hi5 = (l4 >> uchar4(4u))   | (((h4 >> sh_hi) & uchar4(1u)) << uchar4(4u)); \
-              p3l += dot(float4(lo5), xlo); p3h += dot(float4(hi5), xhi); } \
-        } \
-        a0 += simd_shuffle(my_dl0, ushort(base | 0u)) * p0l + simd_shuffle(my_dl1, ushort(base | 0u)) * p0h \
-            - simd_shuffle(my_ml0, ushort(base | 0u)) * sxl - simd_shuffle(my_ml1, ushort(base | 0u)) * sxh; \
-        a1 += simd_shuffle(my_dl0, ushort(base | 1u)) * p1l + simd_shuffle(my_dl1, ushort(base | 1u)) * p1h \
-            - simd_shuffle(my_ml0, ushort(base | 1u)) * sxl - simd_shuffle(my_ml1, ushort(base | 1u)) * sxh; \
-        a2 += simd_shuffle(my_dl0, ushort(base | 2u)) * p2l + simd_shuffle(my_dl1, ushort(base | 2u)) * p2h \
-            - simd_shuffle(my_ml0, ushort(base | 2u)) * sxl - simd_shuffle(my_ml1, ushort(base | 2u)) * sxh; \
-        a3 += simd_shuffle(my_dl0, ushort(base | 3u)) * p3l + simd_shuffle(my_dl1, ushort(base | 3u)) * p3h \
-            - simd_shuffle(my_ml0, ushort(base | 3u)) * sxl - simd_shuffle(my_ml1, ushort(base | 3u)) * sxh; \
+        float4 w0l, w0h, w1l, w1h; \
+        Q5K_UNPACK_LANE(w0 + boff, g, ql_off, qh_off, sh_lo, sh_hi, w0l, w0h) \
+        Q5K_UNPACK_LANE(w1 + boff, g, ql_off, qh_off, sh_lo, sh_hi, w1l, w1h) \
+        KQ_COAL_ACC_TM4(x_base + (ulong)b * 256ul, 32u) \
     }
 
-#define DEFINE_Q5K_SR(KNAME, LM, LS, TS, GE, KE, QHE, RED) \
-kernel void KNAME( \
-    device float* arena      [[buffer(0)]], \
-    constant ulong& x_off    [[buffer(1)]], \
-    constant ulong& w_off    [[buffer(2)]], \
-    constant ulong& dst_off  [[buffer(3)]], \
-    constant uint& m_dim     [[buffer(4)]], \
-    constant uint& k_dim     [[buffer(5)]], \
-    constant uint& n_dim     [[buffer(6)]], \
-    device const uchar* wbuf [[buffer(7)]], \
-    uint2 tgid  [[threadgroup_position_in_grid]], \
-    ushort sgid [[simdgroup_index_in_threadgroup]], \
-    ushort slid [[thread_index_in_simdgroup]] \
-) { \
-    const uint b_start = 0u; \
-    const uint b_end = k_dim / DQ_QK_K; \
-    Q5K_SR_BODY(LM, LS, TS, GE, KE, QHE) \
-    KQ_SR_STORE_DST(RED) \
-}
-
-#define DEFINE_Q5K_SR_SK(KNAME, LM, LS, TS, GE, KE, QHE, RED) \
-kernel void KNAME( \
-    device float* arena      [[buffer(0)]], \
-    constant ulong& x_off    [[buffer(1)]], \
-    constant ulong& w_off    [[buffer(2)]], \
-    device float* scr        [[buffer(3)]], \
-    constant uint& m_dim     [[buffer(4)]], \
-    constant uint& k_dim     [[buffer(5)]], \
-    constant uint& n_dim     [[buffer(6)]], \
-    device const uchar* wbuf [[buffer(7)]], \
-    constant uint& sk        [[buffer(8)]], \
-    uint2 tgid  [[threadgroup_position_in_grid]], \
-    ushort sgid [[simdgroup_index_in_threadgroup]], \
-    ushort slid [[thread_index_in_simdgroup]] \
-) { \
-    const uint s = tgid.y; \
-    const uint nb_tot = k_dim / DQ_QK_K; \
-    const uint b_per_s = (nb_tot + sk - 1u) / sk; \
-    const uint b_start = s * b_per_s; \
-    const uint b_end = min(b_start + b_per_s, nb_tot); \
-    Q5K_SR_BODY(LM, LS, TS, GE, KE, QHE) \
-    KQ_SR_STORE_SK(RED) \
-}
-
-DEFINE_Q5K_SR(q5k_mm_f32_sg_tm4, 3u, 2u, 4u, (lid_k >> 1u), ((lid_k >> 1u) * 64u + (lid_k & 1u) * 16u), (16u + (lid_k & 1u) * 16u + lid_m * 4u), KQ_SR_REDUCE_TM4)
-DEFINE_Q5K_SR(q5k_mm_f32_sg_tm8, 7u, 3u, 8u, lid_k,         (lid_k * 64u),                              (16u + lid_m * 4u),                      KQ_SR_REDUCE_TM8)
-DEFINE_Q5K_SR_SK(q5k_mm_f32_sg_tm4_sk, 3u, 2u, 4u, (lid_k >> 1u), ((lid_k >> 1u) * 64u + (lid_k & 1u) * 16u), (16u + (lid_k & 1u) * 16u + lid_m * 4u), KQ_SR_REDUCE_TM4)
-DEFINE_Q5K_SR_SK(q5k_mm_f32_sg_tm8_sk, 7u, 3u, 8u, lid_k,         (lid_k * 64u),                              (16u + lid_m * 4u),                      KQ_SR_REDUCE_TM8)
-#undef Q5K_SR_BODY
-#undef DEFINE_Q5K_SR
-#undef DEFINE_Q5K_SR_SK
-
-// ── Q6_K Shuffle-Row Direct FP32 (210 B / 256 elems, NR0=4, NSG=2 -> 8 cols/TG) ──
-#define Q6K_SR_DOT4(QL_V, QH_V, XLO, XHI, PL, PH) \
-    { const uchar4 l4 = as_type<uchar4>((QL_V)); \
-      const uchar4 h4 = as_type<uchar4>((QH_V)); \
-      const uchar4 lo6 = (l4 & uchar4(0x0Fu)) | (((h4 >> sh_lo) & uchar4(3u)) << uchar4(4u)); \
-      const uchar4 hi6 = (l4 >> uchar4(4u))   | (((h4 >> sh_hi) & uchar4(3u)) << uchar4(4u)); \
-      (PL) += dot(float4(int4(lo6) - int4(32)), (XLO)); \
-      (PH) += dot(float4(int4(hi6) - int4(32)), (XHI)); }
-
-#define Q6K_SR_TM4_BODY \
+#define Q5K_COAL_TM8_BODY \
     if (m_dim == 0u || n_dim == 0u) return; \
-    const uint col0 = (tgid.x * 2u + (uint)sgid) * 4u; \
+    const uint col0 = tgid.x * 4u + (uint)sgid; \
     if (col0 >= n_dim) return; \
-    const uint lid_m = (uint)slid & 3u; \
-    const uint lid_k = (uint)slid >> 2u; \
-    const uint base  = lid_k << 2u; \
-    const uint my_m  = min(lid_m, m_dim - 1u); \
-    const uint nb    = k_dim / DQ_QK_K; \
-    const ulong row_bytes = (ulong)nb * 210ul; \
-    device const float* x_row = (device const float*)((device char*)arena + x_off) + (ulong)my_m * k_dim; \
-    device const uchar* wb = wbuf + w_off; \
-    device const uchar* w0 = wb + (ulong)col0 * row_bytes; \
-    device const uchar* w1 = wb + (ulong)min(col0 + 1u, n_dim - 1u) * row_bytes; \
-    device const uchar* w2 = wb + (ulong)min(col0 + 2u, n_dim - 1u) * row_bytes; \
-    device const uchar* w3 = wb + (ulong)min(col0 + 3u, n_dim - 1u) * row_bytes; \
-    device const uchar* wh = wb + (ulong)min(col0 + lid_m, n_dim - 1u) * row_bytes; \
-    const uint ip     = lid_k >> 2u; \
-    const uint side   = (lid_k >> 1u) & 1u; \
-    const uint half16 = lid_k & 1u; \
-    const uint ql_off = (uint)slid * 4u; \
-    const uint qh_off = 128u + 32u * ip + 16u * half16 + lid_m * 4u; \
-    const uint sc_off = 192u + 8u * ip + 2u * side + half16; \
-    const uint k_base = 128u * ip + 32u * side + 16u * half16; \
-    const uchar4 sh_lo = uchar4(uchar(side * 2u)); \
-    const uchar4 sh_hi = uchar4(uchar(side * 2u + 4u)); \
+    const uint nb = k_dim / DQ_QK_K; \
+    const ulong row_bytes = (ulong)nb * 176ul; \
+    const uint g = (uint)slid >> 3u; \
+    const uint l4 = ((uint)slid & 7u) * 4u; \
+    const uint ql_off = 48u + (uint)slid * 4u; \
+    const uint qh_off = 16u + l4; \
+    const uint sh_lo = 2u * g; \
+    const uint sh_hi = 2u * g + 1u; \
+    device const float* x_base = (device const float*)((device char*)arena + x_off) + (64u * g + l4); \
+    device const uchar* w0 = wbuf + w_off + (ulong)col0 * row_bytes; \
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f; \
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f; \
+    for (uint b = b_start; b < b_end; ++b) { \
+        float4 wl, wh; \
+        Q5K_UNPACK_LANE(w0 + (ulong)b * 176ul, g, ql_off, qh_off, sh_lo, sh_hi, wl, wh) \
+        KQ_COAL_ACC_TM8(x_base + (ulong)b * 256ul, 32u) \
+    }
+
+KQ_COAL_DEFINE(q5k_mm_f32_sg_tm4, DQ_QK_K, Q5K_COAL_TM4_BODY, KQ_COAL_STORE_TM4)
+KQ_COAL_DEFINE(q5k_mm_f32_sg_tm8, DQ_QK_K, Q5K_COAL_TM8_BODY, KQ_COAL_STORE_TM8)
+KQ_COAL_DEFINE_SK(q5k_mm_f32_sg_tm4_sk, DQ_QK_K, Q5K_COAL_TM4_BODY, KQ_COAL_STORE_TM4)
+KQ_COAL_DEFINE_SK(q5k_mm_f32_sg_tm8_sk, DQ_QK_K, Q5K_COAL_TM8_BODY, KQ_COAL_STORE_TM8)
+#undef Q5K_UNPACK_LANE
+#undef Q5K_COAL_TM4_BODY
+#undef Q5K_COAL_TM8_BODY
+
+// ── Q6_K 32-K-Lane Direct FP32 (210 B / 256 elems, matching winning hc_collapse_q6_k) ──
+#define Q6K_UNPACK_LANE(BLK, QLOFF, QHOFF, SCOFF, SHLO, SHHI, WL, WH) \
+    { const float dall = dq_read_f16((BLK), 208u); \
+      const float dl0 = dall * float(((device const char*)(BLK))[(SCOFF)]); \
+      const float dl1 = dall * float(((device const char*)(BLK))[(SCOFF) + 4u]); \
+      const uchar4 ql = uchar4(*(device const packed_uchar4*)((BLK) + (QLOFF))); \
+      const uchar4 qh = uchar4(*(device const packed_uchar4*)((BLK) + (QHOFF))); \
+      (WL) = float4( \
+          float(int((ql.x & 0x0Fu) | (((qh.x >> (SHLO)) & 3u) << 4u)) - 32), \
+          float(int((ql.y & 0x0Fu) | (((qh.y >> (SHLO)) & 3u) << 4u)) - 32), \
+          float(int((ql.z & 0x0Fu) | (((qh.z >> (SHLO)) & 3u) << 4u)) - 32), \
+          float(int((ql.w & 0x0Fu) | (((qh.w >> (SHLO)) & 3u) << 4u)) - 32)) * dl0; \
+      (WH) = float4( \
+          float(int((ql.x >> 4u) | (((qh.x >> (SHHI)) & 3u) << 4u)) - 32), \
+          float(int((ql.y >> 4u) | (((qh.y >> (SHHI)) & 3u) << 4u)) - 32), \
+          float(int((ql.z >> 4u) | (((qh.z >> (SHHI)) & 3u) << 4u)) - 32), \
+          float(int((ql.w >> 4u) | (((qh.w >> (SHHI)) & 3u) << 4u)) - 32)) * dl1; }
+
+#define Q6K_COAL_TM4_BODY \
+    if (m_dim == 0u || n_dim == 0u) return; \
+    const uint col0 = (tgid.x * 4u + (uint)sgid) * 2u; \
+    if (col0 >= n_dim) return; \
+    const bool ok1 = (col0 + 1u) < n_dim; \
+    const uint col1 = ok1 ? (col0 + 1u) : col0; \
+    const uint nb = k_dim / DQ_QK_K; \
+    const ulong row_bytes = (ulong)nb * 210ul; \
+    const uint ip = (uint)slid >> 4u; \
+    const uint side = ((uint)slid >> 3u) & 1u; \
+    const uint l0 = ((uint)slid & 7u) * 4u; \
+    const uint ql_off = (uint)slid * 4u; \
+    const uint qh_off = 128u + 32u * ip + l0; \
+    const uint sc_off = 192u + 8u * ip + (l0 >> 4u) + 2u * side; \
+    const uint sh_lo = side * 2u; \
+    const uint sh_hi = side * 2u + 4u; \
+    device const float* x_base = (device const float*)((device char*)arena + x_off) + (128u * ip + 32u * side + l0); \
+    device const uchar* w0 = wbuf + w_off + (ulong)col0 * row_bytes; \
+    device const uchar* w1 = wbuf + w_off + (ulong)col1 * row_bytes; \
+    float a0_0 = 0.0f, a0_1 = 0.0f, a0_2 = 0.0f, a0_3 = 0.0f; \
+    float a1_0 = 0.0f, a1_1 = 0.0f, a1_2 = 0.0f, a1_3 = 0.0f; \
     for (uint b = b_start; b < b_end; ++b) { \
         const ulong boff = (ulong)b * 210ul; \
-        const uint ql0 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w0 + boff + ql_off))); \
-        const uint qh0 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w0 + boff + qh_off))); \
-        const uint ql1 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w1 + boff + ql_off))); \
-        const uint qh1 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w1 + boff + qh_off))); \
-        const uint ql2 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w2 + boff + ql_off))); \
-        const uint qh2 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w2 + boff + qh_off))); \
-        const uint ql3 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w3 + boff + ql_off))); \
-        const uint qh3 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w3 + boff + qh_off))); \
-        device const uchar* blkh = wh + boff; \
-        const float dall = dq_read_f16(blkh, 208u); \
-        const float my_dl0 = dall * float(((device const char*)blkh)[sc_off]); \
-        const float my_dl1 = dall * float(((device const char*)blkh)[sc_off + 4u]); \
-        float p0l = 0.0f, p0h = 0.0f, p1l = 0.0f, p1h = 0.0f; \
-        float p2l = 0.0f, p2h = 0.0f, p3l = 0.0f, p3h = 0.0f; \
-        device const float* xb = x_row + (ulong)b * 256ul + k_base; \
-        _Pragma("unroll") \
-        for (uint t = 0u; t < 4u; ++t) { \
-            const float4 xlo = *(device const float4*)(xb + t * 4u); \
-            const float4 xhi = *(device const float4*)(xb + 64u + t * 4u); \
-            const ushort lane = ushort(base | t); \
-            Q6K_SR_DOT4(simd_shuffle(ql0, lane), simd_shuffle(qh0, lane), xlo, xhi, p0l, p0h) \
-            Q6K_SR_DOT4(simd_shuffle(ql1, lane), simd_shuffle(qh1, lane), xlo, xhi, p1l, p1h) \
-            Q6K_SR_DOT4(simd_shuffle(ql2, lane), simd_shuffle(qh2, lane), xlo, xhi, p2l, p2h) \
-            Q6K_SR_DOT4(simd_shuffle(ql3, lane), simd_shuffle(qh3, lane), xlo, xhi, p3l, p3h) \
-        } \
-        a0 += simd_shuffle(my_dl0, ushort(base | 0u)) * p0l + simd_shuffle(my_dl1, ushort(base | 0u)) * p0h; \
-        a1 += simd_shuffle(my_dl0, ushort(base | 1u)) * p1l + simd_shuffle(my_dl1, ushort(base | 1u)) * p1h; \
-        a2 += simd_shuffle(my_dl0, ushort(base | 2u)) * p2l + simd_shuffle(my_dl1, ushort(base | 2u)) * p2h; \
-        a3 += simd_shuffle(my_dl0, ushort(base | 3u)) * p3l + simd_shuffle(my_dl1, ushort(base | 3u)) * p3h; \
+        float4 w0l, w0h, w1l, w1h; \
+        Q6K_UNPACK_LANE(w0 + boff, ql_off, qh_off, sc_off, sh_lo, sh_hi, w0l, w0h) \
+        Q6K_UNPACK_LANE(w1 + boff, ql_off, qh_off, sc_off, sh_lo, sh_hi, w1l, w1h) \
+        KQ_COAL_ACC_TM4(x_base + (ulong)b * 256ul, 64u) \
     }
 
-#define Q6K_SR_TM8_BODY \
+#define Q6K_COAL_TM8_BODY \
     if (m_dim == 0u || n_dim == 0u) return; \
-    const uint col0 = (tgid.x * 2u + (uint)sgid) * 4u; \
+    const uint col0 = tgid.x * 4u + (uint)sgid; \
     if (col0 >= n_dim) return; \
-    const uint lid_m = (uint)slid & 7u; \
-    const uint lid_k = (uint)slid >> 3u; \
-    const uint base  = lid_k << 3u; \
-    const uint my_m  = min(lid_m, m_dim - 1u); \
-    const uint nb    = k_dim / DQ_QK_K; \
+    const uint nb = k_dim / DQ_QK_K; \
     const ulong row_bytes = (ulong)nb * 210ul; \
-    device const float* x_row = (device const float*)((device char*)arena + x_off) + (ulong)my_m * k_dim; \
-    device const uchar* wb = wbuf + w_off; \
-    device const uchar* w0 = wb + (ulong)col0 * row_bytes; \
-    device const uchar* w1 = wb + (ulong)min(col0 + 1u, n_dim - 1u) * row_bytes; \
-    device const uchar* w2 = wb + (ulong)min(col0 + 2u, n_dim - 1u) * row_bytes; \
-    device const uchar* w3 = wb + (ulong)min(col0 + 3u, n_dim - 1u) * row_bytes; \
-    device const uchar* wh = wb + (ulong)min(col0 + (lid_m & 3u), n_dim - 1u) * row_bytes; \
-    const uint ip     = lid_k >> 1u; \
-    const uint side   = lid_k & 1u; \
+    const uint ip = (uint)slid >> 4u; \
+    const uint side = ((uint)slid >> 3u) & 1u; \
+    const uint l0 = ((uint)slid & 7u) * 4u; \
     const uint ql_off = (uint)slid * 4u; \
-    const uint qh_off = 128u + 32u * ip + lid_m * 4u; \
-    const uint sc_off = 192u + 8u * ip + 2u * side; \
-    const uint k_base = 128u * ip + 32u * side; \
-    const uchar4 sh_lo = uchar4(uchar(side * 2u)); \
-    const uchar4 sh_hi = uchar4(uchar(side * 2u + 4u)); \
+    const uint qh_off = 128u + 32u * ip + l0; \
+    const uint sc_off = 192u + 8u * ip + (l0 >> 4u) + 2u * side; \
+    const uint sh_lo = side * 2u; \
+    const uint sh_hi = side * 2u + 4u; \
+    device const float* x_base = (device const float*)((device char*)arena + x_off) + (128u * ip + 32u * side + l0); \
+    device const uchar* w0 = wbuf + w_off + (ulong)col0 * row_bytes; \
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f; \
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f; \
     for (uint b = b_start; b < b_end; ++b) { \
-        const ulong boff = (ulong)b * 210ul; \
-        const uint ql0 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w0 + boff + ql_off))); \
-        const uint qh0 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w0 + boff + qh_off))); \
-        const uint ql1 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w1 + boff + ql_off))); \
-        const uint qh1 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w1 + boff + qh_off))); \
-        const uint ql2 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w2 + boff + ql_off))); \
-        const uint qh2 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w2 + boff + qh_off))); \
-        const uint ql3 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w3 + boff + ql_off))); \
-        const uint qh3 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w3 + boff + qh_off))); \
-        device const uchar* blkh = wh + boff; \
-        const float dall = dq_read_f16(blkh, 208u); \
-        device const char* sch = (device const char*)blkh + sc_off; \
-        const float my_dl0a = dall * float(sch[0]); \
-        const float my_dl1a = dall * float(sch[4]); \
-        const float my_dl0b = dall * float(sch[1]); \
-        const float my_dl1b = dall * float(sch[5]); \
-        device const float* xb = x_row + (ulong)b * 256ul + k_base; \
-        { \
-            float p0l = 0.0f, p0h = 0.0f, p1l = 0.0f, p1h = 0.0f; \
-            float p2l = 0.0f, p2h = 0.0f, p3l = 0.0f, p3h = 0.0f; \
-            _Pragma("unroll") \
-            for (uint t = 0u; t < 4u; ++t) { \
-                const float4 xlo = *(device const float4*)(xb + t * 4u); \
-                const float4 xhi = *(device const float4*)(xb + 64u + t * 4u); \
-                const ushort lane = ushort(base | t); \
-                Q6K_SR_DOT4(simd_shuffle(ql0, lane), simd_shuffle(qh0, lane), xlo, xhi, p0l, p0h) \
-                Q6K_SR_DOT4(simd_shuffle(ql1, lane), simd_shuffle(qh1, lane), xlo, xhi, p1l, p1h) \
-                Q6K_SR_DOT4(simd_shuffle(ql2, lane), simd_shuffle(qh2, lane), xlo, xhi, p2l, p2h) \
-                Q6K_SR_DOT4(simd_shuffle(ql3, lane), simd_shuffle(qh3, lane), xlo, xhi, p3l, p3h) \
-            } \
-            a0 += simd_shuffle(my_dl0a, ushort(base | 0u)) * p0l + simd_shuffle(my_dl1a, ushort(base | 0u)) * p0h; \
-            a1 += simd_shuffle(my_dl0a, ushort(base | 1u)) * p1l + simd_shuffle(my_dl1a, ushort(base | 1u)) * p1h; \
-            a2 += simd_shuffle(my_dl0a, ushort(base | 2u)) * p2l + simd_shuffle(my_dl1a, ushort(base | 2u)) * p2h; \
-            a3 += simd_shuffle(my_dl0a, ushort(base | 3u)) * p3l + simd_shuffle(my_dl1a, ushort(base | 3u)) * p3h; \
-        } \
-        { \
-            float p0l = 0.0f, p0h = 0.0f, p1l = 0.0f, p1h = 0.0f; \
-            float p2l = 0.0f, p2h = 0.0f, p3l = 0.0f, p3h = 0.0f; \
-            _Pragma("unroll") \
-            for (uint t = 4u; t < 8u; ++t) { \
-                const float4 xlo = *(device const float4*)(xb + t * 4u); \
-                const float4 xhi = *(device const float4*)(xb + 64u + t * 4u); \
-                const ushort lane = ushort(base | t); \
-                Q6K_SR_DOT4(simd_shuffle(ql0, lane), simd_shuffle(qh0, lane), xlo, xhi, p0l, p0h) \
-                Q6K_SR_DOT4(simd_shuffle(ql1, lane), simd_shuffle(qh1, lane), xlo, xhi, p1l, p1h) \
-                Q6K_SR_DOT4(simd_shuffle(ql2, lane), simd_shuffle(qh2, lane), xlo, xhi, p2l, p2h) \
-                Q6K_SR_DOT4(simd_shuffle(ql3, lane), simd_shuffle(qh3, lane), xlo, xhi, p3l, p3h) \
-            } \
-            a0 += simd_shuffle(my_dl0b, ushort(base | 0u)) * p0l + simd_shuffle(my_dl1b, ushort(base | 0u)) * p0h; \
-            a1 += simd_shuffle(my_dl0b, ushort(base | 1u)) * p1l + simd_shuffle(my_dl1b, ushort(base | 1u)) * p1h; \
-            a2 += simd_shuffle(my_dl0b, ushort(base | 2u)) * p2l + simd_shuffle(my_dl1b, ushort(base | 2u)) * p2h; \
-            a3 += simd_shuffle(my_dl0b, ushort(base | 3u)) * p3l + simd_shuffle(my_dl1b, ushort(base | 3u)) * p3h; \
-        } \
+        float4 wl, wh; \
+        Q6K_UNPACK_LANE(w0 + (ulong)b * 210ul, ql_off, qh_off, sc_off, sh_lo, sh_hi, wl, wh) \
+        KQ_COAL_ACC_TM8(x_base + (ulong)b * 256ul, 64u) \
     }
 
-#define DEFINE_Q6K_SR(KNAME, BODY, RED) \
-kernel void KNAME( \
-    device float* arena      [[buffer(0)]], \
-    constant ulong& x_off    [[buffer(1)]], \
-    constant ulong& w_off    [[buffer(2)]], \
-    constant ulong& dst_off  [[buffer(3)]], \
-    constant uint& m_dim     [[buffer(4)]], \
-    constant uint& k_dim     [[buffer(5)]], \
-    constant uint& n_dim     [[buffer(6)]], \
-    device const uchar* wbuf [[buffer(7)]], \
-    uint2 tgid  [[threadgroup_position_in_grid]], \
-    ushort sgid [[simdgroup_index_in_threadgroup]], \
-    ushort slid [[thread_index_in_simdgroup]] \
-) { \
-    const uint b_start = 0u; \
-    const uint b_end = k_dim / DQ_QK_K; \
-    BODY \
-    KQ_SR_STORE_DST(RED) \
-}
+KQ_COAL_DEFINE(q6k_mm_f32_sg_tm4, DQ_QK_K, Q6K_COAL_TM4_BODY, KQ_COAL_STORE_TM4)
+KQ_COAL_DEFINE(q6k_mm_f32_sg_tm8, DQ_QK_K, Q6K_COAL_TM8_BODY, KQ_COAL_STORE_TM8)
+KQ_COAL_DEFINE_SK(q6k_mm_f32_sg_tm4_sk, DQ_QK_K, Q6K_COAL_TM4_BODY, KQ_COAL_STORE_TM4)
+KQ_COAL_DEFINE_SK(q6k_mm_f32_sg_tm8_sk, DQ_QK_K, Q6K_COAL_TM8_BODY, KQ_COAL_STORE_TM8)
+#undef Q6K_UNPACK_LANE
+#undef Q6K_COAL_TM4_BODY
+#undef Q6K_COAL_TM8_BODY
 
-#define DEFINE_Q6K_SR_SK(KNAME, BODY, RED) \
-kernel void KNAME( \
-    device float* arena      [[buffer(0)]], \
-    constant ulong& x_off    [[buffer(1)]], \
-    constant ulong& w_off    [[buffer(2)]], \
-    device float* scr        [[buffer(3)]], \
-    constant uint& m_dim     [[buffer(4)]], \
-    constant uint& k_dim     [[buffer(5)]], \
-    constant uint& n_dim     [[buffer(6)]], \
-    device const uchar* wbuf [[buffer(7)]], \
-    constant uint& sk        [[buffer(8)]], \
-    uint2 tgid  [[threadgroup_position_in_grid]], \
-    ushort sgid [[simdgroup_index_in_threadgroup]], \
-    ushort slid [[thread_index_in_simdgroup]] \
-) { \
-    const uint s = tgid.y; \
-    const uint nb_tot = k_dim / DQ_QK_K; \
-    const uint b_per_s = (nb_tot + sk - 1u) / sk; \
-    const uint b_start = s * b_per_s; \
-    const uint b_end = min(b_start + b_per_s, nb_tot); \
-    BODY \
-    KQ_SR_STORE_SK(RED) \
-}
-
-DEFINE_Q6K_SR(q6k_mm_f32_sg_tm4, Q6K_SR_TM4_BODY, KQ_SR_REDUCE_TM4)
-DEFINE_Q6K_SR(q6k_mm_f32_sg_tm8, Q6K_SR_TM8_BODY, KQ_SR_REDUCE_TM8)
-DEFINE_Q6K_SR_SK(q6k_mm_f32_sg_tm4_sk, Q6K_SR_TM4_BODY, KQ_SR_REDUCE_TM4)
-DEFINE_Q6K_SR_SK(q6k_mm_f32_sg_tm8_sk, Q6K_SR_TM8_BODY, KQ_SR_REDUCE_TM8)
-#undef Q6K_SR_DOT4
-#undef Q6K_SR_TM4_BODY
-#undef Q6K_SR_TM8_BODY
-#undef DEFINE_Q6K_SR
-#undef DEFINE_Q6K_SR_SK
-
-// ── IQ4_XS Shuffle-Row Direct FP32 (136 B / 256 elems, NR0=4, NSG=2 -> 8 cols/TG) ──
-#define IQ4XS_DOT4(Q_VAL, XLO, XHI, ACC) \
-    { const uchar4 qb = as_type<uchar4>((Q_VAL)); \
-      const float4 wl = float4(kvalues_iq4nl_f[qb.x & 0x0Fu], kvalues_iq4nl_f[qb.y & 0x0Fu], \
-                               kvalues_iq4nl_f[qb.z & 0x0Fu], kvalues_iq4nl_f[qb.w & 0x0Fu]); \
-      const float4 wh = float4(kvalues_iq4nl_f[qb.x >> 4u],   kvalues_iq4nl_f[qb.y >> 4u], \
-                               kvalues_iq4nl_f[qb.z >> 4u],   kvalues_iq4nl_f[qb.w >> 4u]); \
-      (ACC) += dot(wl, (XLO)) + dot(wh, (XHI)); }
-
-#define IQ4XS_SR_TM4_BODY \
+// ── IQ4_XS 32-K-Lane Direct FP32 (136 B / 256 elems, 128B contiguous qs/SG) ──
+#define IQ4XS_COAL_TM4_BODY \
     if (m_dim == 0u || n_dim == 0u) return; \
-    const uint col0 = (tgid.x * 2u + (uint)sgid) * 4u; \
+    const uint col0 = (tgid.x * 4u + (uint)sgid) * 2u; \
     if (col0 >= n_dim) return; \
-    const uint lid_m = (uint)slid & 3u; \
-    const uint lid_k = (uint)slid >> 2u; \
-    const uint base  = lid_k << 2u; \
-    const uint my_m  = min(lid_m, m_dim - 1u); \
-    const uint nb    = k_dim / DQ_QK_K; \
+    const bool ok1 = (col0 + 1u) < n_dim; \
+    const uint col1 = ok1 ? (col0 + 1u) : col0; \
+    const uint nb = k_dim / DQ_QK_K; \
     const ulong row_bytes = (ulong)nb * 136ul; \
-    device const float* x_row = (device const float*)((device char*)arena + x_off) + (ulong)my_m * k_dim; \
-    device const uchar* wb = wbuf + w_off; \
-    device const uchar* w0 = wb + (ulong)col0 * row_bytes; \
-    device const uchar* w1 = wb + (ulong)min(col0 + 1u, n_dim - 1u) * row_bytes; \
-    device const uchar* w2 = wb + (ulong)min(col0 + 2u, n_dim - 1u) * row_bytes; \
-    device const uchar* w3 = wb + (ulong)min(col0 + 3u, n_dim - 1u) * row_bytes; \
-    device const uchar* wh = wb + (ulong)min(col0 + lid_m, n_dim - 1u) * row_bytes; \
-    const uint sb     = lid_k; \
+    const uint ib = (uint)slid >> 2u; \
+    const uint j0 = ((uint)slid & 3u) * 4u; \
     const uint qs_off = 8u + (uint)slid * 4u; \
-    const uint k_base = 32u * sb; \
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f; \
+    device const float* x_base = (device const float*)((device char*)arena + x_off) + (32u * ib + j0); \
+    device const uchar* w0 = wbuf + w_off + (ulong)col0 * row_bytes; \
+    device const uchar* w1 = wbuf + w_off + (ulong)col1 * row_bytes; \
+    float a0_0 = 0.0f, a0_1 = 0.0f, a0_2 = 0.0f, a0_3 = 0.0f; \
+    float a1_0 = 0.0f, a1_1 = 0.0f, a1_2 = 0.0f, a1_3 = 0.0f; \
     for (uint b = b_start; b < b_end; ++b) { \
         const ulong boff = (ulong)b * 136ul; \
-        const uint q0 = *(device const uint*)(w0 + boff + qs_off); \
-        const uint q1 = *(device const uint*)(w1 + boff + qs_off); \
-        const uint q2 = *(device const uint*)(w2 + boff + qs_off); \
-        const uint q3 = *(device const uint*)(w3 + boff + qs_off); \
-        device const uchar* blkh = wh + boff; \
-        const uint hdr0 = *(device const uint*)blkh; \
-        const uint scl  = *(device const uint*)(blkh + 4u); \
-        const float my_dl = float(as_type<half>(ushort(hdr0 & 0xFFFFu))) \
-            * float(int(((scl >> (4u * sb)) & 0xFu) | ((((hdr0 >> 16u) >> (2u * sb)) & 3u) << 4u)) - 32); \
-        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f; \
-        device const float* xb = x_row + (ulong)b * 256ul + k_base; \
-        _Pragma("unroll") \
-        for (uint t = 0u; t < 4u; ++t) { \
-            const float4 xlo = *(device const float4*)(xb + t * 4u); \
-            const float4 xhi = *(device const float4*)(xb + 16u + t * 4u); \
-            const ushort lane = ushort(base | t); \
-            IQ4XS_DOT4(simd_shuffle(q0, lane), xlo, xhi, p0) \
-            IQ4XS_DOT4(simd_shuffle(q1, lane), xlo, xhi, p1) \
-            IQ4XS_DOT4(simd_shuffle(q2, lane), xlo, xhi, p2) \
-            IQ4XS_DOT4(simd_shuffle(q3, lane), xlo, xhi, p3) \
-        } \
-        a0 += simd_shuffle(my_dl, ushort(base | 0u)) * p0; \
-        a1 += simd_shuffle(my_dl, ushort(base | 1u)) * p1; \
-        a2 += simd_shuffle(my_dl, ushort(base | 2u)) * p2; \
-        a3 += simd_shuffle(my_dl, ushort(base | 3u)) * p3; \
+        float4 w0l, w0h, w1l, w1h; \
+        { device const uchar* b0 = w0 + boff; \
+          const float dl = iq4_xs_dequant_from_raw(*(device const packed_uint2*)b0, as_type<uint>(uchar4(*(device const packed_uchar4*)(b0 + qs_off))), ib, w0l, w0h); \
+          w0l *= dl; w0h *= dl; } \
+        { device const uchar* b1 = w1 + boff; \
+          const float dl = iq4_xs_dequant_from_raw(*(device const packed_uint2*)b1, as_type<uint>(uchar4(*(device const packed_uchar4*)(b1 + qs_off))), ib, w1l, w1h); \
+          w1l *= dl; w1h *= dl; } \
+        KQ_COAL_ACC_TM4(x_base + (ulong)b * 256ul, 16u) \
     }
 
-#define IQ4XS_SR_TM8_BODY \
+#define IQ4XS_COAL_TM8_BODY \
     if (m_dim == 0u || n_dim == 0u) return; \
-    const uint col0 = (tgid.x * 2u + (uint)sgid) * 4u; \
+    const uint col0 = tgid.x * 4u + (uint)sgid; \
     if (col0 >= n_dim) return; \
-    const uint lid_m = (uint)slid & 7u; \
-    const uint lid_k = (uint)slid >> 3u; \
-    const uint base  = lid_k << 3u; \
-    const uint my_m  = min(lid_m, m_dim - 1u); \
-    const uint nb    = k_dim / DQ_QK_K; \
+    const uint nb = k_dim / DQ_QK_K; \
     const ulong row_bytes = (ulong)nb * 136ul; \
-    device const float* x_row = (device const float*)((device char*)arena + x_off) + (ulong)my_m * k_dim; \
-    device const uchar* wb = wbuf + w_off; \
-    device const uchar* w0 = wb + (ulong)col0 * row_bytes; \
-    device const uchar* w1 = wb + (ulong)min(col0 + 1u, n_dim - 1u) * row_bytes; \
-    device const uchar* w2 = wb + (ulong)min(col0 + 2u, n_dim - 1u) * row_bytes; \
-    device const uchar* w3 = wb + (ulong)min(col0 + 3u, n_dim - 1u) * row_bytes; \
-    device const uchar* wh = wb + (ulong)min(col0 + (lid_m & 3u), n_dim - 1u) * row_bytes; \
-    const uint sb0    = 2u * lid_k; \
-    const uint sb1    = sb0 + 1u; \
+    const uint ib = (uint)slid >> 2u; \
+    const uint j0 = ((uint)slid & 3u) * 4u; \
     const uint qs_off = 8u + (uint)slid * 4u; \
-    const uint k_base = 64u * lid_k; \
+    device const float* x_base = (device const float*)((device char*)arena + x_off) + (32u * ib + j0); \
+    device const uchar* w0 = wbuf + w_off + (ulong)col0 * row_bytes; \
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f; \
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f; \
     for (uint b = b_start; b < b_end; ++b) { \
-        const ulong boff = (ulong)b * 136ul; \
-        const uint q0 = *(device const uint*)(w0 + boff + qs_off); \
-        const uint q1 = *(device const uint*)(w1 + boff + qs_off); \
-        const uint q2 = *(device const uint*)(w2 + boff + qs_off); \
-        const uint q3 = *(device const uint*)(w3 + boff + qs_off); \
-        device const uchar* blkh = wh + boff; \
-        const uint hdr0 = *(device const uint*)blkh; \
-        const uint scl  = *(device const uint*)(blkh + 4u); \
-        const float d   = float(as_type<half>(ushort(hdr0 & 0xFFFFu))); \
-        const uint sh   = hdr0 >> 16u; \
-        const float my_dl0 = d * float(int(((scl >> (4u * sb0)) & 0xFu) | (((sh >> (2u * sb0)) & 3u) << 4u)) - 32); \
-        const float my_dl1 = d * float(int(((scl >> (4u * sb1)) & 0xFu) | (((sh >> (2u * sb1)) & 3u) << 4u)) - 32); \
-        device const float* xb = x_row + (ulong)b * 256ul + k_base; \
-        { \
-            float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f; \
-            _Pragma("unroll") \
-            for (uint t = 0u; t < 4u; ++t) { \
-                const float4 xlo = *(device const float4*)(xb + t * 4u); \
-                const float4 xhi = *(device const float4*)(xb + 16u + t * 4u); \
-                const ushort lane = ushort(base | t); \
-                IQ4XS_DOT4(simd_shuffle(q0, lane), xlo, xhi, p0) \
-                IQ4XS_DOT4(simd_shuffle(q1, lane), xlo, xhi, p1) \
-                IQ4XS_DOT4(simd_shuffle(q2, lane), xlo, xhi, p2) \
-                IQ4XS_DOT4(simd_shuffle(q3, lane), xlo, xhi, p3) \
-            } \
-            a0 += simd_shuffle(my_dl0, ushort(base | 0u)) * p0; \
-            a1 += simd_shuffle(my_dl0, ushort(base | 1u)) * p1; \
-            a2 += simd_shuffle(my_dl0, ushort(base | 2u)) * p2; \
-            a3 += simd_shuffle(my_dl0, ushort(base | 3u)) * p3; \
-        } \
-        { \
-            float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f; \
-            _Pragma("unroll") \
-            for (uint t = 0u; t < 4u; ++t) { \
-                const float4 xlo = *(device const float4*)(xb + 32u + t * 4u); \
-                const float4 xhi = *(device const float4*)(xb + 48u + t * 4u); \
-                const ushort lane = ushort(base | (t + 4u)); \
-                IQ4XS_DOT4(simd_shuffle(q0, lane), xlo, xhi, p0) \
-                IQ4XS_DOT4(simd_shuffle(q1, lane), xlo, xhi, p1) \
-                IQ4XS_DOT4(simd_shuffle(q2, lane), xlo, xhi, p2) \
-                IQ4XS_DOT4(simd_shuffle(q3, lane), xlo, xhi, p3) \
-            } \
-            a0 += simd_shuffle(my_dl1, ushort(base | 0u)) * p0; \
-            a1 += simd_shuffle(my_dl1, ushort(base | 1u)) * p1; \
-            a2 += simd_shuffle(my_dl1, ushort(base | 2u)) * p2; \
-            a3 += simd_shuffle(my_dl1, ushort(base | 3u)) * p3; \
-        } \
+        device const uchar* b0 = w0 + (ulong)b * 136ul; \
+        float4 wl, wh; \
+        const float dl = iq4_xs_dequant_from_raw(*(device const packed_uint2*)b0, as_type<uint>(uchar4(*(device const packed_uchar4*)(b0 + qs_off))), ib, wl, wh); \
+        wl *= dl; wh *= dl; \
+        KQ_COAL_ACC_TM8(x_base + (ulong)b * 256ul, 16u) \
     }
 
-#define DEFINE_IQ4XS_SR(KNAME, BODY, RED) \
-kernel void KNAME( \
-    device float* arena      [[buffer(0)]], \
-    constant ulong& x_off    [[buffer(1)]], \
-    constant ulong& w_off    [[buffer(2)]], \
-    constant ulong& dst_off  [[buffer(3)]], \
-    constant uint& m_dim     [[buffer(4)]], \
-    constant uint& k_dim     [[buffer(5)]], \
-    constant uint& n_dim     [[buffer(6)]], \
-    device const uchar* wbuf [[buffer(7)]], \
-    uint2 tgid  [[threadgroup_position_in_grid]], \
-    ushort sgid [[simdgroup_index_in_threadgroup]], \
-    ushort slid [[thread_index_in_simdgroup]] \
-) { \
-    const uint b_start = 0u; \
-    const uint b_end = k_dim / DQ_QK_K; \
-    BODY \
-    KQ_SR_STORE_DST(RED) \
-}
+KQ_COAL_DEFINE(iq4_xs_mm_f32_sg_tm4, DQ_QK_K, IQ4XS_COAL_TM4_BODY, KQ_COAL_STORE_TM4)
+KQ_COAL_DEFINE(iq4_xs_mm_f32_sg_tm8, DQ_QK_K, IQ4XS_COAL_TM8_BODY, KQ_COAL_STORE_TM8)
+KQ_COAL_DEFINE_SK(iq4_xs_mm_f32_sg_tm4_sk, DQ_QK_K, IQ4XS_COAL_TM4_BODY, KQ_COAL_STORE_TM4)
+KQ_COAL_DEFINE_SK(iq4_xs_mm_f32_sg_tm8_sk, DQ_QK_K, IQ4XS_COAL_TM8_BODY, KQ_COAL_STORE_TM8)
+#undef IQ4XS_COAL_TM4_BODY
+#undef IQ4XS_COAL_TM8_BODY
 
-#define DEFINE_IQ4XS_SR_SK(KNAME, BODY, RED) \
-kernel void KNAME( \
-    device float* arena      [[buffer(0)]], \
-    constant ulong& x_off    [[buffer(1)]], \
-    constant ulong& w_off    [[buffer(2)]], \
-    device float* scr        [[buffer(3)]], \
-    constant uint& m_dim     [[buffer(4)]], \
-    constant uint& k_dim     [[buffer(5)]], \
-    constant uint& n_dim     [[buffer(6)]], \
-    device const uchar* wbuf [[buffer(7)]], \
-    constant uint& sk        [[buffer(8)]], \
-    uint2 tgid  [[threadgroup_position_in_grid]], \
-    ushort sgid [[simdgroup_index_in_threadgroup]], \
-    ushort slid [[thread_index_in_simdgroup]] \
-) { \
-    const uint s = tgid.y; \
-    const uint nb_tot = k_dim / DQ_QK_K; \
-    const uint b_per_s = (nb_tot + sk - 1u) / sk; \
-    const uint b_start = s * b_per_s; \
-    const uint b_end = min(b_start + b_per_s, nb_tot); \
-    BODY \
-    KQ_SR_STORE_SK(RED) \
-}
+// ── Q8_0 32-K-Lane Direct FP32 (34 B / 32 elems, 272B contiguous/SG) ──
+#define Q80_UNPACK_LANE(BLK, QOFF, WL, WH) \
+    { const float d = dq_read_f16((BLK), 0u); \
+      const packed_char4 qa = *(device const packed_char4*)((BLK) + (QOFF)); \
+      const packed_char4 qb = *(device const packed_char4*)((BLK) + (QOFF) + 4u); \
+      (WL) = float4(float(qa.x), float(qa.y), float(qa.z), float(qa.w)) * d; \
+      (WH) = float4(float(qb.x), float(qb.y), float(qb.z), float(qb.w)) * d; }
 
-DEFINE_IQ4XS_SR(iq4_xs_mm_f32_sg_tm4, IQ4XS_SR_TM4_BODY, KQ_SR_REDUCE_TM4)
-DEFINE_IQ4XS_SR(iq4_xs_mm_f32_sg_tm8, IQ4XS_SR_TM8_BODY, KQ_SR_REDUCE_TM8)
-DEFINE_IQ4XS_SR_SK(iq4_xs_mm_f32_sg_tm4_sk, IQ4XS_SR_TM4_BODY, KQ_SR_REDUCE_TM4)
-DEFINE_IQ4XS_SR_SK(iq4_xs_mm_f32_sg_tm8_sk, IQ4XS_SR_TM8_BODY, KQ_SR_REDUCE_TM8)
-#undef IQ4XS_DOT4
-#undef IQ4XS_SR_TM4_BODY
-#undef IQ4XS_SR_TM8_BODY
-#undef DEFINE_IQ4XS_SR
-#undef DEFINE_IQ4XS_SR_SK
-
-// ── Q8_0 Shuffle-Row Direct FP32 (34 B / 32 elems, NR0=4, NSG=2 -> 8 cols/TG) ──
-#define Q80_SR_TM4_BODY \
+#define Q80_COAL_TM4_BODY \
     if (m_dim == 0u || n_dim == 0u) return; \
-    const uint col0 = (tgid.x * 2u + (uint)sgid) * 4u; \
+    const uint col0 = (tgid.x * 4u + (uint)sgid) * 2u; \
     if (col0 >= n_dim) return; \
-    const uint lid_m = (uint)slid & 3u; \
-    const uint lid_k = (uint)slid >> 2u; \
-    const uint base  = lid_k << 2u; \
-    const uint my_m  = min(lid_m, m_dim - 1u); \
-    const uint nb    = k_dim / 32u; \
+    const bool ok1 = (col0 + 1u) < n_dim; \
+    const uint col1 = ok1 ? (col0 + 1u) : col0; \
+    const uint nb = k_dim / 32u; \
     const ulong row_bytes = (ulong)nb * 34ul; \
-    device const float* x_row = (device const float*)((device char*)arena + x_off) + (ulong)my_m * k_dim; \
-    device const uchar* wb = wbuf + w_off; \
-    device const uchar* w0 = wb + (ulong)col0 * row_bytes; \
-    device const uchar* w1 = wb + (ulong)min(col0 + 1u, n_dim - 1u) * row_bytes; \
-    device const uchar* w2 = wb + (ulong)min(col0 + 2u, n_dim - 1u) * row_bytes; \
-    device const uchar* w3 = wb + (ulong)min(col0 + 3u, n_dim - 1u) * row_bytes; \
-    device const uchar* wh = wb + (ulong)min(col0 + lid_m, n_dim - 1u) * row_bytes; \
-    const uint q_off = 2u + lid_m * 8u; \
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f; \
-    for (uint b = b_start + lid_k; b < b_end; b += 8u) { \
+    const uint bi = (uint)slid >> 2u; \
+    const uint grp = (uint)slid & 3u; \
+    const uint q_off = 2u + grp * 8u; \
+    device const float* x_base = (device const float*)((device char*)arena + x_off) + grp * 8u; \
+    device const uchar* w0 = wbuf + w_off + (ulong)col0 * row_bytes; \
+    device const uchar* w1 = wbuf + w_off + (ulong)col1 * row_bytes; \
+    float a0_0 = 0.0f, a0_1 = 0.0f, a0_2 = 0.0f, a0_3 = 0.0f; \
+    float a1_0 = 0.0f, a1_1 = 0.0f, a1_2 = 0.0f, a1_3 = 0.0f; \
+    for (uint b = b_start + bi; b < b_end; b += 8u) { \
         const ulong boff = (ulong)b * 34ul; \
-        const uint q0a = as_type<uint>(uchar4(*(device const packed_uchar4*)(w0 + boff + q_off))); \
-        const uint q0b = as_type<uint>(uchar4(*(device const packed_uchar4*)(w0 + boff + q_off + 4u))); \
-        const uint q1a = as_type<uint>(uchar4(*(device const packed_uchar4*)(w1 + boff + q_off))); \
-        const uint q1b = as_type<uint>(uchar4(*(device const packed_uchar4*)(w1 + boff + q_off + 4u))); \
-        const uint q2a = as_type<uint>(uchar4(*(device const packed_uchar4*)(w2 + boff + q_off))); \
-        const uint q2b = as_type<uint>(uchar4(*(device const packed_uchar4*)(w2 + boff + q_off + 4u))); \
-        const uint q3a = as_type<uint>(uchar4(*(device const packed_uchar4*)(w3 + boff + q_off))); \
-        const uint q3b = as_type<uint>(uchar4(*(device const packed_uchar4*)(w3 + boff + q_off + 4u))); \
-        const float my_d = dq_read_f16(wh + boff, 0u); \
-        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f; \
-        device const float* xb = x_row + (ulong)b * 32ul; \
-        _Pragma("unroll") \
-        for (uint t = 0u; t < 4u; ++t) { \
-            const float4 x0 = *(device const float4*)(xb + t * 8u); \
-            const float4 x1 = *(device const float4*)(xb + t * 8u + 4u); \
-            const ushort lane = ushort(base | t); \
-            p0 += dot(float4(as_type<char4>(simd_shuffle(q0a, lane))), x0) \
-                + dot(float4(as_type<char4>(simd_shuffle(q0b, lane))), x1); \
-            p1 += dot(float4(as_type<char4>(simd_shuffle(q1a, lane))), x0) \
-                + dot(float4(as_type<char4>(simd_shuffle(q1b, lane))), x1); \
-            p2 += dot(float4(as_type<char4>(simd_shuffle(q2a, lane))), x0) \
-                + dot(float4(as_type<char4>(simd_shuffle(q2b, lane))), x1); \
-            p3 += dot(float4(as_type<char4>(simd_shuffle(q3a, lane))), x0) \
-                + dot(float4(as_type<char4>(simd_shuffle(q3b, lane))), x1); \
-        } \
-        a0 += simd_shuffle(my_d, ushort(base | 0u)) * p0; \
-        a1 += simd_shuffle(my_d, ushort(base | 1u)) * p1; \
-        a2 += simd_shuffle(my_d, ushort(base | 2u)) * p2; \
-        a3 += simd_shuffle(my_d, ushort(base | 3u)) * p3; \
+        float4 w0l, w0h, w1l, w1h; \
+        Q80_UNPACK_LANE(w0 + boff, q_off, w0l, w0h) \
+        Q80_UNPACK_LANE(w1 + boff, q_off, w1l, w1h) \
+        KQ_COAL_ACC_TM4(x_base + (ulong)b * 32ul, 4u) \
     }
 
-#define Q80_SR_TM8_BODY \
+#define Q80_COAL_TM8_BODY \
     if (m_dim == 0u || n_dim == 0u) return; \
-    const uint col0 = (tgid.x * 2u + (uint)sgid) * 4u; \
+    const uint col0 = tgid.x * 4u + (uint)sgid; \
     if (col0 >= n_dim) return; \
-    const uint lid_m = (uint)slid & 7u; \
-    const uint lid_k = (uint)slid >> 3u; \
-    const uint base  = lid_k << 3u; \
-    const uint my_m  = min(lid_m, m_dim - 1u); \
-    const uint nb    = k_dim / 32u; \
+    const uint nb = k_dim / 32u; \
     const ulong row_bytes = (ulong)nb * 34ul; \
-    device const float* x_row = (device const float*)((device char*)arena + x_off) + (ulong)my_m * k_dim; \
-    device const uchar* wb = wbuf + w_off; \
-    device const uchar* w0 = wb + (ulong)col0 * row_bytes; \
-    device const uchar* w1 = wb + (ulong)min(col0 + 1u, n_dim - 1u) * row_bytes; \
-    device const uchar* w2 = wb + (ulong)min(col0 + 2u, n_dim - 1u) * row_bytes; \
-    device const uchar* w3 = wb + (ulong)min(col0 + 3u, n_dim - 1u) * row_bytes; \
-    device const uchar* wh = wb + (ulong)min(col0 + (lid_m & 3u), n_dim - 1u) * row_bytes; \
-    const uint q_off = 2u + lid_m * 4u; \
+    const uint bi = (uint)slid >> 2u; \
+    const uint grp = (uint)slid & 3u; \
+    const uint q_off = 2u + grp * 8u; \
+    device const float* x_base = (device const float*)((device char*)arena + x_off) + grp * 8u; \
+    device const uchar* w0 = wbuf + w_off + (ulong)col0 * row_bytes; \
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f; \
-    for (uint b = b_start + lid_k; b < b_end; b += 4u) { \
-        const ulong boff = (ulong)b * 34ul; \
-        const uint q0 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w0 + boff + q_off))); \
-        const uint q1 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w1 + boff + q_off))); \
-        const uint q2 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w2 + boff + q_off))); \
-        const uint q3 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w3 + boff + q_off))); \
-        const float my_d = dq_read_f16(wh + boff, 0u); \
-        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f; \
-        device const float* xb = x_row + (ulong)b * 32ul; \
-        _Pragma("unroll") \
-        for (uint t = 0u; t < 8u; ++t) { \
-            const float4 x0 = *(device const float4*)(xb + t * 4u); \
-            const ushort lane = ushort(base | t); \
-            p0 += dot(float4(as_type<char4>(simd_shuffle(q0, lane))), x0); \
-            p1 += dot(float4(as_type<char4>(simd_shuffle(q1, lane))), x0); \
-            p2 += dot(float4(as_type<char4>(simd_shuffle(q2, lane))), x0); \
-            p3 += dot(float4(as_type<char4>(simd_shuffle(q3, lane))), x0); \
-        } \
-        a0 += simd_shuffle(my_d, ushort(base | 0u)) * p0; \
-        a1 += simd_shuffle(my_d, ushort(base | 1u)) * p1; \
-        a2 += simd_shuffle(my_d, ushort(base | 2u)) * p2; \
-        a3 += simd_shuffle(my_d, ushort(base | 3u)) * p3; \
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f; \
+    for (uint b = b_start + bi; b < b_end; b += 8u) { \
+        float4 wl, wh; \
+        Q80_UNPACK_LANE(w0 + (ulong)b * 34ul, q_off, wl, wh) \
+        KQ_COAL_ACC_TM8(x_base + (ulong)b * 32ul, 4u) \
     }
 
-#define DEFINE_Q80_SR(KNAME, BODY, RED) \
-kernel void KNAME( \
-    device float* arena      [[buffer(0)]], \
-    constant ulong& x_off    [[buffer(1)]], \
-    constant ulong& w_off    [[buffer(2)]], \
-    constant ulong& dst_off  [[buffer(3)]], \
-    constant uint& m_dim     [[buffer(4)]], \
-    constant uint& k_dim     [[buffer(5)]], \
-    constant uint& n_dim     [[buffer(6)]], \
-    device const uchar* wbuf [[buffer(7)]], \
-    uint2 tgid  [[threadgroup_position_in_grid]], \
-    ushort sgid [[simdgroup_index_in_threadgroup]], \
-    ushort slid [[thread_index_in_simdgroup]] \
-) { \
-    const uint b_start = 0u; \
-    const uint b_end = k_dim / 32u; \
-    BODY \
-    KQ_SR_STORE_DST(RED) \
-}
+KQ_COAL_DEFINE(q8_0_mm_f32_sg_nr4_tm4, 32u, Q80_COAL_TM4_BODY, KQ_COAL_STORE_TM4)
+KQ_COAL_DEFINE(q8_0_mm_f32_sg_nr4_tm8, 32u, Q80_COAL_TM8_BODY, KQ_COAL_STORE_TM8)
+KQ_COAL_DEFINE_SK(q8_0_mm_f32_sg_nr4_tm4_sk, 32u, Q80_COAL_TM4_BODY, KQ_COAL_STORE_TM4)
+KQ_COAL_DEFINE_SK(q8_0_mm_f32_sg_nr4_tm8_sk, 32u, Q80_COAL_TM8_BODY, KQ_COAL_STORE_TM8)
 
-#define DEFINE_Q80_SR_SK(KNAME, BODY, RED) \
-kernel void KNAME( \
-    device float* arena      [[buffer(0)]], \
-    constant ulong& x_off    [[buffer(1)]], \
-    constant ulong& w_off    [[buffer(2)]], \
-    device float* scr        [[buffer(3)]], \
-    constant uint& m_dim     [[buffer(4)]], \
-    constant uint& k_dim     [[buffer(5)]], \
-    constant uint& n_dim     [[buffer(6)]], \
-    device const uchar* wbuf [[buffer(7)]], \
-    constant uint& sk        [[buffer(8)]], \
-    uint2 tgid  [[threadgroup_position_in_grid]], \
-    ushort sgid [[simdgroup_index_in_threadgroup]], \
-    ushort slid [[thread_index_in_simdgroup]] \
-) { \
-    const uint s = tgid.y; \
-    const uint nb_tot = k_dim / 32u; \
-    const uint b_per_s = (nb_tot + sk - 1u) / sk; \
-    const uint b_start = s * b_per_s; \
-    const uint b_end = min(b_start + b_per_s, nb_tot); \
-    BODY \
-    KQ_SR_STORE_SK(RED) \
-}
-
-DEFINE_Q80_SR(q8_0_mm_f32_sg_nr4_tm4, Q80_SR_TM4_BODY, KQ_SR_REDUCE_TM4)
-DEFINE_Q80_SR(q8_0_mm_f32_sg_nr4_tm8, Q80_SR_TM8_BODY, KQ_SR_REDUCE_TM8)
-DEFINE_Q80_SR_SK(q8_0_mm_f32_sg_nr4_tm4_sk, Q80_SR_TM4_BODY, KQ_SR_REDUCE_TM4)
-DEFINE_Q80_SR_SK(q8_0_mm_f32_sg_nr4_tm8_sk, Q80_SR_TM8_BODY, KQ_SR_REDUCE_TM8)
-#undef Q80_SR_TM4_BODY
-#undef Q80_SR_TM8_BODY
-#undef DEFINE_Q80_SR
-#undef DEFINE_Q80_SR_SK
-
-// ── Fused Q8_0 Gate + Up + SwiGLU Shuffle-Row Direct FP32 (NR0=2, NSG=4 -> 8 cols/TG) ──
+// ── Fused Q8_0 Gate + Up + SwiGLU 32-K-Lane Direct FP32 (NR0=1, NSG=4 -> 4 cols/TG, 128 thr/TG) ──
 kernel void q8_0_gate_up_swiglu_f32_sg_tm4(
     device float* arena                     [[buffer(0)]],
     constant Q8_0GateUpSwiGluM8Args& args   [[buffer(1)]],
@@ -17112,66 +16476,34 @@ kernel void q8_0_gate_up_swiglu_f32_sg_tm4(
 ) {
     const uint m_dim = args.m_dim, k_dim = args.k_dim, n_dim = args.n_dim;
     if (m_dim == 0u || m_dim > 8u || n_dim == 0u) return;
-    const uint col0 = (tgid.x * 4u + (uint)sgid) * 2u;
+    const uint col0 = tgid.x * 4u + (uint)sgid;
     if (col0 >= n_dim) return;
-    const uint lid_m = (uint)slid & 3u;
-    const uint lid_k = (uint)slid >> 2u;
-    const uint base  = lid_k << 2u;
-    const uint my_m  = min(lid_m, m_dim - 1u);
-    const uint nb    = k_dim / 32u;
+    const uint nb = k_dim / 32u;
     const ulong row_bytes = (ulong)nb * 34ul;
-    const uint col1 = min(col0 + 1u, n_dim - 1u);
-    const uint colh = min(col0 + (lid_m & 1u), n_dim - 1u);
-    device const float* x_row = (device const float*)((device char*)arena + args.x_off) + (ulong)my_m * k_dim;
-    device const uchar* wg0 = wbuf + args.gate_w_off + (ulong)col0 * row_bytes;
-    device const uchar* wg1 = wbuf + args.gate_w_off + (ulong)col1 * row_bytes;
-    device const uchar* wu0 = wbuf + args.up_w_off   + (ulong)col0 * row_bytes;
-    device const uchar* wu1 = wbuf + args.up_w_off   + (ulong)col1 * row_bytes;
-    device const uchar* wgh = wbuf + args.gate_w_off + (ulong)colh * row_bytes;
-    device const uchar* wuh = wbuf + args.up_w_off   + (ulong)colh * row_bytes;
-    const uint q_off = 2u + lid_m * 8u;
-    float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
-    for (uint b = lid_k; b < nb; b += 8u) {
+    const uint bi = (uint)slid >> 2u;
+    const uint grp = (uint)slid & 3u;
+    const uint q_off = 2u + grp * 8u;
+    device const float* x_base = (device const float*)((device char*)arena + args.x_off) + grp * 8u;
+    device const uchar* wg = wbuf + args.gate_w_off + (ulong)col0 * row_bytes;
+    device const uchar* wu = wbuf + args.up_w_off   + (ulong)col0 * row_bytes;
+    float a0_0 = 0.0f, a0_1 = 0.0f, a0_2 = 0.0f, a0_3 = 0.0f;
+    float a1_0 = 0.0f, a1_1 = 0.0f, a1_2 = 0.0f, a1_3 = 0.0f;
+    for (uint b = bi; b < nb; b += 8u) {
         const ulong boff = (ulong)b * 34ul;
-        const uint qg0a = as_type<uint>(uchar4(*(device const packed_uchar4*)(wg0 + boff + q_off)));
-        const uint qg0b = as_type<uint>(uchar4(*(device const packed_uchar4*)(wg0 + boff + q_off + 4u)));
-        const uint qg1a = as_type<uint>(uchar4(*(device const packed_uchar4*)(wg1 + boff + q_off)));
-        const uint qg1b = as_type<uint>(uchar4(*(device const packed_uchar4*)(wg1 + boff + q_off + 4u)));
-        const uint qu0a = as_type<uint>(uchar4(*(device const packed_uchar4*)(wu0 + boff + q_off)));
-        const uint qu0b = as_type<uint>(uchar4(*(device const packed_uchar4*)(wu0 + boff + q_off + 4u)));
-        const uint qu1a = as_type<uint>(uchar4(*(device const packed_uchar4*)(wu1 + boff + q_off)));
-        const uint qu1b = as_type<uint>(uchar4(*(device const packed_uchar4*)(wu1 + boff + q_off + 4u)));
-        const float my_dg = dq_read_f16(wgh + boff, 0u);
-        const float my_du = dq_read_f16(wuh + boff, 0u);
-        float pg0 = 0.0f, pg1 = 0.0f, pu0 = 0.0f, pu1 = 0.0f;
-        device const float* xb = x_row + (ulong)b * 32ul;
-        _Pragma("unroll")
-        for (uint t = 0u; t < 4u; ++t) {
-            const float4 x0 = *(device const float4*)(xb + t * 8u);
-            const float4 x1 = *(device const float4*)(xb + t * 8u + 4u);
-            const ushort lane = ushort(base | t);
-            pg0 += dot(float4(as_type<char4>(simd_shuffle(qg0a, lane))), x0)
-                 + dot(float4(as_type<char4>(simd_shuffle(qg0b, lane))), x1);
-            pg1 += dot(float4(as_type<char4>(simd_shuffle(qg1a, lane))), x0)
-                 + dot(float4(as_type<char4>(simd_shuffle(qg1b, lane))), x1);
-            pu0 += dot(float4(as_type<char4>(simd_shuffle(qu0a, lane))), x0)
-                 + dot(float4(as_type<char4>(simd_shuffle(qu0b, lane))), x1);
-            pu1 += dot(float4(as_type<char4>(simd_shuffle(qu1a, lane))), x0)
-                 + dot(float4(as_type<char4>(simd_shuffle(qu1b, lane))), x1);
-        }
-        ag0 += simd_shuffle(my_dg, ushort(base | 0u)) * pg0;
-        ag1 += simd_shuffle(my_dg, ushort(base | 1u)) * pg1;
-        au0 += simd_shuffle(my_du, ushort(base | 0u)) * pu0;
-        au1 += simd_shuffle(my_du, ushort(base | 1u)) * pu1;
+        float4 w0l, w0h, w1l, w1h;
+        Q80_UNPACK_LANE(wg + boff, q_off, w0l, w0h)
+        Q80_UNPACK_LANE(wu + boff, q_off, w1l, w1h)
+        KQ_COAL_ACC_TM4(x_base + (ulong)b * 32ul, 4u)
     }
-    KQ_SR_REDUCE_TM4(ag0) KQ_SR_REDUCE_TM4(ag1) KQ_SR_REDUCE_TM4(au0) KQ_SR_REDUCE_TM4(au1)
-    if (lid_k == 0u && lid_m < m_dim) {
-        device float* drow = (device float*)((device char*)arena + args.dst_off) + (ulong)lid_m * n_dim;
-        drow[col0] = (ag0 / (1.0f + exp(clamp(-ag0, -88.0f, 88.0f)))) * au0;
-        if (col0 + 1u < n_dim) {
-            drow[col0 + 1u] = (ag1 / (1.0f + exp(clamp(-ag1, -88.0f, 88.0f)))) * au1;
-        }
-    }
+    device float* dst = (device float*)((device char*)arena + args.dst_off);
+    { const float tg = simd_sum(a0_0), tu = simd_sum(a1_0);
+      if (slid == 0u) dst[col0] = (tg / (1.0f + exp(clamp(-tg, -88.0f, 88.0f)))) * tu; }
+    if (m_dim > 1u) { const float tg = simd_sum(a0_1), tu = simd_sum(a1_1);
+      if (slid == 0u) dst[(ulong)n_dim + col0] = (tg / (1.0f + exp(clamp(-tg, -88.0f, 88.0f)))) * tu; }
+    if (m_dim > 2u) { const float tg = simd_sum(a0_2), tu = simd_sum(a1_2);
+      if (slid == 0u) dst[2ul * (ulong)n_dim + col0] = (tg / (1.0f + exp(clamp(-tg, -88.0f, 88.0f)))) * tu; }
+    if (m_dim > 3u) { const float tg = simd_sum(a0_3), tu = simd_sum(a1_3);
+      if (slid == 0u) dst[3ul * (ulong)n_dim + col0] = (tg / (1.0f + exp(clamp(-tg, -88.0f, 88.0f)))) * tu; }
 }
 
 kernel void q8_0_gate_up_swiglu_f32_sg_tm8(
@@ -17184,63 +16516,68 @@ kernel void q8_0_gate_up_swiglu_f32_sg_tm8(
 ) {
     const uint m_dim = args.m_dim, k_dim = args.k_dim, n_dim = args.n_dim;
     if (m_dim == 0u || m_dim > 8u || n_dim == 0u) return;
-    const uint col0 = (tgid.x * 4u + (uint)sgid) * 2u;
+    const uint col0 = tgid.x * 4u + (uint)sgid;
     if (col0 >= n_dim) return;
-    const uint lid_m = (uint)slid & 7u;
-    const uint lid_k = (uint)slid >> 3u;
-    const uint base  = lid_k << 3u;
-    const uint my_m  = min(lid_m, m_dim - 1u);
-    const uint nb    = k_dim / 32u;
+    const uint nb = k_dim / 32u;
     const ulong row_bytes = (ulong)nb * 34ul;
-    const uint col1 = min(col0 + 1u, n_dim - 1u);
-    const uint colh = min(col0 + (lid_m & 1u), n_dim - 1u);
-    device const float* x_row = (device const float*)((device char*)arena + args.x_off) + (ulong)my_m * k_dim;
-    device const uchar* wg0 = wbuf + args.gate_w_off + (ulong)col0 * row_bytes;
-    device const uchar* wg1 = wbuf + args.gate_w_off + (ulong)col1 * row_bytes;
-    device const uchar* wu0 = wbuf + args.up_w_off   + (ulong)col0 * row_bytes;
-    device const uchar* wu1 = wbuf + args.up_w_off   + (ulong)col1 * row_bytes;
-    device const uchar* wgh = wbuf + args.gate_w_off + (ulong)colh * row_bytes;
-    device const uchar* wuh = wbuf + args.up_w_off   + (ulong)colh * row_bytes;
-    const uint q_off = 2u + lid_m * 4u;
-    float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
-    for (uint b = lid_k; b < nb; b += 4u) {
+    const uint bi = (uint)slid >> 2u;
+    const uint grp = (uint)slid & 3u;
+    const uint q_off = 2u + grp * 8u;
+    device const float* x_base = (device const float*)((device char*)arena + args.x_off) + grp * 8u;
+    device const uchar* wg = wbuf + args.gate_w_off + (ulong)col0 * row_bytes;
+    device const uchar* wu = wbuf + args.up_w_off   + (ulong)col0 * row_bytes;
+    float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+    float ag4 = 0.0f, ag5 = 0.0f, ag6 = 0.0f, ag7 = 0.0f;
+    float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+    float au4 = 0.0f, au5 = 0.0f, au6 = 0.0f, au7 = 0.0f;
+    const ulong ks = (ulong)k_dim;
+    for (uint b = bi; b < nb; b += 8u) {
         const ulong boff = (ulong)b * 34ul;
-        const uint qg0 = as_type<uint>(uchar4(*(device const packed_uchar4*)(wg0 + boff + q_off)));
-        const uint qg1 = as_type<uint>(uchar4(*(device const packed_uchar4*)(wg1 + boff + q_off)));
-        const uint qu0 = as_type<uint>(uchar4(*(device const packed_uchar4*)(wu0 + boff + q_off)));
-        const uint qu1 = as_type<uint>(uchar4(*(device const packed_uchar4*)(wu1 + boff + q_off)));
-        const float my_dg = dq_read_f16(wgh + boff, 0u);
-        const float my_du = dq_read_f16(wuh + boff, 0u);
-        float pg0 = 0.0f, pg1 = 0.0f, pu0 = 0.0f, pu1 = 0.0f;
-        device const float* xb = x_row + (ulong)b * 32ul;
-        _Pragma("unroll")
-        for (uint t = 0u; t < 8u; ++t) {
-            const float4 x0 = *(device const float4*)(xb + t * 4u);
-            const ushort lane = ushort(base | t);
-            pg0 += dot(float4(as_type<char4>(simd_shuffle(qg0, lane))), x0);
-            pg1 += dot(float4(as_type<char4>(simd_shuffle(qg1, lane))), x0);
-            pu0 += dot(float4(as_type<char4>(simd_shuffle(qu0, lane))), x0);
-            pu1 += dot(float4(as_type<char4>(simd_shuffle(qu1, lane))), x0);
-        }
-        ag0 += simd_shuffle(my_dg, ushort(base | 0u)) * pg0;
-        ag1 += simd_shuffle(my_dg, ushort(base | 1u)) * pg1;
-        au0 += simd_shuffle(my_du, ushort(base | 0u)) * pu0;
-        au1 += simd_shuffle(my_du, ushort(base | 1u)) * pu1;
+        float4 wgl, wgh, wul, wuh;
+        Q80_UNPACK_LANE(wg + boff, q_off, wgl, wgh)
+        Q80_UNPACK_LANE(wu + boff, q_off, wul, wuh)
+        device const float* xp = x_base + (ulong)b * 32ul;
+        { const float4 x0 = *(device const float4*)(xp), x1 = *(device const float4*)(xp + 4u);
+          ag0 += dot(wgl, x0) + dot(wgh, x1); au0 += dot(wul, x0) + dot(wuh, x1); }
+        if (m_dim > 1u) { const float4 x0 = *(device const float4*)(xp + ks), x1 = *(device const float4*)(xp + ks + 4u);
+          ag1 += dot(wgl, x0) + dot(wgh, x1); au1 += dot(wul, x0) + dot(wuh, x1); }
+        if (m_dim > 2u) { const float4 x0 = *(device const float4*)(xp + 2ul * ks), x1 = *(device const float4*)(xp + 2ul * ks + 4u);
+          ag2 += dot(wgl, x0) + dot(wgh, x1); au2 += dot(wul, x0) + dot(wuh, x1); }
+        if (m_dim > 3u) { const float4 x0 = *(device const float4*)(xp + 3ul * ks), x1 = *(device const float4*)(xp + 3ul * ks + 4u);
+          ag3 += dot(wgl, x0) + dot(wgh, x1); au3 += dot(wul, x0) + dot(wuh, x1); }
+        if (m_dim > 4u) { const float4 x0 = *(device const float4*)(xp + 4ul * ks), x1 = *(device const float4*)(xp + 4ul * ks + 4u);
+          ag4 += dot(wgl, x0) + dot(wgh, x1); au4 += dot(wul, x0) + dot(wuh, x1); }
+        if (m_dim > 5u) { const float4 x0 = *(device const float4*)(xp + 5ul * ks), x1 = *(device const float4*)(xp + 5ul * ks + 4u);
+          ag5 += dot(wgl, x0) + dot(wgh, x1); au5 += dot(wul, x0) + dot(wuh, x1); }
+        if (m_dim > 6u) { const float4 x0 = *(device const float4*)(xp + 6ul * ks), x1 = *(device const float4*)(xp + 6ul * ks + 4u);
+          ag6 += dot(wgl, x0) + dot(wgh, x1); au6 += dot(wul, x0) + dot(wuh, x1); }
+        if (m_dim > 7u) { const float4 x0 = *(device const float4*)(xp + 7ul * ks), x1 = *(device const float4*)(xp + 7ul * ks + 4u);
+          ag7 += dot(wgl, x0) + dot(wgh, x1); au7 += dot(wul, x0) + dot(wuh, x1); }
     }
-    KQ_SR_REDUCE_TM8(ag0) KQ_SR_REDUCE_TM8(ag1) KQ_SR_REDUCE_TM8(au0) KQ_SR_REDUCE_TM8(au1)
-    if (lid_k == 0u && lid_m < m_dim) {
-        device float* drow = (device float*)((device char*)arena + args.dst_off) + (ulong)lid_m * n_dim;
-        drow[col0] = (ag0 / (1.0f + exp(clamp(-ag0, -88.0f, 88.0f)))) * au0;
-        if (col0 + 1u < n_dim) {
-            drow[col0 + 1u] = (ag1 / (1.0f + exp(clamp(-ag1, -88.0f, 88.0f)))) * au1;
-        }
-    }
+    device float* dst = (device float*)((device char*)arena + args.dst_off);
+    #define Q8_SWIGLU_STORE(R, AG, AU) \
+        { const float tg = simd_sum((AG)), tu = simd_sum((AU)); \
+          if (slid == 0u) dst[(ulong)(R) * (ulong)n_dim + col0] = (tg / (1.0f + exp(clamp(-tg, -88.0f, 88.0f)))) * tu; }
+    Q8_SWIGLU_STORE(0u, ag0, au0)
+    if (m_dim > 1u) Q8_SWIGLU_STORE(1u, ag1, au1)
+    if (m_dim > 2u) Q8_SWIGLU_STORE(2u, ag2, au2)
+    if (m_dim > 3u) Q8_SWIGLU_STORE(3u, ag3, au3)
+    if (m_dim > 4u) Q8_SWIGLU_STORE(4u, ag4, au4)
+    if (m_dim > 5u) Q8_SWIGLU_STORE(5u, ag5, au5)
+    if (m_dim > 6u) Q8_SWIGLU_STORE(6u, ag6, au6)
+    if (m_dim > 7u) Q8_SWIGLU_STORE(7u, ag7, au7)
+    #undef Q8_SWIGLU_STORE
 }
 
-#undef KQ_SR_REDUCE_TM4
-#undef KQ_SR_REDUCE_TM8
-#undef KQ_SR_STORE_DST
-#undef KQ_SR_STORE_SK
+#undef Q80_UNPACK_LANE
+#undef Q80_COAL_TM4_BODY
+#undef Q80_COAL_TM8_BODY
+#undef KQ_COAL_ACC_TM4
+#undef KQ_COAL_ACC_TM8
+#undef KQ_COAL_STORE_TM4
+#undef KQ_COAL_STORE_TM8
+#undef KQ_COAL_DEFINE
+#undef KQ_COAL_DEFINE_SK
 
 // ── Narrow-N m=1 Split-K GEMV (NSG=4, NR0=2 -> 8 cols/TG, 128 threads, 0 SMEM) ──
 kernel void q4k_mm_f32_sg_tm1_sk(
