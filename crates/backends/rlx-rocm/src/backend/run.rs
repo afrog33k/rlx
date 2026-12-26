@@ -4343,6 +4343,32 @@ impl RocmExecutable {
                     save_checkpoints,
                     v_row_stride,
                 } if super::step::gdn_on_device(*use_carry, *state_size) => {
+                    if crate::gguf_gpu::supports_gdn_chunk32_wmma(
+                        *batch as usize,
+                        *seq as usize,
+                        *heads as usize,
+                        *state_size as usize,
+                        *gate_per_channel,
+                        *save_checkpoints,
+                    ) && crate::gguf_gpu::run_gdn_chunk32_wmma(
+                        &self.ctx,
+                        stream,
+                        arena_ptr,
+                        *q_byte_off as usize,
+                        *k_byte_off as usize,
+                        *v_byte_off as usize,
+                        *g_byte_off as usize,
+                        *beta_byte_off as usize,
+                        *state_byte_off as usize,
+                        *dst_byte_off as usize,
+                        *batch as usize,
+                        *seq as usize,
+                        *heads as usize,
+                        true,
+                        *v_row_stride as usize,
+                    ) {
+                        // Chunk-32 WY-parallel WMMA forward completed on GPU.
+                    } else {
                     // On the GPU, with the state carried in the arena (a decode
                     // step's recurrent state). The host path below downloaded
                     // the operands, ran the recurrence on the CPU and uploaded
@@ -4423,6 +4449,7 @@ impl RocmExecutable {
                                 &gate_pc_u
                             ]
                         );
+                    }
                     }
                 }
                 Step::GatedDeltaNet {

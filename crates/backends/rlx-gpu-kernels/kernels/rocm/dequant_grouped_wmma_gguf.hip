@@ -43,7 +43,7 @@ __device__ __forceinline__ int iq4nl_decode(unsigned int nib) {
 }
 
 #define GMMA_BM 64u
-#define GMMA_GROUPED_BM 32u
+#define GMMA_GROUPED_BM 16u
 #define GMMA_BN 64u
 #define GMMA_BK 128u
 #define GMMA_PAD 8u
@@ -148,32 +148,35 @@ __device__ __forceinline__ VecT decode_w_f16_vec(
     const unsigned char* srow,
     unsigned int k_start,
     unsigned int half_blk,
-    unsigned int scheme_id
+    unsigned int scheme_id,
+    float w_d,
+    float w_dm,
+    unsigned int w_scales_h
 ) {
     VecT out;
     if (scheme_id == 0u) {
         unsigned int oi = half_blk + k_start;
-        float d = bits_to_f16_f32((unsigned short)srow[0] | ((unsigned short)srow[1] << 8u));
-        float dm = bits_to_f16_f32((unsigned short)srow[2] | ((unsigned short)srow[3] << 8u));
         unsigned int j = oi >> 5u;
         unsigned int g = oi >> 6u;
         unsigned int hi = (oi >> 5u) & 1u;
         unsigned int l0 = oi & 31u;
         unsigned int sc, mn;
         gmma_get_scale_min_k4(srow + 4u, j, sc, mn);
-        float dl = d * (float)sc;
-        float ml = dm * (float)mn;
-        const unsigned char* qp = srow + 16u + g * 32u + l0;
+        float dl = w_d * (float)sc;
+        float ml = w_dm * (float)mn;
+        const unsigned int* qp32 = reinterpret_cast<const unsigned int*>(srow + 16u + g * 32u + l0);
         #pragma unroll
-        for (int t = 0; t < N_ELEMS; ++t) {
-            unsigned int q = qp[t];
-            unsigned int nib = hi ? (q >> 4u) : (q & 0x0Fu);
-            out[t] = (_Float16)(dl * (float)nib - ml);
+        for (int t4 = 0; t4 < N_ELEMS / 4; ++t4) {
+            unsigned int w = qp32[t4];
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                unsigned int q = (w >> (b * 8)) & 0xFFu;
+                unsigned int nib = hi ? (q >> 4u) : (q & 0x0Fu);
+                out[t4 * 4 + b] = (_Float16)(dl * (float)nib - ml);
+            }
         }
     } else if (scheme_id == 1u) {
         unsigned int oi = half_blk + k_start;
-        float d = bits_to_f16_f32((unsigned short)srow[0] | ((unsigned short)srow[1] << 8u));
-        float dm = bits_to_f16_f32((unsigned short)srow[2] | ((unsigned short)srow[3] << 8u));
         unsigned int j = oi >> 5u;
         unsigned int g = oi >> 6u;
         unsigned int hi_nib = (oi >> 5u) & 1u;
@@ -181,16 +184,22 @@ __device__ __forceinline__ VecT decode_w_f16_vec(
         unsigned int hbit = 1u << j;
         unsigned int sc, mn;
         gmma_get_scale_min_k4(srow + 4u, j, sc, mn);
-        float dl = d * (float)sc;
-        float ml = dm * (float)mn;
-        const unsigned char* qp = srow + 48u + g * 32u + l0;
-        const unsigned char* qhp = srow + 16u + l0;
+        float dl = w_d * (float)sc;
+        float ml = w_dm * (float)mn;
+        const unsigned int* qp32 = reinterpret_cast<const unsigned int*>(srow + 48u + g * 32u + l0);
+        const unsigned int* qhp32 = reinterpret_cast<const unsigned int*>(srow + 16u + l0);
         #pragma unroll
-        for (int t = 0; t < N_ELEMS; ++t) {
-            unsigned int q = qp[t];
-            unsigned int lo = hi_nib ? (q >> 4u) : (q & 0x0Fu);
-            unsigned int hb = (qhp[t] & hbit) ? 16u : 0u;
-            out[t] = (_Float16)(dl * (float)(lo + hb) - ml);
+        for (int t4 = 0; t4 < N_ELEMS / 4; ++t4) {
+            unsigned int w = qp32[t4];
+            unsigned int hw = qhp32[t4];
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                unsigned int q = (w >> (b * 8)) & 0xFFu;
+                unsigned int qh = (hw >> (b * 8)) & 0xFFu;
+                unsigned int lo = hi_nib ? (q >> 4u) : (q & 0x0Fu);
+                unsigned int hb = (qh & hbit) ? 16u : 0u;
+                out[t4 * 4 + b] = (_Float16)(dl * (float)(lo + hb) - ml);
+            }
         }
     } else if (scheme_id == 2u) {
         unsigned int oi = half_blk + k_start;
@@ -198,63 +207,91 @@ __device__ __forceinline__ VecT decode_w_f16_vec(
         unsigned int qtr = (oi >> 5u) & 3u;
         unsigned int l0 = oi & 31u;
         unsigned int is = l0 >> 4u;
-        float d = bits_to_f16_f32((unsigned short)srow[208] | ((unsigned short)srow[209] << 8u));
-        float ds = d * (float)(signed char)srow[192u + h * 8u + is + qtr * 2u];
-        const unsigned char* qlp = srow + h * 64u + (qtr & 1u) * 32u + l0;
-        const unsigned char* qhp = srow + 128u + h * 32u + l0;
+        float ds = w_d * (float)(signed char)srow[192u + h * 8u + is + qtr * 2u];
+        const unsigned int* qlp32 =
+            reinterpret_cast<const unsigned int*>(srow + h * 64u + (qtr & 1u) * 32u + l0);
+        const unsigned int* qhp32 =
+            reinterpret_cast<const unsigned int*>(srow + 128u + h * 32u + l0);
         unsigned int ql_hi = (qtr >> 1u) & 1u;
         unsigned int qh_sh = qtr * 2u;
         #pragma unroll
-        for (int t = 0; t < N_ELEMS; ++t) {
-            unsigned int ql = qlp[t];
-            unsigned int qh = qhp[t];
-            unsigned int lo = ql_hi ? (ql >> 4u) : (ql & 0x0Fu);
-            int v = (int)(lo | (((qh >> qh_sh) & 3u) << 4u)) - 32;
-            out[t] = (_Float16)(ds * (float)v);
+        for (int t4 = 0; t4 < N_ELEMS / 4; ++t4) {
+            unsigned int wl = qlp32[t4];
+            unsigned int wh = qhp32[t4];
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                unsigned int ql = (wl >> (b * 8)) & 0xFFu;
+                unsigned int qh = (wh >> (b * 8)) & 0xFFu;
+                unsigned int lo = ql_hi ? (ql >> 4u) : (ql & 0x0Fu);
+                int v = (int)(lo | (((qh >> qh_sh) & 3u) << 4u)) - 32;
+                out[t4 * 4 + b] = (_Float16)(ds * (float)v);
+            }
         }
     } else if (scheme_id == 11u) {
         const unsigned char* blk = srow + (k_start >> 6u) * 36u;
         unsigned int sb = (k_start & 63u) >> 4u;
         float s = ue4m3_decode((unsigned int)blk[sb]);
-        unsigned int k_sub = k_start & 15u;
-        const unsigned char* qbase = blk + 4u + sb * 8u;
-        #pragma unroll
-        for (int t = 0; t < N_ELEMS; ++t) {
-            unsigned int sub_i = k_sub + (unsigned int)t;
-            unsigned int q = qbase[sub_i & 7u];
-            unsigned int nib = ((sub_i >> 3u) & 1u) ? (q >> 4u) : (q & 0x0Fu);
-            out[t] = (_Float16)(s * nvfp4_decode(nib));
+        const unsigned int* qp32 = reinterpret_cast<const unsigned int*>(blk + 4u + sb * 8u);
+        unsigned int w0 = qp32[0];
+        unsigned int w1 = qp32[1];
+        if (N_ELEMS == 8) {
+            unsigned int hi_half = (k_start >> 3u) & 1u;
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                unsigned int q0 = (w0 >> (b * 8)) & 0xFFu;
+                unsigned int q1 = (w1 >> (b * 8)) & 0xFFu;
+                unsigned int n0 = hi_half ? (q0 >> 4u) : (q0 & 0x0Fu);
+                unsigned int n1 = hi_half ? (q1 >> 4u) : (q1 & 0x0Fu);
+                out[b] = (_Float16)(s * nvfp4_decode(n0));
+                out[4 + b] = (_Float16)(s * nvfp4_decode(n1));
+            }
+        } else {
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                unsigned int q0 = (w0 >> (b * 8)) & 0xFFu;
+                unsigned int q1 = (w1 >> (b * 8)) & 0xFFu;
+                out[b] = (_Float16)(s * nvfp4_decode(q0 & 0x0Fu));
+                out[4 + b] = (_Float16)(s * nvfp4_decode(q1 & 0x0Fu));
+                out[8 + b] = (_Float16)(s * nvfp4_decode(q0 >> 4u));
+                out[12 + b] = (_Float16)(s * nvfp4_decode(q1 >> 4u));
+            }
         }
     } else if (scheme_id == 20u) {
         const unsigned char* blk = srow + (k_start >> 5u) * 34u;
         float d = bits_to_f16_f32((unsigned short)blk[0] | ((unsigned short)blk[1] << 8u));
-        const unsigned char* qp = blk + 2u + (k_start & 31u);
+        const unsigned short* qp16 =
+            reinterpret_cast<const unsigned short*>(blk + 2u + (k_start & 31u));
         #pragma unroll
-        for (int t = 0; t < N_ELEMS; ++t) {
-            out[t] = (_Float16)(d * (float)(signed char)qp[t]);
+        for (int t2 = 0; t2 < N_ELEMS / 2; ++t2) {
+            unsigned short w = qp16[t2];
+            out[t2 * 2] = (_Float16)(d * (float)(signed char)(w & 0xFFu));
+            out[t2 * 2 + 1] = (_Float16)(d * (float)(signed char)((w >> 8u) & 0xFFu));
         }
     } else {
         unsigned int oi = half_blk + k_start;
-        float d = bits_to_f16_f32((unsigned short)srow[0] | ((unsigned short)srow[1] << 8u));
-        unsigned int scales_h = (unsigned int)srow[2] | ((unsigned int)srow[3] << 8u);
         unsigned int ib = oi >> 5u;
         unsigned int sl_byte = (unsigned int)srow[4u + (ib >> 1u)];
         unsigned int lo = (sl_byte >> (4u * (ib & 1u))) & 0x0Fu;
-        unsigned int hi_s = (scales_h >> (2u * ib)) & 0x03u;
-        float dl = d * (float)((int)(lo | (hi_s << 4u)) - 32);
+        unsigned int hi_s = (w_scales_h >> (2u * ib)) & 0x03u;
+        float dl = w_d * (float)((int)(lo | (hi_s << 4u)) - 32);
         unsigned int hi_nib = (oi >> 4u) & 1u;
         unsigned int l0 = oi & 15u;
-        const unsigned char* qp = srow + 8u + ib * 16u + l0;
+        const unsigned int* qp32 = reinterpret_cast<const unsigned int*>(srow + 8u + ib * 16u + l0);
         #pragma unroll
-        for (int t = 0; t < N_ELEMS; ++t) {
-            unsigned int q = qp[t];
-            unsigned int nib = hi_nib ? (q >> 4u) : (q & 0x0Fu);
-            out[t] = (_Float16)(dl * (float)iq4nl_decode(nib));
+        for (int t4 = 0; t4 < N_ELEMS / 4; ++t4) {
+            unsigned int w = qp32[t4];
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                unsigned int q = (w >> (b * 8)) & 0xFFu;
+                unsigned int nib = hi_nib ? (q >> 4u) : (q & 0x0Fu);
+                out[t4 * 4 + b] = (_Float16)(dl * (float)iq4nl_decode(nib));
+            }
         }
     }
     return out;
 }
 
+template <int N_THREADS>
 __device__ __forceinline__ void load_w_tile(
     unsigned char (&s_w)[GMMA_BN][224],
     const unsigned char* w_bytes,
@@ -266,12 +303,16 @@ __device__ __forceinline__ void load_w_tile(
     unsigned int scheme_id,
     unsigned int t
 ) {
+    constexpr unsigned int N_WARPS = (unsigned int)(N_THREADS / 32);
+    constexpr unsigned int ROW_ITERS = 64u / N_WARPS;
     if (scheme_id == 11u) {
+        constexpr unsigned int NV_STRIDE = (unsigned int)(N_THREADS >> 4);
+        constexpr unsigned int NV_ITERS = 64u / NV_STRIDE;
         unsigned int r0 = t >> 4u;
         unsigned int c = t & 15u;
         #pragma unroll
-        for (unsigned int s = 0u; s < 4u; ++s) {
-            unsigned int brow = s * 16u + r0;
+        for (unsigned int s = 0u; s < NV_ITERS; ++s) {
+            unsigned int brow = s * NV_STRIDE + r0;
             if (brow < ncols) {
                 unsigned long long row_off = (e_w_row_base + (unsigned long long)(n0 + brow)) * row_b;
                 const unsigned int* src32 = reinterpret_cast<const unsigned int*>(
@@ -288,8 +329,8 @@ __device__ __forceinline__ void load_w_tile(
         unsigned int warp = t >> 5u;
         unsigned int lane = t & 31u;
         #pragma unroll
-        for (unsigned int s = 0u; s < 8u; ++s) {
-            unsigned int brow = s * 8u + warp;
+        for (unsigned int s = 0u; s < ROW_ITERS; ++s) {
+            unsigned int brow = s * N_WARPS + warp;
             if (brow < ncols) {
                 unsigned long long row_off = (e_w_row_base + (unsigned long long)(n0 + brow)) * row_b;
                 const unsigned short* src16 = reinterpret_cast<const unsigned short*>(
@@ -310,8 +351,8 @@ __device__ __forceinline__ void load_w_tile(
             : (scheme_id == 1u) ? 176ull
             : (scheme_id == 2u) ? 210ull : 136ull;
         #pragma unroll
-        for (unsigned int s = 0u; s < 8u; ++s) {
-            unsigned int brow = s * 8u + warp;
+        for (unsigned int s = 0u; s < ROW_ITERS; ++s) {
+            unsigned int brow = s * N_WARPS + warp;
             if (brow < ncols) {
                 unsigned long long row_off = (e_w_row_base + (unsigned long long)(n0 + brow)) * row_b;
                 const unsigned char* src =
@@ -339,7 +380,7 @@ __device__ __forceinline__ void load_w_tile(
     }
 }
 
-template <int BM_ROWS, bool IS_GROUPED>
+template <int BM_ROWS, int N_THREADS, bool IS_GROUPED>
 __device__ __forceinline__ void gguf_wmma_tile_run(
     float* arena,
     unsigned long long x_f32_off,
@@ -358,8 +399,8 @@ __device__ __forceinline__ void gguf_wmma_tile_run(
 #if defined(__gfx1200__) || defined(__gfx1201__) \
     || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) \
     || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
-    constexpr int MT = BM_ROWS / 32;
-    constexpr int A_ITERS = BM_ROWS / 8;
+    constexpr int MT = (BM_ROWS > 16) ? (BM_ROWS / 32) : 1;
+    constexpr int A_ITERS = (BM_ROWS * 32) / N_THREADS;
 
     __shared__ __attribute__((aligned(16))) _Float16 s_a[BM_ROWS][GMMA_BK + GMMA_PAD];
     __shared__ __attribute__((aligned(16))) unsigned char s_w[GMMA_BN][224];
@@ -396,13 +437,17 @@ __device__ __forceinline__ void gguf_wmma_tile_run(
     unsigned int ncols = N - n0;
     unsigned int ksteps = K / GMMA_BK;
     bool m_active = (BM_ROWS > 32) || ((base + mw * 16u) < end);
+    unsigned int bn = nw * 16u + r16;
+    float w_d = 0.0f;
+    float w_dm = 0.0f;
+    unsigned int w_scales_h = 0u;
 
     for (unsigned int kb = 0u; kb < ksteps; ++kb) {
-        load_w_tile(s_w, w_bytes, e_w_row_base, n0, ncols, row_b, kb, scheme_id, t);
+        load_w_tile<N_THREADS>(s_w, w_bytes, e_w_row_base, n0, ncols, row_b, kb, scheme_id, t);
 
         #pragma unroll
         for (int j = 0; j < A_ITERS; ++j) {
-            unsigned int idx = t + (unsigned int)j * 256u;
+            unsigned int idx = t + (unsigned int)(j * N_THREADS);
             unsigned int arow = idx >> 5u;
             unsigned int chunk = idx & 31u;
             unsigned int slot = base + arow;
@@ -430,14 +475,25 @@ __device__ __forceinline__ void gguf_wmma_tile_run(
 
         if (m_active) {
             unsigned int half_blk = (kb & 1u) * 128u;
-            unsigned int bn = nw * 16u + r16;
+            if (bn < ncols && half_blk == 0u) {
+                const unsigned char* srow = &s_w[bn][0];
+                if (scheme_id == 0u || scheme_id == 1u) {
+                    w_d = bits_to_f16_f32((unsigned short)srow[0] | ((unsigned short)srow[1] << 8u));
+                    w_dm = bits_to_f16_f32((unsigned short)srow[2] | ((unsigned short)srow[3] << 8u));
+                } else if (scheme_id == 2u) {
+                    w_d = bits_to_f16_f32((unsigned short)srow[208] | ((unsigned short)srow[209] << 8u));
+                } else if (scheme_id == 7u) {
+                    w_d = bits_to_f16_f32((unsigned short)srow[0] | ((unsigned short)srow[1] << 8u));
+                    w_scales_h = (unsigned int)srow[2] | ((unsigned int)srow[3] << 8u);
+                }
+            }
             #pragma unroll
             for (unsigned int kk = 0u; kk < GMMA_BK; kk += 16u) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
                 wmma_half8 b_frag = {0, 0, 0, 0, 0, 0, 0, 0};
                 if (bn < ncols) {
                     b_frag = decode_w_f16_vec<8, wmma_half8>(
-                        &s_w[bn][0], kk + parity * 8u, half_blk, scheme_id
+                        &s_w[bn][0], kk + parity * 8u, half_blk, scheme_id, w_d, w_dm, w_scales_h
                     );
                 }
                 #pragma unroll
@@ -452,7 +508,7 @@ __device__ __forceinline__ void gguf_wmma_tile_run(
                 wmma_half16 b_frag = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
                 if (bn < ncols) {
                     b_frag = decode_w_f16_vec<16, wmma_half16>(
-                        &s_w[bn][0], kk, half_blk, scheme_id
+                        &s_w[bn][0], kk, half_blk, scheme_id, w_d, w_dm, w_scales_h
                     );
                 }
                 #pragma unroll
@@ -494,7 +550,7 @@ __device__ __forceinline__ void gguf_wmma_tile_run(
 #endif
 }
 
-extern "C" __global__ void __launch_bounds__(256) gguf_grouped_wmma_f16(
+extern "C" __global__ void __launch_bounds__(128) gguf_grouped_wmma_f16(
     float* arena,
     unsigned long long x_f32_off,
     unsigned long long w_byte_off,
@@ -529,7 +585,7 @@ extern "C" __global__ void __launch_bounds__(256) gguf_grouped_wmma_f16(
 
     const unsigned char* w_bytes = reinterpret_cast<const unsigned char*>(arena) + w_byte_off;
     unsigned long long e_w_row_base = (unsigned long long)e * (unsigned long long)N;
-    gguf_wmma_tile_run<32, true>(
+    gguf_wmma_tile_run<16, 128, true>(
         arena,
         x_f32_off,
         w_bytes,
@@ -563,7 +619,7 @@ extern "C" __global__ void __launch_bounds__(256) gguf_dense_wmma_f16(
     if (end > M) end = M;
 
     const unsigned char* w_bytes = reinterpret_cast<const unsigned char*>(arena) + w_byte_off;
-    gguf_wmma_tile_run<64, false>(
+    gguf_wmma_tile_run<64, 256, false>(
         arena,
         x_f32_off,
         w_bytes,

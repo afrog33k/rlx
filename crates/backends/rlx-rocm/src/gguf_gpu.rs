@@ -249,7 +249,7 @@ pub fn supports_gguf_grouped_wmma(scheme_id: u32, m: usize, k: usize, num_expert
 }
 
 pub fn grouped_wmma_scratch_bytes(m: usize, num_experts: usize) -> usize {
-    let max_tasks = num_experts + m.div_ceil(32);
+    let max_tasks = num_experts + m.div_ceil(16);
     (num_experts + 2 + m + 2 * max_tasks + 16) * std::mem::size_of::<u32>()
 }
 
@@ -319,7 +319,7 @@ pub fn run_dequant_grouped_matmul_gguf_wmma(
 ) {
     use core::ffi::c_void;
     debug_assert!(supports_gguf_grouped_wmma(scheme_id, m, k, num_experts));
-    let bm = 32u32;
+    let bm = 16u32;
     let nt = (n as u32).div_ceil(64).max(1);
     let max_tasks = (num_experts as u32) + (m as u32).div_ceil(bm);
 
@@ -375,12 +375,134 @@ pub fn run_dequant_grouped_matmul_gguf_wmma(
             .launch_checked(
                 stream,
                 (max_tasks * nt, 1, 1),
-                (256, 1, 1),
+                (128, 1, 1),
                 0,
                 &mut wmma_params,
             )
             .expect("rlx-rocm: gguf_grouped_wmma_f16 launch failed");
     }
+}
+
+pub fn supports_gdn_chunk32_wmma(
+    batch: usize,
+    seq: usize,
+    heads: usize,
+    state_size: usize,
+    gate_per_channel: bool,
+    save_checkpoints: bool,
+) -> bool {
+    rocm_wmma_arch_supported()
+        && !rlx_ir::env::flag("RLX_ROCM_PARITY")
+        && !rlx_ir::env::flag("RLX_ROCM_GDN_CHUNK_DISABLE")
+        && state_size == 128
+        && seq >= 32
+        && !gate_per_channel
+        && !save_checkpoints
+        && batch > 0
+        && heads > 0
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn run_gdn_chunk32_wmma(
+    ctx: &Arc<RocmContext>,
+    stream: crate::hip::HipStream,
+    arena_ptr: u64,
+    q_byte_off: usize,
+    k_byte_off: usize,
+    v_byte_off: usize,
+    g_byte_off: usize,
+    beta_byte_off: usize,
+    state_byte_off: usize,
+    dst_byte_off: usize,
+    batch: usize,
+    seq: usize,
+    heads: usize,
+    use_carry: bool,
+    v_row_stride: usize,
+) -> bool {
+    use core::ffi::c_void;
+    let align64_f32 = |n: usize| -> usize { n.div_ceil(64) * 64 };
+    let bh = batch * heads;
+    let num_chunks = seq.div_ceil(32);
+    let w_scr_off: u64 = 0;
+    let u_scr_off = align64_f32(bh * seq * 128) as u64;
+    let m_scr_off = (u_scr_off as usize + align64_f32(bh * seq * 128)) as u64;
+    let g_scr_off = (m_scr_off as usize + align64_f32(bh * num_chunks * 1024)) as u64;
+    let total_f32 = g_scr_off as usize + align64_f32(bh * seq);
+    let Some(mut scr_ptr) = ctx.gdn_chunk32_scratch_ptr(total_f32) else {
+        return false;
+    };
+
+    let mut dev = arena_ptr;
+    let q_off = (q_byte_off / 4) as u64;
+    let k_off = (k_byte_off / 4) as u64;
+    let v_off = (v_byte_off / 4) as u64;
+    let g_off = (g_byte_off / 4) as u64;
+    let beta_off = (beta_byte_off / 4) as u64;
+    let state_off = (state_byte_off / 4) as u64;
+    let dst_off = (dst_byte_off / 4) as u64;
+    let (batch_u, seq_u, heads_u) = (batch as u32, seq as u32, heads as u32);
+    let v_stride_u = v_row_stride as u32;
+    let carry_u = u32::from(use_carry);
+
+    let mut prep_params: [*mut c_void; 15] = [
+        &dev as *const _ as *mut c_void,
+        &mut scr_ptr as *mut _ as *mut c_void,
+        &q_off as *const _ as *mut c_void,
+        &k_off as *const _ as *mut c_void,
+        &v_off as *const _ as *mut c_void,
+        &g_off as *const _ as *mut c_void,
+        &beta_off as *const _ as *mut c_void,
+        &w_scr_off as *const _ as *mut c_void,
+        &u_scr_off as *const _ as *mut c_void,
+        &m_scr_off as *const _ as *mut c_void,
+        &g_scr_off as *const _ as *mut c_void,
+        &batch_u as *const _ as *mut c_void,
+        &seq_u as *const _ as *mut c_void,
+        &heads_u as *const _ as *mut c_void,
+        &v_stride_u as *const _ as *mut c_void,
+    ];
+    unsafe {
+        crate::kernels::gdn_chunk32_wmma_prep_kernel(ctx)
+            .launch_checked(
+                stream,
+                (num_chunks as u32, heads_u, batch_u),
+                (128, 1, 1),
+                0,
+                &mut prep_params,
+            )
+            .expect("rlx-rocm: gdn_chunk32_wmma_prep launch failed");
+    }
+
+    let mut recur_params: [*mut c_void; 14] = [
+        &mut dev as *mut _ as *mut c_void,
+        &scr_ptr as *const _ as *mut c_void,
+        &q_off as *const _ as *mut c_void,
+        &k_off as *const _ as *mut c_void,
+        &state_off as *const _ as *mut c_void,
+        &dst_off as *const _ as *mut c_void,
+        &w_scr_off as *const _ as *mut c_void,
+        &u_scr_off as *const _ as *mut c_void,
+        &m_scr_off as *const _ as *mut c_void,
+        &g_scr_off as *const _ as *mut c_void,
+        &batch_u as *const _ as *mut c_void,
+        &seq_u as *const _ as *mut c_void,
+        &heads_u as *const _ as *mut c_void,
+        &carry_u as *const _ as *mut c_void,
+    ];
+    unsafe {
+        crate::kernels::gdn_chunk32_wmma_recur_kernel(ctx)
+            .launch_checked(
+                stream,
+                (8, heads_u, batch_u),
+                (64, 1, 1),
+                0,
+                &mut recur_params,
+            )
+            .expect("rlx-rocm: gdn_chunk32_wmma_recur launch failed");
+    }
+    true
 }
 
 fn launch_f32_to_f16(
@@ -7948,6 +8070,218 @@ mod swiglu_routed_tests {
                     "scheme={scheme_id} x_row_div={x_row_div} rel={rel} >= 5e-3"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gdn_chunk32_wmma_parity() {
+        let Some(ctx) = crate::device::rocm_context() else {
+            return;
+        };
+        if !super::rocm_wmma_arch_supported() {
+            return;
+        }
+        use core::ffi::c_void;
+        let cases = [
+            (1usize, 512usize, 4usize, false, 0usize),
+            (1usize, 137usize, 4usize, true, 0usize),
+            (1usize, 96usize, 4usize, true, 4usize * 128usize + 128usize),
+        ];
+        for (batch, seq, heads, use_carry, v_row_stride) in cases {
+            let n = 128usize;
+            let hs_n = heads * n;
+            let eff_v_stride = if v_row_stride != 0 { v_row_stride } else { hs_n };
+            let qkv_len = batch * seq * hs_n;
+            let v_len = batch * seq * eff_v_stride;
+            let gb_len = batch * seq * heads;
+            let st_len = batch * heads * n * n;
+
+            let q_h: Vec<f32> = (0..qkv_len)
+                .map(|i| (((i * 13) % 79) as f32 - 39.0) * 0.008)
+                .collect();
+            let k_h: Vec<f32> = (0..qkv_len)
+                .map(|i| (((i * 17 + 5) % 83) as f32 - 41.0) * 0.008)
+                .collect();
+            let v_h: Vec<f32> = (0..v_len)
+                .map(|i| (((i * 19 + 3) % 89) as f32 - 44.0) * 0.01)
+                .collect();
+            let g_h: Vec<f32> = (0..gb_len)
+                .map(|i| -0.02 - (((i * 7) % 13) as f32) * 0.004)
+                .collect();
+            let beta_h: Vec<f32> = (0..gb_len)
+                .map(|i| 0.1 + (((i * 11) % 17) as f32) * 0.03)
+                .collect();
+            let st_init: Vec<f32> = (0..st_len)
+                .map(|i| {
+                    if use_carry {
+                        (((i * 23) % 71) as f32 - 35.0) * 0.002
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+
+            let q_off = 0usize;
+            let k_off = q_off + qkv_len;
+            let v_off = k_off + qkv_len;
+            let g_off = v_off + v_len;
+            let beta_off = g_off + gb_len;
+            let st_off = beta_off + gb_len;
+            let dst_off = st_off + st_len;
+            let total_f32 = dst_off + qkv_len;
+
+            let buf_ref = HipBuffer::<f32>::alloc_zeros(&ctx.runtime, total_f32).expect("alloc ref");
+            let buf_wmma =
+                HipBuffer::<f32>::alloc_zeros(&ctx.runtime, total_f32).expect("alloc wmma");
+
+            for buf in [&buf_ref, &buf_wmma] {
+                let mut host = vec![0.0f32; total_f32];
+                host[q_off..k_off].copy_from_slice(&q_h);
+                host[k_off..v_off].copy_from_slice(&k_h);
+                host[v_off..g_off].copy_from_slice(&v_h);
+                host[g_off..beta_off].copy_from_slice(&g_h);
+                host[beta_off..st_off].copy_from_slice(&beta_h);
+                host[st_off..dst_off].copy_from_slice(&st_init);
+                unsafe {
+                    (ctx.runtime.hip_memcpy_htod)(
+                        buf.ptr,
+                        host.as_ptr() as *const _,
+                        total_f32 * 4,
+                    )
+                    .ok()
+                    .expect("htod");
+                }
+            }
+
+            // Reference native ROCm kernel
+            let mut ref_dev = buf_ref.ptr;
+            let (q_u, k_u, v_u, g_u, b_u, st_u, dst_u) = (
+                q_off as u64,
+                k_off as u64,
+                v_off as u64,
+                g_off as u64,
+                beta_off as u64,
+                st_off as u64,
+                dst_off as u64,
+            );
+            let (batch_u, seq_u, heads_u, n_u) =
+                (batch as u32, seq as u32, heads as u32, n as u32);
+            let carry_u = u32::from(use_carry);
+            let gate_pc_u = 0u32;
+            let v_stride_u = v_row_stride as u32;
+            let grid_x = (batch * heads * 4) as u32;
+            unsafe {
+                if v_row_stride != 0 {
+                    let mut p: [*mut c_void; 15] = [
+                        &mut ref_dev as *mut _ as *mut c_void,
+                        &q_u as *const _ as *mut c_void,
+                        &k_u as *const _ as *mut c_void,
+                        &v_u as *const _ as *mut c_void,
+                        &g_u as *const _ as *mut c_void,
+                        &b_u as *const _ as *mut c_void,
+                        &st_u as *const _ as *mut c_void,
+                        &dst_u as *const _ as *mut c_void,
+                        &batch_u as *const _ as *mut c_void,
+                        &seq_u as *const _ as *mut c_void,
+                        &heads_u as *const _ as *mut c_void,
+                        &n_u as *const _ as *mut c_void,
+                        &carry_u as *const _ as *mut c_void,
+                        &gate_pc_u as *const _ as *mut c_void,
+                        &v_stride_u as *const _ as *mut c_void,
+                    ];
+                    crate::kernels::gated_delta_net_strided_kernel(&ctx)
+                        .launch_checked(ctx.default_stream, (grid_x, 1, 1), (32, 1, 1), 0, &mut p)
+                        .expect("ref launch");
+                } else {
+                    let mut p: [*mut c_void; 14] = [
+                        &mut ref_dev as *mut _ as *mut c_void,
+                        &q_u as *const _ as *mut c_void,
+                        &k_u as *const _ as *mut c_void,
+                        &v_u as *const _ as *mut c_void,
+                        &g_u as *const _ as *mut c_void,
+                        &b_u as *const _ as *mut c_void,
+                        &st_u as *const _ as *mut c_void,
+                        &dst_u as *const _ as *mut c_void,
+                        &batch_u as *const _ as *mut c_void,
+                        &seq_u as *const _ as *mut c_void,
+                        &heads_u as *const _ as *mut c_void,
+                        &n_u as *const _ as *mut c_void,
+                        &carry_u as *const _ as *mut c_void,
+                        &gate_pc_u as *const _ as *mut c_void,
+                    ];
+                    crate::kernels::gated_delta_net_kernel(&ctx)
+                        .launch_checked(ctx.default_stream, (grid_x, 1, 1), (32, 1, 1), 0, &mut p)
+                        .expect("ref launch");
+                }
+            }
+
+            let launched = super::run_gdn_chunk32_wmma(
+                &ctx,
+                ctx.default_stream,
+                buf_wmma.ptr,
+                q_off * 4,
+                k_off * 4,
+                v_off * 4,
+                g_off * 4,
+                beta_off * 4,
+                st_off * 4,
+                dst_off * 4,
+                batch,
+                seq,
+                heads,
+                use_carry,
+                v_row_stride,
+            );
+            assert!(launched, "run_gdn_chunk32_wmma should launch");
+
+            unsafe {
+                (ctx.runtime.hip_stream_sync)(ctx.default_stream)
+                    .ok()
+                    .expect("sync");
+            }
+            let mut ref_host = vec![0.0f32; total_f32];
+            let mut wmma_host = vec![0.0f32; total_f32];
+            unsafe {
+                (ctx.runtime.hip_memcpy_dtoh)(
+                    ref_host.as_mut_ptr() as *mut _,
+                    buf_ref.ptr,
+                    total_f32 * 4,
+                )
+                .ok()
+                .expect("dtoh ref");
+                (ctx.runtime.hip_memcpy_dtoh)(
+                    wmma_host.as_mut_ptr() as *mut _,
+                    buf_wmma.ptr,
+                    total_f32 * 4,
+                )
+                .ok()
+                .expect("dtoh wmma");
+            }
+
+            let y_ref = &ref_host[dst_off..dst_off + qkv_len];
+            let y_wmma = &wmma_host[dst_off..dst_off + qkv_len];
+            let y_max = y_ref.iter().map(|v| v.abs()).fold(1e-6f32, f32::max);
+            let mut y_diff = 0.0f32;
+            for (w, r) in y_wmma.iter().zip(y_ref.iter()) {
+                assert!(w.is_finite(), "non-finite Y seq={seq}");
+                y_diff = y_diff.max((w - r).abs());
+            }
+            let y_rel = y_diff / y_max;
+
+            let s_ref = &ref_host[st_off..st_off + st_len];
+            let s_wmma = &wmma_host[st_off..st_off + st_len];
+            let s_max = s_ref.iter().map(|v| v.abs()).fold(1e-6f32, f32::max);
+            let mut s_diff = 0.0f32;
+            for (w, r) in s_wmma.iter().zip(s_ref.iter()) {
+                assert!(w.is_finite(), "non-finite S seq={seq}");
+                s_diff = s_diff.max((w - r).abs());
+            }
+            let s_rel = s_diff / s_max;
+            eprintln!(
+                "gdn_chunk32_wmma seq={seq} carry={use_carry} v_stride={v_row_stride} y_rel={y_rel:.6} s_rel={s_rel:.6}"
+            );
+            assert!(y_rel < 5e-3, "seq={seq} y_rel={y_rel} >= 5e-3");
+            assert!(s_rel < 5e-3, "seq={seq} s_rel={s_rel} >= 5e-3");
         }
     }
 }

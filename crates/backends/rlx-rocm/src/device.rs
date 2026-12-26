@@ -33,6 +33,8 @@ pub struct RocmContext {
     pub ordinal: i32,
     /// Lowercase PCI BDF (e.g. `"0000:c4:00.0"`) resolved via `hipDeviceGetPCIBusId`.
     pub pci_bus_id: Option<String>,
+    /// Reusable scratch buffer for `gdn_chunk32_wmma_prep` / `gdn_chunk32_wmma_recur`.
+    pub gdn_chunk32_scratch: Mutex<Option<crate::hip::HipBuffer<f32>>>,
 }
 
 impl RocmContext {
@@ -71,6 +73,9 @@ unsafe impl Sync for RocmContext {}
 
 impl Drop for RocmContext {
     fn drop(&mut self) {
+        if let Ok(mut guard) = self.gdn_chunk32_scratch.lock() {
+            *guard = None;
+        }
         unsafe {
             if !self.default_stream.is_null() {
                 let _ = (self.runtime.hip_stream_destroy)(self.default_stream);
@@ -78,6 +83,31 @@ impl Drop for RocmContext {
             if !self.ctx.is_null() {
                 let _ = (self.runtime.hip_ctx_destroy)(self.ctx);
             }
+        }
+    }
+}
+
+impl RocmContext {
+    /// Ensure a device scratch buffer of at least `min_f32` elements (capped at 64 MiB)
+    /// for chunk-32 WMMA GatedDeltaNet prefill.
+    pub fn gdn_chunk32_scratch_ptr(&self, min_f32: usize) -> Option<u64> {
+        const MAX_F32: usize = 16 * 1024 * 1024;
+        if min_f32 > MAX_F32 {
+            return None;
+        }
+        let mut guard = self.gdn_chunk32_scratch.lock().ok()?;
+        let need_alloc = match guard.as_ref() {
+            Some(buf) => buf.len < min_f32,
+            None => true,
+        };
+        if need_alloc {
+            let cap = min_f32.max(1024).next_power_of_two().min(MAX_F32);
+            let buf = crate::hip::HipBuffer::<f32>::alloc_uninit(&self.runtime, cap).ok()?;
+            let ptr = buf.ptr;
+            *guard = Some(buf);
+            Some(ptr)
+        } else {
+            guard.as_ref().map(|b| b.ptr)
         }
     }
 }
@@ -189,6 +219,7 @@ fn build_context() -> Option<Arc<RocmContext>> {
             default_stream: stream,
             ordinal: 0,
             pci_bus_id,
+            gdn_chunk32_scratch: Mutex::new(None),
         }))
     }
 }

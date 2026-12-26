@@ -1332,6 +1332,18 @@ kernel_cache!(
     "gguf_dense_wmma_f16"
 );
 kernel_cache!(
+    GDN_CHUNK32_WMMA_PREP,
+    gdn_chunk32_wmma_prep_kernel,
+    GATED_DELTA_NET_CHUNK32_WMMA_HIP,
+    "gdn_chunk32_wmma_prep"
+);
+kernel_cache!(
+    GDN_CHUNK32_WMMA_RECUR,
+    gdn_chunk32_wmma_recur_kernel,
+    GATED_DELTA_NET_CHUNK32_WMMA_HIP,
+    "gdn_chunk32_wmma_recur"
+);
+kernel_cache!(
     DEQUANT_MATMUL_GGUF_HC_COMBINE_RMS_NORM_MIX_Q8_0,
     dequant_matmul_gguf_hc_combine_rms_norm_mix_q8_0_kernel,
     DEQUANT_MATMUL_GGUF_CU,
@@ -2044,6 +2056,8 @@ pub fn prewarm_all(ctx: &Arc<RocmContext>) {
     let _ = gguf_grouped_plan_kernel(ctx);
     let _ = gguf_grouped_wmma_f16_kernel(ctx);
     let _ = gguf_dense_wmma_f16_kernel(ctx);
+    let _ = gdn_chunk32_wmma_prep_kernel(ctx);
+    let _ = gdn_chunk32_wmma_recur_kernel(ctx);
     let _ = dequant_matmul_gguf_hc_combine_rms_norm_mix_q8_0_kernel(ctx);
     let _ = dequant_matmul_gguf_gdn_gated_rms_norm_q8_0_kernel(ctx);
     let _ = qwen4_carried_conv1d_gdn_prep_kernel(ctx);

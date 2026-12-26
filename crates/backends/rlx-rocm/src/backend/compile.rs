@@ -7453,12 +7453,30 @@ fn prewarm_schedule(
                 }
             }
             Step::GatedDeltaNet {
+                batch,
+                seq,
+                heads,
                 use_carry,
                 state_size,
+                gate_per_channel,
                 save_checkpoints,
                 v_row_stride,
                 ..
             } if *v_row_stride != 0 && super::step::gdn_on_device(*use_carry, *state_size) => {
+                if !*save_checkpoints {
+                    let _ = crate::gguf_gpu::supports_gdn_chunk32_wmma(
+                        *batch as usize,
+                        *seq as usize,
+                        *heads as usize,
+                        *state_size as usize,
+                        *gate_per_channel,
+                        *save_checkpoints,
+                    )
+                    .then(|| {
+                        let _ = gdn_chunk32_wmma_prep_kernel(ctx);
+                        let _ = gdn_chunk32_wmma_recur_kernel(ctx);
+                    });
+                }
                 if *save_checkpoints {
                     let _ = gated_delta_net_ckpt_strided_kernel(ctx);
                 } else {
