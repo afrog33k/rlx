@@ -586,9 +586,11 @@ pub(crate) enum Step {
         sh_out_byte_off: u64,
     },
     DequantGroupedMoeCombineGguf {
+        k: u32,
         n: u32,
         num_experts: u32,
         top_k: u32,
+        scheme_id: u32,
         x_byte_off: u64,
         w_byte_off: u64,
         idx_byte_off: u64,
@@ -5034,7 +5036,7 @@ fn try_fuse_pair(
                 k,
                 n,
                 num_experts,
-                scheme_id: 0,
+                scheme_id,
                 dtype_in,
                 dtype_out,
                 x_byte_off,
@@ -5061,7 +5063,14 @@ fn try_fuse_pair(
             && !crate::gguf_gpu::gguf_routed_env_disabled()
             && *dtype_in == crate::kreg_hook::KREG_DT_F32
             && *dtype_out == crate::kreg_hook::KREG_DT_F32
-            && *k == 512
+            && *k <= 2048
+            && ((*scheme_id == 0 && *k == 512)
+                || (crate::gguf_gpu::rocm_sota_decode_enabled()
+                    && crate::gguf_gpu::rocm_sota_decode_scheme_ok(
+                        *scheme_id,
+                        *k as usize,
+                        *w_byte_off as usize,
+                    )))
             && *n == *d
             && *n >= 16
             && *top_k > 0
@@ -5093,9 +5102,11 @@ fn try_fuse_pair(
             && has_exact_live_reads(sched, replaced, consumed, prod_idx, *down_off, 1) =>
         {
             Some(Step::DequantGroupedMoeCombineGguf {
+                k: *k,
                 n: *n,
                 num_experts: *num_experts,
                 top_k: *top_k,
+                scheme_id: *scheme_id,
                 x_byte_off: *x_byte_off,
                 w_byte_off: *w_byte_off,
                 idx_byte_off: *idx_byte_off,
@@ -5475,19 +5486,32 @@ fn fuse_swiglu3_pass(sched: Vec<Step>) -> Vec<Step> {
                 && idx_width == iw2
                 && idx_row_stride == is2
                 && *m >= 1
-                && *m <= 256
-                && *k <= 2048
-                && (*k as usize).is_multiple_of(256)
-                && *scheme_id == 7
                 && *n_used == 1
                 && *sw_n == *m * *n
                 && *dtype_in == crate::kreg_hook::KREG_DT_F32
                 && *dtype_out == crate::kreg_hook::KREG_DT_F32
-                && !crate::gguf_gpu::gguf_routed_env_disabled()
                 && x_byte_off.is_multiple_of(4)
                 && idx_byte_off.is_multiple_of(4)
                 && wg.is_multiple_of(4)
                 && wu.is_multiple_of(4)
+                && (crate::gguf_gpu::supports_gguf_grouped_wmma(
+                    *scheme_id,
+                    *m as usize,
+                    *k as usize,
+                    *num_experts as usize,
+                ) || (!crate::gguf_gpu::gguf_routed_env_disabled()
+                    && ((*scheme_id == 7
+                        && *m <= 256
+                        && *k <= 2048
+                        && (*k as usize).is_multiple_of(256))
+                        || (*m <= 63
+                            && *k <= 4096
+                            && crate::gguf_gpu::rocm_sota_decode_enabled()
+                            && crate::gguf_gpu::rocm_sota_decode_scheme_ok(
+                                *scheme_id,
+                                *k as usize,
+                                *wg as usize,
+                            )))))
                 && {
                     let x_rows = (*m as u64).div_ceil((*x_row_div as u64).max(1));
                     let idx_rows = (*m as u64).div_ceil((*idx_width as u64).max(1));
@@ -5569,7 +5593,14 @@ fn as_gguf_multi_desc(step: &Step) -> Option<GgufMultiDesc> {
             && w_byte_off.is_multiple_of(4)
             && out_byte_off.is_multiple_of(4)
             && ((*scheme_id == 20 && (*k as usize).is_multiple_of(2048))
-                || (*scheme_id == 1 && (*k as usize).is_multiple_of(256))) =>
+                || (*scheme_id == 1 && (*k as usize).is_multiple_of(256))
+                || (*m == 1
+                    && crate::gguf_gpu::rocm_sota_decode_enabled()
+                    && crate::gguf_gpu::rocm_sota_decode_scheme_ok(
+                        *scheme_id,
+                        *k as usize,
+                        *w_byte_off as usize,
+                    ))) =>
         {
             Some(GgufMultiDesc {
                 m: *m,
@@ -6227,9 +6258,11 @@ fn fuse_qwen4_moe_ride_pass(sched: Vec<Step>) -> Vec<Step> {
                 }
             }
             Step::DequantGroupedMoeCombineGguf {
+                k: 512,
                 n,
                 num_experts,
                 top_k,
+                scheme_id: 0,
                 x_byte_off,
                 w_byte_off,
                 idx_byte_off,

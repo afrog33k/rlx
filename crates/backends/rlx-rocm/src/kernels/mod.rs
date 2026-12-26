@@ -1933,6 +1933,110 @@ kernel_cache!(
     "fft_butterfly_stage"
 );
 
+/// Scheme-specialized GGUF WMMA / direct F16 dequant kernel from `dequant_grouped_wmma_gguf.hip`.
+/// Compiles only one `__global__` entry per `(build_mode, scheme_id)` for fast hipRTC & zero
+/// runtime scheme branching.
+pub fn gguf_wmma_specialized_kernel(
+    ctx: &Arc<RocmContext>,
+    build_mode: u32,
+    scheme_id: u32,
+    entry: &'static str,
+) -> &'static HipKernel {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    type Key = (u32, u32, &'static str);
+    static CACHE: OnceLock<Mutex<HashMap<Key, &'static HipKernel>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (build_mode, scheme_id, entry);
+    if let Some(&k) = cache.lock().expect("gguf wmma cache poisoned").get(&key) {
+        return k;
+    }
+    let src = format!(
+        "#define GMMA_BUILD_MODE {build_mode}\n#define GMMA_SCHEME {scheme_id}\n{DEQUANT_GROUPED_WMMA_GGUF_HIP}"
+    );
+    let compiled: &'static HipKernel = Box::leak(Box::new(compile(ctx, &src, entry)));
+    cache
+        .lock()
+        .expect("gguf wmma cache poisoned")
+        .insert(key, compiled);
+    compiled
+}
+
+pub fn gguf_grouped_plan_buf_kernel(ctx: &Arc<RocmContext>) -> &'static HipKernel {
+    gguf_wmma_specialized_kernel(ctx, 8, 0, "gguf_grouped_plan_buf")
+}
+
+pub fn gguf_cast_f32_to_f16_vec_kernel(ctx: &Arc<RocmContext>) -> &'static HipKernel {
+    gguf_wmma_specialized_kernel(ctx, 8, 0, "gguf_cast_f32_to_f16_vec")
+}
+
+/// Wave32 WMMA FlashAttention-2 prefill kernel specialized for `head_dim` in `{64, 128, 256}`.
+pub fn attention_wmma_prefill_kernel(ctx: &Arc<RocmContext>, head_dim: u32) -> &'static HipKernel {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static CACHE: OnceLock<Mutex<HashMap<u32, &'static HipKernel>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&k) = cache.lock().expect("attn wmma cache poisoned").get(&head_dim) {
+        return k;
+    }
+    let (mode, entry) = match head_dim {
+        64 => (1u32, "attention_wmma_prefill_hd64"),
+        128 => (2u32, "attention_wmma_prefill_hd128"),
+        256 => (3u32, "attention_wmma_prefill_hd256"),
+        other => panic!("rlx-rocm: unsupported WMMA FlashAttention head_dim {other}"),
+    };
+    let src = format!("#define ATTN_BUILD_MODE {mode}\n{ATTENTION_WMMA_ROCM_HIP}");
+    let compiled: &'static HipKernel = Box::leak(Box::new(compile(ctx, &src, entry)));
+    cache
+        .lock()
+        .expect("attn wmma cache poisoned")
+        .insert(head_dim, compiled);
+    compiled
+}
+
+pub fn attention_gqa_decode_splitk_kernel(ctx: &Arc<RocmContext>) -> &'static HipKernel {
+    static K: OnceLock<HipKernel> = OnceLock::new();
+    K.get_or_init(|| {
+        let src = format!("#define ATTN_BUILD_MODE 4\n{ATTENTION_WMMA_ROCM_HIP}");
+        compile(ctx, &src, "attention_gqa_decode_splitk_f32")
+    })
+}
+
+pub fn attention_gqa_decode_reduce_kernel(ctx: &Arc<RocmContext>) -> &'static HipKernel {
+    static K: OnceLock<HipKernel> = OnceLock::new();
+    K.get_or_init(|| {
+        let src = format!("#define ATTN_BUILD_MODE 4\n{ATTENTION_WMMA_ROCM_HIP}");
+        compile(ctx, &src, "attention_gqa_decode_reduce_f32")
+    })
+}
+
+/// Scheme-specialized RDNA3/4 SOTA GGUF decode/verify kernel from `dequant_decode_rocm.hip`.
+pub fn dequant_decode_rocm_kernel(
+    ctx: &Arc<RocmContext>,
+    build_mode: u32,
+    scheme_id: u32,
+    entry: &'static str,
+) -> &'static HipKernel {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    type Key = (u32, u32, &'static str);
+    static CACHE: OnceLock<Mutex<HashMap<Key, &'static HipKernel>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (build_mode, scheme_id, entry);
+    if let Some(&k) = cache.lock().expect("dequant decode cache poisoned").get(&key) {
+        return k;
+    }
+    let src = format!(
+        "#define DEC_BUILD_MODE {build_mode}\n#define DEC_SCHEME {scheme_id}\n{DEQUANT_DECODE_ROCM_HIP}"
+    );
+    let compiled: &'static HipKernel = Box::leak(Box::new(compile(ctx, &src, entry)));
+    cache
+        .lock()
+        .expect("dequant decode cache poisoned")
+        .insert(key, compiled);
+    compiled
+}
+
 pub fn dispatch_grid_1d(n: u32, block_x: u32) -> (u32, u32) {
     (n.div_ceil(block_x), block_x)
 }
