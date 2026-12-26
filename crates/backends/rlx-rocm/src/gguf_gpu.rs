@@ -615,7 +615,7 @@ pub fn run_dequant_grouped_matmul_gguf_wmma_opt(
     use core::ffi::c_void;
     debug_assert!(supports_gguf_grouped_wmma(scheme_id, m, k, num_experts));
     let bm = 32u32;
-    let nt = (n as u32).div_ceil(32).max(1);
+    let nt = (n as u32).div_ceil(64).max(1);
     let max_tasks = (num_experts as u32) + (m as u32).div_ceil(bm);
     let plan_u32 = grouped_wmma_scratch_bytes(m, num_experts) / std::mem::size_of::<u32>();
 

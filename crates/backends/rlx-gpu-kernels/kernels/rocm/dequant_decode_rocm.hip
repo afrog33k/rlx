@@ -35,11 +35,13 @@
 #define DEC_SCHEME 0
 #endif
 
-// Wave 44: Use normal cached global loads (avoiding glc/slc re-fetches across overlapping
-// superblock header/quant lines and Q8_0 sub-word reads), plus 2-byte aligned 32-bit Q8_0 loads.
-typedef unsigned int dec_u32_a2 __attribute__((aligned(2)));
+#if defined(__HIP_DEVICE_COMPILE__)
+#define DEC_NT_U32(ptr) __builtin_nontemporal_load((ptr))
+#define DEC_NT_U16(ptr) __builtin_nontemporal_load((ptr))
+#else
 #define DEC_NT_U32(ptr) (*(ptr))
 #define DEC_NT_U16(ptr) (*(ptr))
+#endif
 
 __device__ __forceinline__ float dec_f16_to_f32(unsigned short bits) {
     union {
@@ -331,17 +333,19 @@ __device__ __forceinline__ float dec_dot_sb(
         unsigned int d_raw = ((lane & 3u) == 0u) ? (unsigned int)DEC_NT_U16(blk16) : 0u;
         unsigned int d_u16 = __shfl(d_raw, (int)(lane & ~3u), 32);
         float d = dec_f16_to_f32((unsigned short)d_u16);
-        const dec_u32_a2* qp32 = reinterpret_cast<const dec_u32_a2*>(blk16 + 1u + (l8 >> 1u));
-        unsigned int q01 = qp32[0];
-        unsigned int q23 = qp32[1];
-        float dot = fmaf((float)(signed char)(q01 & 0xFFu), xv.a.x,
-                    fmaf((float)(signed char)((q01 >> 8u) & 0xFFu), xv.a.y,
-                    fmaf((float)(signed char)((q01 >> 16u) & 0xFFu), xv.a.z,
-                    fmaf((float)(signed char)(q01 >> 24u), xv.a.w,
-                    fmaf((float)(signed char)(q23 & 0xFFu), xv.b.x,
-                    fmaf((float)(signed char)((q23 >> 8u) & 0xFFu), xv.b.y,
-                    fmaf((float)(signed char)((q23 >> 16u) & 0xFFu), xv.b.z,
-                         (float)(signed char)(q23 >> 24u) * xv.b.w)))))));
+        const unsigned short* qp16 = blk16 + 1u + (l8 >> 1u);
+        unsigned short w0 = DEC_NT_U16(qp16 + 0u);
+        unsigned short w1 = DEC_NT_U16(qp16 + 1u);
+        unsigned short w2 = DEC_NT_U16(qp16 + 2u);
+        unsigned short w3 = DEC_NT_U16(qp16 + 3u);
+        float dot = fmaf((float)(signed char)(w0 & 0xFFu), xv.a.x,
+                    fmaf((float)(signed char)(w0 >> 8u),   xv.a.y,
+                    fmaf((float)(signed char)(w1 & 0xFFu), xv.a.z,
+                    fmaf((float)(signed char)(w1 >> 8u),   xv.a.w,
+                    fmaf((float)(signed char)(w2 & 0xFFu), xv.b.x,
+                    fmaf((float)(signed char)(w2 >> 8u),   xv.b.y,
+                    fmaf((float)(signed char)(w3 & 0xFFu), xv.b.z,
+                         (float)(signed char)(w3 >> 8u)  * xv.b.w)))))));
         return d * dot;
     }
 }
@@ -467,17 +471,19 @@ __device__ __forceinline__ void dec_unpack_w8(
         unsigned int d_raw = ((lane & 3u) == 0u) ? (unsigned int)DEC_NT_U16(blk16) : 0u;
         unsigned int d_u16 = __shfl(d_raw, (int)(lane & ~3u), 32);
         float d = dec_f16_to_f32((unsigned short)d_u16);
-        const dec_u32_a2* qp32 = reinterpret_cast<const dec_u32_a2*>(blk16 + 1u + (l8 >> 1u));
-        unsigned int q01 = qp32[0];
-        unsigned int q23 = qp32[1];
-        w_lo[0] = d * (float)(signed char)(q01 & 0xFFu);
-        w_lo[1] = d * (float)(signed char)((q01 >> 8u) & 0xFFu);
-        w_lo[2] = d * (float)(signed char)((q01 >> 16u) & 0xFFu);
-        w_lo[3] = d * (float)(signed char)(q01 >> 24u);
-        w_hi[0] = d * (float)(signed char)(q23 & 0xFFu);
-        w_hi[1] = d * (float)(signed char)((q23 >> 8u) & 0xFFu);
-        w_hi[2] = d * (float)(signed char)((q23 >> 16u) & 0xFFu);
-        w_hi[3] = d * (float)(signed char)(q23 >> 24u);
+        const unsigned short* qp16 = blk16 + 1u + (l8 >> 1u);
+        unsigned short q0 = DEC_NT_U16(qp16 + 0u);
+        unsigned short q1 = DEC_NT_U16(qp16 + 1u);
+        unsigned short q2 = DEC_NT_U16(qp16 + 2u);
+        unsigned short q3 = DEC_NT_U16(qp16 + 3u);
+        w_lo[0] = d * (float)(signed char)(q0 & 0xFFu);
+        w_lo[1] = d * (float)(signed char)(q0 >> 8u);
+        w_lo[2] = d * (float)(signed char)(q1 & 0xFFu);
+        w_lo[3] = d * (float)(signed char)(q1 >> 8u);
+        w_hi[0] = d * (float)(signed char)(q2 & 0xFFu);
+        w_hi[1] = d * (float)(signed char)(q2 >> 8u);
+        w_hi[2] = d * (float)(signed char)(q3 & 0xFFu);
+        w_hi[3] = d * (float)(signed char)(q3 >> 8u);
     }
 }
 
