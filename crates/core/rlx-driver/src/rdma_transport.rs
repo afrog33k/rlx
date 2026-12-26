@@ -39,6 +39,54 @@ pub const SLOT_HEADER_LEN: usize = 28;
 /// Default RDMA slot payload+header size.
 pub const DEFAULT_SLOT_BYTES: usize = 4096;
 
+/// Control/data tags for bulk disaggregated session snapshot transfer over [`RdmaTransport`].
+pub const SNAPSHOT_TAG_META: u32 = 0x534E_4150;
+pub const SNAPSHOT_TAG_CTRL: u32 = 0x534E_4151;
+pub const SNAPSHOT_TAG_DATA: u32 = 0x534E_4152;
+pub const SNAPSHOT_TAG_ACK: u32 = 0x534E_4153;
+
+/// Telemetry from [`RdmaTransport::send_snapshot`] / [`RdmaTransport::recv_snapshot`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapshotTransferStats {
+    pub bytes: usize,
+    pub checksum: u64,
+    pub chunks: usize,
+    pub one_sided_rdma: bool,
+    pub elapsed_ms: f64,
+}
+
+impl SnapshotTransferStats {
+    pub fn gbps(&self) -> f64 {
+        if self.elapsed_ms <= 0.0 {
+            return 0.0;
+        }
+        (self.bytes as f64 * 8.0) / (self.elapsed_ms * 1e6)
+    }
+}
+
+#[inline]
+fn snapshot_fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Verify an end-to-end snapshot payload against its expected 64-bit FNV-1a checksum.
+pub fn verify_snapshot_checksum(payload: &[u8], expected: u64) -> Result<(), CollectiveError> {
+    let got = snapshot_fnv1a_64(payload);
+    if got != expected {
+        return Err(CollectiveError::TransportError {
+            reason: format!(
+                "RDMA snapshot checksum mismatch: expected 0x{expected:016x}, got 0x{got:016x}"
+            ),
+        });
+    }
+    Ok(())
+}
+
 const WIRE_PREFIX: &str = "RLXRDMA1";
 
 /// RDMA queue-pair mode.
@@ -1150,6 +1198,180 @@ impl RdmaTransport {
             });
         }
         Ok(())
+    }
+
+    /// Push a bulk disaggregated session snapshot (`RLXQ4SN1`) to `dst_rank`.
+    ///
+    /// - In **RC mode** (`supports_one_sided_rdma()` with a symmetric heap >= 4 KiB):
+    ///   pipelines chunks directly into `dst_rank`'s symmetric heap via one-sided
+    ///   `RDMA_WRITE` (`SymmetricTransport::put`), synchronizing staging window
+    ///   credits with 8-byte control / 4-byte ack tags.
+    /// - In **UC mode** (e.g. Apple Thunderbolt RDMA `rdma_en*`): streams framed
+    ///   `<= 256 KiB` chunks over `IBV_WR_SEND` so multi-100 MiB snapshots never
+    ///   exceed the 16-bit per-message slot cap.
+    ///
+    /// End-to-end 64-bit FNV-1a integrity is checked by [`Self::recv_snapshot`].
+    pub fn send_snapshot(
+        &self,
+        dst_rank: u32,
+        payload: &[u8],
+    ) -> Result<SnapshotTransferStats, CollectiveError> {
+        if dst_rank >= self.inner.world {
+            return Err(CollectiveError::UnknownRank {
+                rank: Rank(dst_rank),
+                num_ranks: self.inner.world,
+            });
+        }
+        if dst_rank == self.inner.rank {
+            return Err(CollectiveError::TransportError {
+                reason: "send_snapshot cannot target self rank".to_string(),
+            });
+        }
+        let t0 = Instant::now();
+        let ch = self.inner.channel(dst_rank)?;
+        let checksum = snapshot_fnv1a_64(payload);
+        let one_sided = ch.supports_one_sided_rdma() && self.inner.heap_size >= 4096;
+        let max_uc_chunk = (ch.slot_bytes().saturating_sub(SLOT_HEADER_LEN).max(64))
+            .saturating_mul(256)
+            .min(256 * 1024);
+        let chunk_bytes = if one_sided {
+            self.inner.heap_size.min(4 * 1024 * 1024)
+        } else {
+            max_uc_chunk.max(1024)
+        };
+        let num_chunks = if payload.is_empty() {
+            0u32
+        } else {
+            payload.len().div_ceil(chunk_bytes) as u32
+        };
+
+        let mut meta = [0u8; 28];
+        meta[0] = u8::from(one_sided);
+        meta[4..8].copy_from_slice(&(chunk_bytes as u32).to_le_bytes());
+        meta[8..16].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        meta[16..24].copy_from_slice(&checksum.to_le_bytes());
+        meta[24..28].copy_from_slice(&num_chunks.to_le_bytes());
+        self.send_bytes(dst_rank, SNAPSHOT_TAG_META, &meta)?;
+
+        if one_sided {
+            for (idx, slice) in payload.chunks(chunk_bytes).enumerate() {
+                self.put(
+                    SymmetricBuffer {
+                        rank: Rank(dst_rank),
+                        offset: 0,
+                        len: slice.len(),
+                    },
+                    slice,
+                )?;
+                let mut ctrl = [0u8; 8];
+                ctrl[0..4].copy_from_slice(&(idx as u32).to_le_bytes());
+                ctrl[4..8].copy_from_slice(&(slice.len() as u32).to_le_bytes());
+                self.send_bytes(dst_rank, SNAPSHOT_TAG_CTRL, &ctrl)?;
+                let ack = self.recv_bytes(dst_rank, SNAPSHOT_TAG_ACK)?;
+                if ack.len() != 4
+                    || u32::from_le_bytes(ack[0..4].try_into().unwrap()) != idx as u32
+                {
+                    return Err(CollectiveError::TransportError {
+                        reason: format!("unexpected RDMA snapshot chunk ack at idx={idx}"),
+                    });
+                }
+            }
+        } else {
+            for slice in payload.chunks(chunk_bytes) {
+                self.send_bytes(dst_rank, SNAPSHOT_TAG_DATA, slice)?;
+            }
+        }
+
+        let final_ack = self.recv_bytes(dst_rank, SNAPSHOT_TAG_ACK)?;
+        if final_ack.len() != 4 || u32::from_le_bytes(final_ack[0..4].try_into().unwrap()) != 0 {
+            return Err(CollectiveError::TransportError {
+                reason: "remote peer rejected RDMA snapshot (checksum or size mismatch)".to_string(),
+            });
+        }
+        Ok(SnapshotTransferStats {
+            bytes: payload.len(),
+            checksum,
+            chunks: num_chunks as usize,
+            one_sided_rdma: one_sided,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+        })
+    }
+
+    /// Receive a bulk disaggregated session snapshot sent by [`Self::send_snapshot`]
+    /// from `src_rank`, verifying byte length and 64-bit FNV-1a checksum.
+    pub fn recv_snapshot(
+        &self,
+        src_rank: u32,
+    ) -> Result<(Vec<u8>, SnapshotTransferStats), CollectiveError> {
+        if src_rank >= self.inner.world {
+            return Err(CollectiveError::UnknownRank {
+                rank: Rank(src_rank),
+                num_ranks: self.inner.world,
+            });
+        }
+        let t0 = Instant::now();
+        let meta = self.recv_bytes(src_rank, SNAPSHOT_TAG_META)?;
+        if meta.len() != 28 {
+            return Err(CollectiveError::TransportError {
+                reason: format!("bad RDMA snapshot metadata len {}", meta.len()),
+            });
+        }
+        let one_sided = meta[0] != 0;
+        let total_len = u64::from_le_bytes(meta[8..16].try_into().unwrap()) as usize;
+        let want_checksum = u64::from_le_bytes(meta[16..24].try_into().unwrap());
+        let num_chunks = u32::from_le_bytes(meta[24..28].try_into().unwrap()) as usize;
+
+        let mut out = Vec::with_capacity(total_len);
+        if one_sided {
+            for expected_idx in 0..num_chunks {
+                let ctrl = self.recv_bytes(src_rank, SNAPSHOT_TAG_CTRL)?;
+                if ctrl.len() != 8 {
+                    return Err(CollectiveError::TransportError {
+                        reason: format!("bad RDMA snapshot ctrl len {}", ctrl.len()),
+                    });
+                }
+                let idx = u32::from_le_bytes(ctrl[0..4].try_into().unwrap()) as usize;
+                let len = u32::from_le_bytes(ctrl[4..8].try_into().unwrap()) as usize;
+                if idx != expected_idx || len > self.inner.heap_size {
+                    return Err(CollectiveError::TransportError {
+                        reason: format!(
+                            "out-of-order or oversized RDMA snapshot chunk idx={idx} expected={expected_idx} len={len}"
+                        ),
+                    });
+                }
+                {
+                    let heap = self.inner.heap.read().unwrap();
+                    out.extend_from_slice(&heap[..len]);
+                }
+                self.send_bytes(src_rank, SNAPSHOT_TAG_ACK, &(idx as u32).to_le_bytes())?;
+            }
+        } else {
+            for _ in 0..num_chunks {
+                let chunk = self.recv_bytes(src_rank, SNAPSHOT_TAG_DATA)?;
+                out.extend_from_slice(&chunk);
+            }
+        }
+
+        let ok = out.len() == total_len && verify_snapshot_checksum(&out, want_checksum).is_ok();
+        let status: u32 = if ok { 0 } else { 1 };
+        self.send_bytes(src_rank, SNAPSHOT_TAG_ACK, &status.to_le_bytes())?;
+        if out.len() != total_len {
+            return Err(CollectiveError::LengthMismatch {
+                expected: total_len,
+                got: out.len(),
+            });
+        }
+        verify_snapshot_checksum(&out, want_checksum)?;
+        Ok((
+            out,
+            SnapshotTransferStats {
+                bytes: total_len,
+                checksum: want_checksum,
+                chunks: num_chunks,
+                one_sided_rdma: one_sided,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+            },
+        ))
     }
 }
 

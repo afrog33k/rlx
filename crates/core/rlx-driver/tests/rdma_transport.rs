@@ -2,7 +2,7 @@
 
 use rlx_driver::rdma_transport::{
     InMemoryRdmaFabric, RdmaConfig, RdmaFrameKind, RdmaQpType, RdmaTransport, RdmaWireInfo,
-    SLOT_HEADER_LEN, SlotHeader, decode_slot, encode_slot,
+    SLOT_HEADER_LEN, SlotHeader, decode_slot, encode_slot, verify_snapshot_checksum,
 };
 use rlx_driver::{
     CollectiveError, Node, NodeTransport, ProcessGroup, Rank, ReduceKind, SymmetricBuffer,
@@ -308,6 +308,46 @@ fn rdma_config_validation_and_node_transport_variant() {
 
     // NodeTransport::Rdma exists and wires through Node::transport
     let _node = Node::new(0, 2).transport(NodeTransport::Rdma);
+}
+
+#[test]
+fn bulk_snapshot_transfer_rc_onesided_and_uc_fallback() {
+    // 2.5 MiB synthetic RLXQ4SN1 payload over a 256 KiB staging heap -> 10 pipelined chunks.
+    let payload: Vec<u8> = (0usize..(2_560 * 1024))
+        .map(|i| ((i.wrapping_mul(37).wrapping_add(13)) & 0xFF) as u8)
+        .collect();
+
+    for rc_mode in [true, false] {
+        let (transports, fabric) = build_in_memory_mesh(2, 256 * 1024, 4096, rc_mode);
+        let t0 = Arc::clone(&transports[0]);
+        let t1 = Arc::clone(&transports[1]);
+        let tx_payload = payload.clone();
+
+        let rx_handle = thread::spawn(move || t1.recv_snapshot(0).expect("recv_snapshot"));
+        let tx_stats = t0.send_snapshot(1, &tx_payload).expect("send_snapshot");
+        let (rx_bytes, rx_stats) = rx_handle.join().unwrap();
+
+        assert_eq!(rx_bytes.len(), payload.len());
+        assert_eq!(rx_bytes, payload);
+        assert_eq!(tx_stats.checksum, rx_stats.checksum);
+        assert_eq!(tx_stats.one_sided_rdma, rc_mode);
+        assert_eq!(rx_stats.one_sided_rdma, rc_mode);
+        assert!(tx_stats.chunks >= 10);
+        if rc_mode {
+            assert!(
+                fabric.rdma_write_count() >= 10,
+                "RC mode must use one-sided rdma_write for all chunks, got {}",
+                fabric.rdma_write_count()
+            );
+        } else {
+            assert_eq!(fabric.rdma_write_count(), 0);
+        }
+
+        // Flip a bit and confirm checksum rejects corruption.
+        let mut corrupt = rx_bytes;
+        corrupt[12345] ^= 0x80;
+        assert!(verify_snapshot_checksum(&corrupt, tx_stats.checksum).is_err());
+    }
 }
 
 #[cfg(feature = "rdma")]

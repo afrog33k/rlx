@@ -41,6 +41,7 @@ pub mod paging;
 pub mod partition;
 pub mod pipeline;
 pub mod rpc;
+pub mod session_fabric;
 pub mod source;
 pub mod stages;
 
@@ -70,6 +71,11 @@ pub use rlx_driver::{
 
 // ── Graph-node seam + shared weight source ──
 pub use graph::{NamedTensor, Pipeline, Stage, StageRunner};
+pub use session_fabric::{
+    FabricTransferStats, RLXACK_MAGIC, RLXSNAP_MAGIC, SESSION_FABRIC_TAG_BASE, SnapshotAck,
+    SnapshotFrame, fnv1a_64, pull_snapshot_transport, push_snapshot_transport, read_snapshot_ack,
+    read_snapshot_frame, write_snapshot_ack, write_snapshot_frame,
+};
 pub use source::{Param, ParamSource};
 
 // ── Cluster orchestration (config-driven, HW-aware placement + monitoring) ──
