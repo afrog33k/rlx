@@ -4037,6 +4037,119 @@ pub(crate) fn encode_grouped_dequant_matmul_mlx_gemm(
     enc.dispatch_thread_groups(grid, tg);
 }
 
+/// Fast coalesced 32-lane simdgroup dense `MlxAffine4_g64` (`k % 64 == 0`, 0 SMEM).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_mlx_affine4_g64_dense(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    kernels: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    scale: usize,
+    zp: usize,
+    dst: usize,
+    m: u32,
+    k: u32,
+    n: u32,
+    force_gemv: bool,
+) {
+    let sz = std::mem::size_of::<u32>() as u64;
+    if m == 1 || force_gemv {
+        let f = std::mem::size_of::<f32>();
+        enc.set_compute_pipeline_state(&kernels.mlx_affine4_g64_mv_f32_sg);
+        enc.set_buffer(1, Some(buffer), w_q as u64);
+        enc.set_buffer(2, Some(buffer), scale as u64);
+        enc.set_buffer(3, Some(buffer), zp as u64);
+        enc.set_bytes(5, sz, &k as *const u32 as *const _);
+        enc.set_bytes(6, sz, &n as *const u32 as *const _);
+        let grid = crate::mtl::MTLSize {
+            width: (n as u64).div_ceil(8),
+            height: 1,
+            depth: 1,
+        };
+        let tg = crate::mtl::MTLSize {
+            width: 128,
+            height: 1,
+            depth: 1,
+        };
+        for r in 0..(m as usize) {
+            enc.set_buffer(0, Some(buffer), (x + r * (k as usize) * f) as u64);
+            enc.set_buffer(4, Some(buffer), (dst + r * (n as usize) * f) as u64);
+            enc.dispatch_thread_groups(grid, tg);
+        }
+        return;
+    }
+    let pipe = if m <= 4 {
+        &kernels.mlx_affine4_g64_mm_f32_sg_tm4
+    } else {
+        &kernels.mlx_affine4_g64_mm_f32_sg_tm8
+    };
+    enc.set_compute_pipeline_state(pipe);
+    enc.set_buffer(0, Some(buffer), x as u64);
+    enc.set_buffer(1, Some(buffer), w_q as u64);
+    enc.set_buffer(2, Some(buffer), scale as u64);
+    enc.set_buffer(3, Some(buffer), zp as u64);
+    enc.set_buffer(4, Some(buffer), dst as u64);
+    enc.set_bytes(5, sz, &m as *const u32 as *const _);
+    enc.set_bytes(6, sz, &k as *const u32 as *const _);
+    enc.set_bytes(7, sz, &n as *const u32 as *const _);
+    let grid = crate::mtl::MTLSize {
+        width: (n as u64).div_ceil(8),
+        height: if m <= 4 { 1 } else { m.div_ceil(8) as u64 },
+        depth: 1,
+    };
+    let tg = crate::mtl::MTLSize {
+        width: 64,
+        height: 1,
+        depth: 1,
+    };
+    enc.dispatch_thread_groups(grid, tg);
+}
+
+/// Fast coalesced 32-lane simdgroup grouped MoE `MlxAffine4_g64` (`k % 64 == 0`, any `m >= 1`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_grouped_mlx_affine4_g64(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    kernels: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    scale: usize,
+    zp: usize,
+    dst: usize,
+    e_idx: usize,
+    m: u32,
+    k: u32,
+    n: u32,
+    slab_bytes: u32,
+    scale_bf16: u32,
+) {
+    let sz = std::mem::size_of::<u32>() as u64;
+    enc.set_compute_pipeline_state(&kernels.grouped_mlx_affine4_g64_sg);
+    enc.set_buffer(0, Some(buffer), x as u64);
+    enc.set_buffer(1, Some(buffer), w_q as u64);
+    enc.set_buffer(2, Some(buffer), scale as u64);
+    enc.set_buffer(3, Some(buffer), zp as u64);
+    enc.set_buffer(4, Some(buffer), dst as u64);
+    enc.set_buffer(5, Some(buffer), e_idx as u64);
+    enc.set_bytes(6, sz, &m as *const u32 as *const _);
+    enc.set_bytes(7, sz, &k as *const u32 as *const _);
+    enc.set_bytes(8, sz, &n as *const u32 as *const _);
+    enc.set_bytes(9, sz, &slab_bytes as *const u32 as *const _);
+    enc.set_bytes(10, sz, &scale_bf16 as *const u32 as *const _);
+    let grid = crate::mtl::MTLSize {
+        width: (n as u64).div_ceil(8),
+        height: m as u64,
+        depth: 1,
+    };
+    let tg = crate::mtl::MTLSize {
+        width: 128,
+        height: 1,
+        depth: 1,
+    };
+    enc.dispatch_thread_groups(grid, tg);
+}
+
 pub(crate) fn encode_rope(
     enc: &crate::mtl::ComputeCommandEncoderRef,
     k: &crate::kernels::Kernels,
@@ -6351,15 +6464,30 @@ pub(crate) fn m8_mma() -> bool {
     rlx_ir::env::flag_or("RLX_METAL_M8_MMA", true)
 }
 
+/// `RLX_METAL_KQUANT_DIRECT_F32=1` (default ON): use direct coalesced FP32
+/// register-dot kernels (`*_mm_f32_sg_tm4/tm8` + Split-K) for `m = 2..=8` on
+/// `Q4_K / Q5_K / Q6_K / IQ4_XS`, eliminating SMEM-MMA barriers & half rounding.
+pub(crate) fn kquant_direct_f32() -> bool {
+    rlx_ir::env::var("RLX_METAL_KQUANT_DIRECT_F32").as_deref() != Some("0")
+}
+
+/// `RLX_METAL_Q8_DIRECT_F32=1` (default ON): use direct coalesced FP32
+/// register-dot `NR0=4` + Split-K kernels for `Q8_0` (`m = 2..=8`) and fused
+/// `Q8_0GateUpSwiGlu` (`m = 1..=8`), eliminating SMEM-MMA barriers & half rounding.
+pub(crate) fn q8_direct_f32() -> bool {
+    rlx_ir::env::var("RLX_METAL_Q8_DIRECT_F32").as_deref() != Some("0")
+}
+
 pub(crate) fn kquant_m8_mma() -> bool {
     m8_mma() && (steel_gemm() || f16_mma()) && !rlx_ir::env::flag("RLX_METAL_KQUANT_M8_DISABLE")
 }
 
-/// `RLX_METAL_Q5K_Q8A=1` (default ON): GPU-repack dense `Q5_K` matrices (`n < 16384`)
-/// into lossless `Q8A` (36 B / 32 weights) on first use so `m=2..=8` runs the `Q8_0`
-/// style `half`-staged MMA without `Q5_K` bit-unpacking ALU.
+/// `RLX_METAL_Q5K_Q8A=1` (opt-in, default OFF): GPU-repack dense `Q5_K`/`Q4_K`
+/// matrices (`n < 16384`) into `Q8A` (36 B / 32 weights = 9.0 bpw). Off by
+/// default because direct FP32 `5.5/4.5 bpw` kernels read 40–50% less DRAM and
+/// preserve exact FP32 parity with `m=1` AR.
 pub(crate) fn q5k_q8a_enabled() -> bool {
-    rlx_ir::env::flag_or("RLX_METAL_Q5K_Q8A", true)
+    rlx_ir::env::flag_or("RLX_METAL_Q5K_Q8A", false)
 }
 
 /// `RLX_METAL_HEAD1B=1` (opt-in, default OFF): fuse large-vocab `GgufQ6K` LM head (`n >= 65536`,
@@ -6862,6 +6990,136 @@ pub(crate) struct Q8_0GateUpSwiGluM8Args {
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_direct_f32_sg_mm_wb(
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    k: &crate::kernels::Kernels,
+    buffer: &crate::mtl::Buffer,
+    w_buffer: &crate::mtl::Buffer,
+    x: usize,
+    w_q: usize,
+    dst: usize,
+    m_dim: usize,
+    k_dim: usize,
+    n_dim: usize,
+    scheme: rlx_ir::quant::QuantScheme,
+) {
+    use rlx_ir::quant::QuantScheme as Q;
+    let sk = crate::icb::kquant_sk_count(m_dim as u32, k_dim as u32, n_dim as u32, scheme);
+    let x_u = x as u64;
+    let w_u = w_q as u64;
+    let d_u = dst as u64;
+    let m_u = m_dim as u32;
+    let k_u = k_dim as u32;
+    let n_u = n_dim as u32;
+    if sk > 1
+        && (m_dim as u64 * n_dim as u64 * sk as u64) <= 524_288
+        && let Ok(scr) = k.q8_split_scratch()
+    {
+        let pipe = match (scheme, m_dim) {
+            (Q::GgufQ4K, 1) => &k.q4k_mm_f32_sg_tm1_sk,
+            (Q::GgufQ4K, 2..=4) => &k.q4k_mm_f32_sg_tm4_sk,
+            (Q::GgufQ4K, _) => &k.q4k_mm_f32_sg_tm8_sk,
+            (Q::GgufQ5K, 1) => &k.q5k_mm_f32_sg_tm1_sk,
+            (Q::GgufQ5K, 2..=4) => &k.q5k_mm_f32_sg_tm4_sk,
+            (Q::GgufQ5K, _) => &k.q5k_mm_f32_sg_tm8_sk,
+            (Q::GgufQ6K, 1) => &k.q6k_mm_f32_sg_tm1_sk,
+            (Q::GgufQ6K, 2..=4) => &k.q6k_mm_f32_sg_tm4_sk,
+            (Q::GgufQ6K, _) => &k.q6k_mm_f32_sg_tm8_sk,
+            (Q::GgufIQ4XS, 1) => &k.iq4_xs_mm_f32_sg_tm1_sk,
+            (Q::GgufIQ4XS, 2..=4) => &k.iq4_xs_mm_f32_sg_tm4_sk,
+            (Q::GgufIQ4XS, _) => &k.iq4_xs_mm_f32_sg_tm8_sk,
+            (Q::GgufQ8_0, 1..=4) => &k.q8_0_mm_f32_sg_nr4_tm4_sk,
+            (Q::GgufQ8_0, _) => &k.q8_0_mm_f32_sg_nr4_tm8_sk,
+            _ => unreachable!("direct_f32_sg_mm scheme guard"),
+        };
+        enc.memory_barrier_buffers();
+        enc.set_compute_pipeline_state(pipe);
+        enc.set_buffer(0, Some(buffer), 0);
+        enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
+        enc.set_bytes(2, 8, &w_u as *const u64 as *const _);
+        enc.set_buffer(3, Some(scr), 0);
+        enc.set_bytes(4, 4, &m_u as *const u32 as *const _);
+        enc.set_bytes(5, 4, &k_u as *const u32 as *const _);
+        enc.set_bytes(6, 4, &n_u as *const u32 as *const _);
+        enc.set_buffer(7, Some(w_buffer), 0);
+        enc.set_bytes(8, 4, &sk as *const u32 as *const _);
+        let tg_w = if m_dim == 1 && !matches!(scheme, Q::GgufQ8_0) {
+            128
+        } else {
+            64
+        };
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize {
+                width: (n_dim as u64).div_ceil(8),
+                height: sk as u64,
+                depth: 1,
+            },
+            crate::mtl::MTLSize {
+                width: tg_w,
+                height: 1,
+                depth: 1,
+            },
+        );
+        enc.memory_barrier_buffers();
+        enc.set_compute_pipeline_state(&k.q8_0_sk_reduce);
+        enc.set_buffer(0, Some(buffer), 0);
+        enc.set_buffer(1, Some(scr), 0);
+        enc.set_bytes(2, 8, &d_u as *const u64 as *const _);
+        enc.set_bytes(3, 4, &m_u as *const u32 as *const _);
+        enc.set_bytes(4, 4, &n_u as *const u32 as *const _);
+        enc.set_bytes(5, 4, &sk as *const u32 as *const _);
+        enc.dispatch_threads(
+            crate::mtl::MTLSize {
+                width: n_dim as u64,
+                height: m_dim as u64,
+                depth: 1,
+            },
+            crate::mtl::MTLSize {
+                width: 256u64.min(n_dim as u64).max(1),
+                height: 1,
+                depth: 1,
+            },
+        );
+        enc.memory_barrier_buffers();
+        return;
+    }
+    let pipe = match (scheme, m_dim <= 4) {
+        (Q::GgufQ4K, true) => &k.q4k_mm_f32_sg_tm4,
+        (Q::GgufQ4K, false) => &k.q4k_mm_f32_sg_tm8,
+        (Q::GgufQ5K, true) => &k.q5k_mm_f32_sg_tm4,
+        (Q::GgufQ5K, false) => &k.q5k_mm_f32_sg_tm8,
+        (Q::GgufQ6K, true) => &k.q6k_mm_f32_sg_tm4,
+        (Q::GgufQ6K, false) => &k.q6k_mm_f32_sg_tm8,
+        (Q::GgufIQ4XS, true) => &k.iq4_xs_mm_f32_sg_tm4,
+        (Q::GgufIQ4XS, false) => &k.iq4_xs_mm_f32_sg_tm8,
+        (Q::GgufQ8_0, true) => &k.q8_0_mm_f32_sg_nr4_tm4,
+        (Q::GgufQ8_0, false) => &k.q8_0_mm_f32_sg_nr4_tm8,
+        _ => unreachable!("direct_f32_sg_mm scheme guard"),
+    };
+    enc.set_compute_pipeline_state(pipe);
+    enc.set_buffer(0, Some(buffer), 0);
+    enc.set_bytes(1, 8, &x_u as *const u64 as *const _);
+    enc.set_bytes(2, 8, &w_u as *const u64 as *const _);
+    enc.set_bytes(3, 8, &d_u as *const u64 as *const _);
+    enc.set_bytes(4, 4, &m_u as *const u32 as *const _);
+    enc.set_bytes(5, 4, &k_u as *const u32 as *const _);
+    enc.set_bytes(6, 4, &n_u as *const u32 as *const _);
+    enc.set_buffer(7, Some(w_buffer), 0);
+    enc.dispatch_thread_groups(
+        crate::mtl::MTLSize {
+            width: (n_dim as u64).div_ceil(8),
+            height: 1,
+            depth: 1,
+        },
+        crate::mtl::MTLSize {
+            width: 64,
+            height: 1,
+            depth: 1,
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_q8_0_mm_gate_up_swiglu_m8_wb(
     enc: &crate::mtl::ComputeCommandEncoderRef,
     k: &crate::kernels::Kernels,
@@ -6885,7 +7143,16 @@ pub(crate) fn encode_q8_0_mm_gate_up_swiglu_m8_wb(
         n_dim: n_dim as u32,
         _pad: 0,
     };
-    enc.set_compute_pipeline_state(&k.q8_0_mm_gate_up_swiglu_m8);
+    let use_direct = q8_direct_f32() && m_dim <= 8 && k_dim.is_multiple_of(32);
+    if use_direct {
+        enc.set_compute_pipeline_state(if m_dim <= 4 {
+            &k.q8_0_gate_up_swiglu_f32_sg_tm4
+        } else {
+            &k.q8_0_gate_up_swiglu_f32_sg_tm8
+        });
+    } else {
+        enc.set_compute_pipeline_state(&k.q8_0_mm_gate_up_swiglu_m8);
+    }
     enc.set_buffer(0, Some(buffer), 0);
     enc.set_bytes(
         1,
@@ -11547,7 +11814,7 @@ pub(crate) fn encode_qwen4_hc_collapse(
         && scheme_id == 2
         && args.hc == 4
         && (2..=8).contains(&args.m)
-        && hc_collapse_mma();
+        && hc_collapse_q6k_mma();
     let use_mma_q8 = !prefill && scheme_id != 2 && args.hc == 4 && args.m >= 2 && hc_collapse_mma();
     let pipe = match (scheme_id == 2, prefill, use_mma_q6k, use_mma_q8) {
         (true, true, _, _) => &k.qwen4_hc_collapse_prefill_q6_k,
@@ -11598,6 +11865,13 @@ pub(crate) fn encode_qwen4_hc_collapse(
 
 pub(crate) fn hc_collapse_mma() -> bool {
     rlx_ir::env::var("RLX_METAL_HC_COLLAPSE_MMA").as_deref() != Some("0")
+}
+
+/// Q6_K HC collapse FP16 MMA has ~0.11 drift over 40 reps and shifts 512-tok
+/// greedy SHAs; keep opt-in (`RLX_METAL_HC_COLLAPSE_MMA=1`) while default uses
+/// exact FP32 coalesced `qwen4_hc_collapse_q6_k`.
+pub(crate) fn hc_collapse_q6k_mma() -> bool {
+    rlx_ir::env::var("RLX_METAL_HC_COLLAPSE_MMA").as_deref() == Some("1")
 }
 
 pub(crate) fn hc_mix_m8_mma() -> bool {

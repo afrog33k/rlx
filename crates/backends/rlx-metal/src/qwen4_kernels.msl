@@ -1152,9 +1152,9 @@ kernel void qwen4_hc_collapse_q8_0(
     }
 }
 
-// HC collapse (Q6_K, k == 256, 1 <= m <= 8).
-// Threadgroup memory: 8 * 256 * 4 = 8,192 bytes <= 32 KB (Apple8-safe).
-// Grid: (ceil(d / 8), 1, 1), threads: (256, 1, 1).
+// HC collapse (Q6_K, k == 256, 1 <= m <= 16) — Exact FP32, 0 B SMEM, 0 barriers,
+// 128B coalesced packed_uchar4 ql loads + float4 L1 x loads.
+// Grid: (ceil(d / 8), 1, 1), threads: (256, 1, 1) (8 SGs/TG).
 kernel void qwen4_hc_collapse_q6_k(
     device float* arena                  [[buffer(0)]],
     constant Qwen4HcCollapseArgs& args   [[buffer(1)]],
@@ -1164,73 +1164,61 @@ kernel void qwen4_hc_collapse_q6_k(
     ushort sgid                          [[simdgroup_index_in_threadgroup]],
     ushort lane                          [[thread_index_in_simdgroup]]
 ) {
+    (void)tpitg;
     const uint m_u = args.m;
     const uint k_u = args.k;
     const uint d_u = args.d;
     const uint hc_u = args.hc;
     if (m_u == 0u || m_u > 16u || k_u != 256u) return;
 
-    threadgroup float x_sh[16u * 256u];
-    const uint total_x = m_u * k_u;
-    for (uint idx = tpitg.x; idx < total_x; idx += 256u) {
-        x_sh[idx] = arena[args.x_off + idx];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
     const uint di = tgpig.x * 8u + uint(sgid);
     if (di >= d_u) return;
 
-    const ulong row_bytes = 210ul;
+    device const float* x_base = arena + args.x_off;
     device const uchar* w_base = wbuf + args.w_byte_off;
 
-    const ushort kmask1 = 0x03u, kmask2 = 0x0Cu, kmask3 = 0x30u, kmask4 = 0xC0u;
-    const uint ip    = uint(lane) >> 4u;
-    const uint pos   = (uint(lane) & 15u) * 2u;
-    const uint is    = 8u * ip + (pos >> 4u);
-    const uint y_off = 128u * ip + pos;
+    // 32 lanes cover 1 Q6_K block (256 elems = 8 elems/lane, 128B coalesced ql).
+    const uint ip       = uint(lane) >> 4u;
+    const uint side     = (uint(lane) >> 3u) & 1u;
+    const uint l0       = (uint(lane) & 7u) * 4u;
+    const uint ql_off   = 64u * ip + 32u * side + l0;
+    const uint qh_off   = 128u + 32u * ip + l0;
+    const uint sc_off   = 192u + 8u * ip + (l0 >> 4u) + 2u * side;
+    const uint qh_lo_sh = side * 2u;
+    const uint qh_hi_sh = side * 2u + 4u;
+    const uint x_in     = 128u * ip + 32u * side + l0;
 
     float my_acc = 0.0f;
     const float inv_hc = 1.0f / float(hc_u);
 
     for (uint h_idx = 0u; h_idx < hc_u; ++h_idx) {
         const ulong row = ulong(h_idx) * d_u + di;
-        device const uchar* xrow = w_base + row * row_bytes;
-        device const uchar* q1 = xrow + 64u * ip + pos;
-        device const uchar* q2 = q1 + 32u;
-        device const uchar* qh = xrow + 128u + 32u * ip + pos;
-        device const char*  sc = (device const char*)(xrow + 192u) + is;
+        device const uchar* xrow = w_base + row * 210ul;
         const float dall = q4m_read_f16(xrow, 208u);
-        const float s0 = dall * float(sc[0]);
-        const float s1 = dall * float(sc[2]);
-        const float s2 = dall * float(sc[4]);
-        const float s3 = dall * float(sc[6]);
+        const float dl0  = dall * float(((device const char*)xrow)[sc_off]);
+        const float dl1  = dall * float(((device const char*)xrow)[sc_off + 4u]);
+        const uchar4 ql  = uchar4(*(device const packed_uchar4*)(xrow + ql_off));
+        const uchar4 qh  = uchar4(*(device const packed_uchar4*)(xrow + qh_off));
 
-        float w0[2], w1[2], w2[2], w3[2];
-        #pragma unroll
-        for (uint l = 0u; l < 2u; ++l) {
-            const uchar ql1 = q1[l];
-            const uchar ql2 = q2[l];
-            const uchar qhh = qh[l];
-            w0[l] = s0 * float(int((ql1 & 0x0Fu) | ((qhh & kmask1) << 4u)) - 32);
-            w1[l] = s1 * float(int((ql2 & 0x0Fu) | ((qhh & kmask2) << 2u)) - 32);
-            w2[l] = s2 * float(int((ql1 >>   4u) | ((qhh & kmask3) >> 0u)) - 32);
-            w3[l] = s3 * float(int((ql2 >>   4u) | ((qhh & kmask4) >> 2u)) - 32);
-        }
+        const float4 wl = float4(
+            float(int((ql.x & 0x0Fu) | (((qh.x >> qh_lo_sh) & 3u) << 4u)) - 32),
+            float(int((ql.y & 0x0Fu) | (((qh.y >> qh_lo_sh) & 3u) << 4u)) - 32),
+            float(int((ql.z & 0x0Fu) | (((qh.z >> qh_lo_sh) & 3u) << 4u)) - 32),
+            float(int((ql.w & 0x0Fu) | (((qh.w >> qh_lo_sh) & 3u) << 4u)) - 32)) * dl0;
+        const float4 wh = float4(
+            float(int((ql.x >> 4u) | (((qh.x >> qh_hi_sh) & 3u) << 4u)) - 32),
+            float(int((ql.y >> 4u) | (((qh.y >> qh_hi_sh) & 3u) << 4u)) - 32),
+            float(int((ql.z >> 4u) | (((qh.z >> qh_hi_sh) & 3u) << 4u)) - 32),
+            float(int((ql.w >> 4u) | (((qh.w >> qh_hi_sh) & 3u) << 4u)) - 32)) * dl1;
 
         float my_dot = 0.0f;
         for (uint r = 0u; r < m_u; ++r) {
-            threadgroup const float* y = x_sh + r * 256u + y_off;
-            float sub = 0.0f;
-            #pragma unroll
-            for (uint l = 0u; l < 2u; ++l) {
-                sub = fma(y[l +  0u], w0[l], sub);
-                sub = fma(y[l + 32u], w1[l], sub);
-                sub = fma(y[l + 64u], w2[l], sub);
-                sub = fma(y[l + 96u], w3[l], sub);
-            }
-            const float dot = simd_sum(sub);
+            device const float* xr = x_base + ulong(r) * 256ul + x_in;
+            const float sub = dot(wl, *(device const float4*)xr)
+                            + dot(wh, *(device const float4*)(xr + 64u));
+            const float dsum = simd_sum(sub);
             if (uint(lane) == r) {
-                my_dot = dot;
+                my_dot = dsum;
             }
         }
         if (uint(lane) < m_u) {
@@ -2545,7 +2533,7 @@ kernel void qwen4_qsa_score_blocks(
     }
     if (qi >= real_len) {
         if (lane == 0u) {
-            scores[qi * total_blocks + b] = -1.0e30f;
+            scores[ulong(qi) * ulong(total_blocks) + ulong(b)] = -1.0e30f;
         }
         return;
     }
@@ -2558,20 +2546,20 @@ kernel void qwen4_qsa_score_blocks(
     if (b < args.max_blocks_past) {
         if (b >= p_past || b >= p_vis) {
             if (lane == 0u) {
-                scores[qi * total_blocks + b] = -1.0e30f;
+                scores[ulong(qi) * ulong(total_blocks) + ulong(b)] = -1.0e30f;
             }
             return;
         }
-        key = idx_pooled + b * hd_idx;
+        key = idx_pooled + ulong(b) * ulong(hd_idx);
     } else {
         uint delta = b - args.max_blocks_past;
         if (p_past + delta >= p_vis) {
             if (lane == 0u) {
-                scores[qi * total_blocks + b] = -1.0e30f;
+                scores[ulong(qi) * ulong(total_blocks) + ulong(b)] = -1.0e30f;
             }
             return;
         }
-        key = new_pooled + delta * hd_idx;
+        key = new_pooled + ulong(delta) * ulong(hd_idx);
     }
 
     float total = 0.0f;
@@ -2610,7 +2598,7 @@ kernel void qwen4_qsa_score_blocks(
         }
     }
     if (lane == 0u) {
-        scores[qi * total_blocks + b] = total * rsqrt(float(hd_idx));
+        scores[ulong(qi) * ulong(total_blocks) + ulong(b)] = total * rsqrt(float(hd_idx));
     }
 }
 
@@ -2665,7 +2653,7 @@ kernel void qwen4_qsa_select_topk(
     threadgroup uint s_above;
 
     uint total_blocks = args.max_blocks_past + args.b_new_max;
-    device const float* sc = scores_all + qi * total_blocks;
+    device const float* sc = scores_all + ulong(qi) * ulong(total_blocks);
     uint per = (total_blocks + QSA_TOPK_T - 1u) / QSA_TOPK_T;
     uint b0 = t * per;
     uint b1 = min(b0 + per, total_blocks);
@@ -2917,8 +2905,8 @@ inline void rlx_qwen4_kv_attend_partial(
 
         float part = 0.0f;
         if (args.is_int8 != 0u) {
-            device const int8_t* kr = (is_new ? kq_new : kq_past) + head_row * head_dim;
-            device const ushort* ksr = (is_new ? ks_new : ks_past) + head_row * groups;
+            device const int8_t* kr = (is_new ? kq_new : kq_past) + ulong(head_row) * ulong(head_dim);
+            device const ushort* ksr = (is_new ? ks_new : ks_past) + ulong(head_row) * ulong(groups);
             for (int e = 0; e < EPL; ++e) {
                 uint d = uint(e) * QSA_LANES + lane;
                 if (d < head_dim) {
@@ -2927,7 +2915,7 @@ inline void rlx_qwen4_kv_attend_partial(
                 }
             }
         } else {
-            device const float* kr = (is_new ? kf_new : kf_past) + head_row * head_dim;
+            device const float* kr = (is_new ? kf_new : kf_past) + ulong(head_row) * ulong(head_dim);
             for (int e = 0; e < EPL; ++e) {
                 uint d = uint(e) * QSA_LANES + lane;
                 if (d < head_dim) {
@@ -2944,8 +2932,8 @@ inline void rlx_qwen4_kv_attend_partial(
         l = e_old * l + e_cur;
 
         if (args.is_int8 != 0u) {
-            device const int8_t* vr = (is_new ? vq_new : vq_past) + head_row * head_dim;
-            device const ushort* vsr = (is_new ? vs_new : vs_past) + head_row * groups;
+            device const int8_t* vr = (is_new ? vq_new : vq_past) + ulong(head_row) * ulong(head_dim);
+            device const ushort* vsr = (is_new ? vs_new : vs_past) + ulong(head_row) * ulong(groups);
             for (int e = 0; e < EPL; ++e) {
                 uint d = uint(e) * QSA_LANES + lane;
                 float vv = 0.0f;
@@ -2956,7 +2944,7 @@ inline void rlx_qwen4_kv_attend_partial(
                 o_acc[e] = e_old * o_acc[e] + e_cur * vv;
             }
         } else {
-            device const float* vr = (is_new ? vf_new : vf_past) + head_row * head_dim;
+            device const float* vr = (is_new ? vf_new : vf_past) + ulong(head_row) * ulong(head_dim);
             for (int e = 0; e < EPL; ++e) {
                 uint d = uint(e) * QSA_LANES + lane;
                 float vv = (d < head_dim) ? vr[d] : 0.0f;
@@ -3147,12 +3135,12 @@ inline void rlx_qwen4_kv_attend_partial_hd256(
 
         float part = 0.0f;
         if (args.is_int8 != 0u) {
-            device const packed_char4* kr4 = (device const packed_char4*)((is_new ? kq_new : kq_past) + head_row * 256u + d0);
-            device const ushort* ksr = (is_new ? ks_new : ks_past) + head_row * 4u;
+            device const packed_char4* kr4 = (device const packed_char4*)((is_new ? kq_new : kq_past) + ulong(head_row) * 256ul + ulong(d0));
+            device const ushort* ksr = (is_new ? ks_new : ks_past) + ulong(head_row) * 4ul;
             float ks = float(as_type<half>(ksr[g]));
             part = (dot(q0, float4(kr4[0])) + dot(q1, float4(kr4[1]))) * ks;
         } else {
-            device const packed_float4* kr4 = (device const packed_float4*)((is_new ? kf_new : kf_past) + head_row * 256u + d0);
+            device const packed_float4* kr4 = (device const packed_float4*)((is_new ? kf_new : kf_past) + ulong(head_row) * 256ul + ulong(d0));
             part = dot(q0, float4(kr4[0])) + dot(q1, float4(kr4[1]));
         }
 
@@ -3164,13 +3152,13 @@ inline void rlx_qwen4_kv_attend_partial_hd256(
         l = e_old * l + e_cur;
 
         if (args.is_int8 != 0u) {
-            device const packed_char4* vr4 = (device const packed_char4*)((is_new ? vq_new : vq_past) + head_row * 256u + d0);
-            device const ushort* vsr = (is_new ? vs_new : vs_past) + head_row * 4u;
+            device const packed_char4* vr4 = (device const packed_char4*)((is_new ? vq_new : vq_past) + ulong(head_row) * 256ul + ulong(d0));
+            device const ushort* vsr = (is_new ? vs_new : vs_past) + ulong(head_row) * 4ul;
             float ev = e_cur * float(as_type<half>(vsr[g]));
             o0 = fma(float4(vr4[0]), ev, e_old * o0);
             o1 = fma(float4(vr4[1]), ev, e_old * o1);
         } else {
-            device const packed_float4* vr4 = (device const packed_float4*)((is_new ? vf_new : vf_past) + head_row * 256u + d0);
+            device const packed_float4* vr4 = (device const packed_float4*)((is_new ? vf_new : vf_past) + ulong(head_row) * 256ul + ulong(d0));
             o0 = fma(float4(vr4[0]), e_cur, e_old * o0);
             o1 = fma(float4(vr4[1]), e_cur, e_old * o1);
         }
@@ -3358,13 +3346,13 @@ inline void rlx_qwen4_kv_attend_partial_hd256_gqa4(
 
         float4 k0, k1;
         if (args.is_int8 != 0u) {
-            device const packed_char4* kr4 = (device const packed_char4*)((is_new ? kq_new : kq_past) + head_row * 256u + d0);
-            device const ushort* ksr = (is_new ? ks_new : ks_past) + head_row * 4u;
+            device const packed_char4* kr4 = (device const packed_char4*)((is_new ? kq_new : kq_past) + ulong(head_row) * 256ul + ulong(d0));
+            device const ushort* ksr = (is_new ? ks_new : ks_past) + ulong(head_row) * 4ul;
             float ks = float(as_type<half>(ksr[g]));
             k0 = float4(kr4[0]) * ks;
             k1 = float4(kr4[1]) * ks;
         } else {
-            device const packed_float4* kr4 = (device const packed_float4*)((is_new ? kf_new : kf_past) + head_row * 256u + d0);
+            device const packed_float4* kr4 = (device const packed_float4*)((is_new ? kf_new : kf_past) + ulong(head_row) * 256ul + ulong(d0));
             k0 = float4(kr4[0]);
             k1 = float4(kr4[1]);
         }
@@ -3383,13 +3371,13 @@ inline void rlx_qwen4_kv_attend_partial_hd256_gqa4(
 
         float4 v0, v1;
         if (args.is_int8 != 0u) {
-            device const packed_char4* vr4 = (device const packed_char4*)((is_new ? vq_new : vq_past) + head_row * 256u + d0);
-            device const ushort* vsr = (is_new ? vs_new : vs_past) + head_row * 4u;
+            device const packed_char4* vr4 = (device const packed_char4*)((is_new ? vq_new : vq_past) + ulong(head_row) * 256ul + ulong(d0));
+            device const ushort* vsr = (is_new ? vs_new : vs_past) + ulong(head_row) * 4ul;
             float vs = float(as_type<half>(vsr[g]));
             v0 = float4(vr4[0]) * vs;
             v1 = float4(vr4[1]) * vs;
         } else {
-            device const packed_float4* vr4 = (device const packed_float4*)((is_new ? vf_new : vf_past) + head_row * 256u + d0);
+            device const packed_float4* vr4 = (device const packed_float4*)((is_new ? vf_new : vf_past) + ulong(head_row) * 256ul + ulong(d0));
             v0 = float4(vr4[0]);
             v1 = float4(vr4[1]);
         }

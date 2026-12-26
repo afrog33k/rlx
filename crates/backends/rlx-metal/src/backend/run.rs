@@ -130,6 +130,7 @@ impl MetalExecutable {
     /// Fastest path: inputs by slot index. Outputs are read directly from
     /// the shared arena buffer (zero-copy on Apple Silicon unified memory).
     pub fn run_slots(&mut self, inputs: &[&[f32]]) -> &[(usize, usize)] {
+        self.sync_pending_copies();
         if crate::mps_profile::enabled() {
             crate::mps_profile::reset();
         }
@@ -163,6 +164,7 @@ impl MetalExecutable {
         if input_sets.is_empty() {
             return Vec::new();
         }
+        self.sync_pending_copies();
         let dev = metal_device().expect("Metal device required");
 
         // Snapshot output sizes once so per-commit allocation doesn't
@@ -339,6 +341,17 @@ impl MetalExecutable {
         if crate::mps_profile::enabled() {
             crate::mps_profile::reset();
         }
+        if self.pending_copy_cb.borrow().is_some()
+            && (self
+                .gpu_handles
+                .keys()
+                .any(|name| !self.gpu_handle_resident.contains(name))
+                || inputs
+                    .iter()
+                    .any(|(n, _)| self.gpu_handle_resident.contains(*n)))
+        {
+            self.sync_pending_copies();
+        }
         for (name, data) in &self.gpu_handles {
             if self.gpu_handle_resident.contains(name) || inputs.iter().any(|(n, _)| n == name) {
                 continue;
@@ -394,6 +407,7 @@ impl MetalExecutable {
         &mut self,
         inputs: &[(&str, &[u8], rlx_ir::DType)],
     ) -> Vec<(Vec<u8>, rlx_ir::DType)> {
+        self.sync_pending_copies();
         let mut f32_owned: Vec<(String, Vec<f32>)> = Vec::new();
         for (name, data, dt) in inputs {
             // Integer/bool inputs are widened to f32 to match the arena: compile

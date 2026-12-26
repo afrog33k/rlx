@@ -11972,6 +11972,300 @@ kernel void grouped_dequant_matmul_mlx_gemm(
     }
 }
 
+// ── Coalesced 32-lane Simdgroup MlxAffine4_g64 Kernels (0 SMEM, 0 barriers, 128B loads) ──
+// Group size 64 -> 32 packed bytes/group (even elem = low nibble, odd elem = high nibble).
+// Dense m==1: NR0=2, NSG=4 (8 cols/TG, 128 threads/TG), 4 groups/iter = 128B coalesced/simdgroup.
+kernel void mlx_affine4_g64_mv_f32_sg(
+    device const float* x      [[buffer(0)]],
+    device const uchar* wq     [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device const float* biases [[buffer(3)]],
+    device float* out          [[buffer(4)]],
+    constant uint& k           [[buffer(5)]],
+    constant uint& n           [[buffer(6)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    ushort sgid                [[simdgroup_index_in_threadgroup]],
+    ushort slid                [[thread_index_in_simdgroup]]
+) {
+    const uint col0 = (tgid.x * 4u + (uint)sgid) * 2u;
+    if (col0 >= n || k == 0u) return;
+    const bool has1 = (col0 + 1u) < n;
+    const uint col1 = has1 ? (col0 + 1u) : col0;
+    const uint n_groups = k / 64u;
+    const ulong row_bytes = (ulong)n_groups * 32ul;
+    const uint g_sub = (uint)slid >> 3u;
+    const uint l8 = (uint)slid & 7u;
+    device const uchar* w0 = wq + (ulong)col0 * row_bytes + (ulong)l8 * 4ul;
+    device const uchar* w1 = wq + (ulong)col1 * row_bytes + (ulong)l8 * 4ul;
+    device const float* sc0_p = scales + (ulong)col0 * n_groups;
+    device const float* bi0_p = biases + (ulong)col0 * n_groups;
+    device const float* sc1_p = scales + (ulong)col1 * n_groups;
+    device const float* bi1_p = biases + (ulong)col1 * n_groups;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint g = g_sub; g < n_groups; g += 4u) {
+        device const float* xb = x + (ulong)g * 64ul + (ulong)l8 * 8ul;
+        const float4 x0 = *(device const float4*)(xb);
+        const float4 x1 = *(device const float4*)(xb + 4u);
+        const uint q0 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w0 + (ulong)g * 32ul)));
+        const uint q1 = has1 ? as_type<uint>(uchar4(*(device const packed_uchar4*)(w1 + (ulong)g * 32ul))) : 0u;
+        const float sc0 = sc0_p[g], bi0 = bi0_p[g];
+        const float sx = ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w));
+        {
+            const uchar4 qb = as_type<uchar4>(q0);
+            const float4 u0 = float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u));
+            const float4 u1 = float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u));
+            a0 += sc0 * (dot(u0, x0) + dot(u1, x1)) + bi0 * sx;
+        }
+        if (has1) {
+            const float sc1 = sc1_p[g], bi1 = bi1_p[g];
+            const uchar4 qb = as_type<uchar4>(q1);
+            const float4 u0 = float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u));
+            const float4 u1 = float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u));
+            a1 += sc1 * (dot(u0, x0) + dot(u1, x1)) + bi1 * sx;
+        }
+    }
+    const float t0 = simd_sum(a0);
+    if (slid == 0u) out[col0] = t0;
+    if (has1) {
+        const float t1 = simd_sum(a1);
+        if (slid == 0u) out[col1] = t1;
+    }
+}
+
+// Dense 2 <= m <= 4: Shuffle-Row NR0=4, NSG=2 (8 cols/TG, 64 threads/TG), 4 groups/iter = 128B loads.
+kernel void mlx_affine4_g64_mm_f32_sg_tm4(
+    device const float* x      [[buffer(0)]],
+    device const uchar* wq     [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device const float* biases [[buffer(3)]],
+    device float* out          [[buffer(4)]],
+    constant uint& m           [[buffer(5)]],
+    constant uint& k           [[buffer(6)]],
+    constant uint& n           [[buffer(7)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    ushort sgid                [[simdgroup_index_in_threadgroup]],
+    ushort slid                [[thread_index_in_simdgroup]]
+) {
+    if (m == 0u || n == 0u || k == 0u) return;
+    const uint col0 = (tgid.x * 2u + (uint)sgid) * 4u;
+    if (col0 >= n) return;
+    const uint lid_m = (uint)slid & 3u;
+    const uint lid_k = (uint)slid >> 2u;
+    const uint base  = lid_k << 2u;
+    const uint my_m  = min(lid_m, m - 1u);
+    const uint g_sub = lid_k >> 1u;
+    const uint half_g = lid_k & 1u;
+    const uint n_groups = k / 64u;
+    const ulong row_bytes = (ulong)n_groups * 32ul;
+    const uint byte_in_g = half_g * 16u + lid_m * 4u;
+    device const float* x_row = x + (ulong)my_m * k;
+    device const uchar* w0 = wq + (ulong)col0 * row_bytes + byte_in_g;
+    device const uchar* w1 = wq + (ulong)min(col0 + 1u, n - 1u) * row_bytes + byte_in_g;
+    device const uchar* w2 = wq + (ulong)min(col0 + 2u, n - 1u) * row_bytes + byte_in_g;
+    device const uchar* w3 = wq + (ulong)min(col0 + 3u, n - 1u) * row_bytes + byte_in_g;
+    const uint col_h = min(col0 + lid_m, n - 1u);
+    device const float* sch = scales + (ulong)col_h * n_groups;
+    device const float* bih = biases + (ulong)col_h * n_groups;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint g = g_sub; g < n_groups; g += 4u) {
+        const ulong goff = (ulong)g * 32ul;
+        const uint q0 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w0 + goff)));
+        const uint q1 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w1 + goff)));
+        const uint q2 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w2 + goff)));
+        const uint q3 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w3 + goff)));
+        const float my_sc = sch[g];
+        const float my_bi = bih[g];
+        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f, sx = 0.0f;
+        device const float* xb = x_row + (ulong)g * 64ul + (ulong)half_g * 32ul;
+        #pragma unroll
+        for (uint t = 0u; t < 4u; ++t) {
+            const float4 x0 = *(device const float4*)(xb + t * 8u);
+            const float4 x1 = *(device const float4*)(xb + t * 8u + 4u);
+            sx += ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w));
+            const ushort lane = ushort(base | t);
+            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q0, lane));
+              p0 += dot(float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u)), x0)
+                  + dot(float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u)), x1); }
+            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q1, lane));
+              p1 += dot(float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u)), x0)
+                  + dot(float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u)), x1); }
+            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q2, lane));
+              p2 += dot(float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u)), x0)
+                  + dot(float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u)), x1); }
+            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q3, lane));
+              p3 += dot(float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u)), x0)
+                  + dot(float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u)), x1); }
+        }
+        a0 += simd_shuffle(my_sc, ushort(base | 0u)) * p0 + simd_shuffle(my_bi, ushort(base | 0u)) * sx;
+        a1 += simd_shuffle(my_sc, ushort(base | 1u)) * p1 + simd_shuffle(my_bi, ushort(base | 1u)) * sx;
+        a2 += simd_shuffle(my_sc, ushort(base | 2u)) * p2 + simd_shuffle(my_bi, ushort(base | 2u)) * sx;
+        a3 += simd_shuffle(my_sc, ushort(base | 3u)) * p3 + simd_shuffle(my_bi, ushort(base | 3u)) * sx;
+    }
+    a0 += simd_shuffle_xor(a0, ushort(4u)); a0 += simd_shuffle_xor(a0, ushort(8u)); a0 += simd_shuffle_xor(a0, ushort(16u));
+    a1 += simd_shuffle_xor(a1, ushort(4u)); a1 += simd_shuffle_xor(a1, ushort(8u)); a1 += simd_shuffle_xor(a1, ushort(16u));
+    a2 += simd_shuffle_xor(a2, ushort(4u)); a2 += simd_shuffle_xor(a2, ushort(8u)); a2 += simd_shuffle_xor(a2, ushort(16u));
+    a3 += simd_shuffle_xor(a3, ushort(4u)); a3 += simd_shuffle_xor(a3, ushort(8u)); a3 += simd_shuffle_xor(a3, ushort(16u));
+    if (lid_k == 0u && lid_m < m) {
+        device float* drow = out + (ulong)lid_m * n;
+        drow[col0] = a0;
+        if (col0 + 1u < n) drow[col0 + 1u] = a1;
+        if (col0 + 2u < n) drow[col0 + 2u] = a2;
+        if (col0 + 3u < n) drow[col0 + 3u] = a3;
+    }
+}
+
+// Dense m >= 5 (tiled by 8 rows along tgid.y): Shuffle-Row NR0=4, NSG=2 (8 cols/TG, 64 threads/TG).
+kernel void mlx_affine4_g64_mm_f32_sg_tm8(
+    device const float* x      [[buffer(0)]],
+    device const uchar* wq     [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device const float* biases [[buffer(3)]],
+    device float* out          [[buffer(4)]],
+    constant uint& m           [[buffer(5)]],
+    constant uint& k           [[buffer(6)]],
+    constant uint& n           [[buffer(7)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    ushort sgid                [[simdgroup_index_in_threadgroup]],
+    ushort slid                [[thread_index_in_simdgroup]]
+) {
+    if (m == 0u || n == 0u || k == 0u) return;
+    const uint col0 = (tgid.x * 2u + (uint)sgid) * 4u;
+    const uint row0 = tgid.y * 8u;
+    if (col0 >= n || row0 >= m) return;
+    const uint lid_m = (uint)slid & 7u;
+    const uint lid_k = (uint)slid >> 3u;
+    const uint base  = lid_k << 3u;
+    const uint my_row = min(row0 + lid_m, m - 1u);
+    const uint n_groups = k / 64u;
+    const ulong row_bytes = (ulong)n_groups * 32ul;
+    const uint byte_in_g = lid_m * 4u;
+    device const float* x_row = x + (ulong)my_row * k;
+    device const uchar* w0 = wq + (ulong)col0 * row_bytes + byte_in_g;
+    device const uchar* w1 = wq + (ulong)min(col0 + 1u, n - 1u) * row_bytes + byte_in_g;
+    device const uchar* w2 = wq + (ulong)min(col0 + 2u, n - 1u) * row_bytes + byte_in_g;
+    device const uchar* w3 = wq + (ulong)min(col0 + 3u, n - 1u) * row_bytes + byte_in_g;
+    const uint col_h = min(col0 + (lid_m & 3u), n - 1u);
+    device const float* sch = scales + (ulong)col_h * n_groups;
+    device const float* bih = biases + (ulong)col_h * n_groups;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint g = lid_k; g < n_groups; g += 4u) {
+        const ulong goff = (ulong)g * 32ul;
+        const uint q0 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w0 + goff)));
+        const uint q1 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w1 + goff)));
+        const uint q2 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w2 + goff)));
+        const uint q3 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w3 + goff)));
+        const float my_sc = sch[g];
+        const float my_bi = bih[g];
+        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f, sx = 0.0f;
+        device const float* xb = x_row + (ulong)g * 64ul;
+        #pragma unroll
+        for (uint t = 0u; t < 8u; ++t) {
+            const float4 x0 = *(device const float4*)(xb + t * 8u);
+            const float4 x1 = *(device const float4*)(xb + t * 8u + 4u);
+            sx += ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w));
+            const ushort lane = ushort(base | t);
+            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q0, lane));
+              p0 += dot(float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u)), x0)
+                  + dot(float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u)), x1); }
+            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q1, lane));
+              p1 += dot(float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u)), x0)
+                  + dot(float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u)), x1); }
+            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q2, lane));
+              p2 += dot(float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u)), x0)
+                  + dot(float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u)), x1); }
+            { const uchar4 qb = as_type<uchar4>(simd_shuffle(q3, lane));
+              p3 += dot(float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u)), x0)
+                  + dot(float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u)), x1); }
+        }
+        a0 += simd_shuffle(my_sc, ushort(base | 0u)) * p0 + simd_shuffle(my_bi, ushort(base | 0u)) * sx;
+        a1 += simd_shuffle(my_sc, ushort(base | 1u)) * p1 + simd_shuffle(my_bi, ushort(base | 1u)) * sx;
+        a2 += simd_shuffle(my_sc, ushort(base | 2u)) * p2 + simd_shuffle(my_bi, ushort(base | 2u)) * sx;
+        a3 += simd_shuffle(my_sc, ushort(base | 3u)) * p3 + simd_shuffle(my_bi, ushort(base | 3u)) * sx;
+    }
+    a0 += simd_shuffle_xor(a0, ushort(8u)); a0 += simd_shuffle_xor(a0, ushort(16u));
+    a1 += simd_shuffle_xor(a1, ushort(8u)); a1 += simd_shuffle_xor(a1, ushort(16u));
+    a2 += simd_shuffle_xor(a2, ushort(8u)); a2 += simd_shuffle_xor(a2, ushort(16u));
+    a3 += simd_shuffle_xor(a3, ushort(8u)); a3 += simd_shuffle_xor(a3, ushort(16u));
+    if (lid_k == 0u && (row0 + lid_m) < m) {
+        device float* drow = out + (ulong)(row0 + lid_m) * n;
+        drow[col0] = a0;
+        if (col0 + 1u < n) drow[col0 + 1u] = a1;
+        if (col0 + 2u < n) drow[col0 + 2u] = a2;
+        if (col0 + 3u < n) drow[col0 + 3u] = a3;
+    }
+}
+
+// Grouped MoE MlxAffine4_g64 (any m >= 1): grid = (ceil(n/8), m, 1), 128 thr/TG, 64-bit expert slab offsets.
+kernel void grouped_mlx_affine4_g64_sg(
+    device const float* x      [[buffer(0)]],
+    device const uchar* wq     [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device const float* biases [[buffer(3)]],
+    device float* out          [[buffer(4)]],
+    device const float* e_idx  [[buffer(5)]],
+    constant uint& m           [[buffer(6)]],
+    constant uint& k           [[buffer(7)]],
+    constant uint& n           [[buffer(8)]],
+    constant uint& slab_bytes  [[buffer(9)]],
+    constant uint& scale_bf16  [[buffer(10)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    ushort sgid                [[simdgroup_index_in_threadgroup]],
+    ushort slid                [[thread_index_in_simdgroup]]
+) {
+    const uint row = tgid.y;
+    const uint col0 = (tgid.x * 4u + (uint)sgid) * 2u;
+    if (row >= m || col0 >= n || k == 0u) return;
+    const bool has1 = (col0 + 1u) < n;
+    const uint col1 = has1 ? (col0 + 1u) : col0;
+    const uint n_groups = k / 64u;
+    const ulong row_bytes = (ulong)n_groups * 32ul;
+    const uint e = uint(e_idx[row] + 0.5f);
+    device const uchar* wqe = wq + (ulong)e * (ulong)slab_bytes;
+    const ulong sc_base = (ulong)e * (ulong)n * (ulong)n_groups;
+    const ulong sc0_off = sc_base + (ulong)col0 * n_groups;
+    const ulong sc1_off = sc_base + (ulong)col1 * n_groups;
+    device const ushort* scale_bf = (device const ushort*)scales;
+    device const ushort* bias_bf = (device const ushort*)biases;
+    const uint g_sub = (uint)slid >> 3u;
+    const uint l8 = (uint)slid & 7u;
+    device const uchar* w0 = wqe + (ulong)col0 * row_bytes + (ulong)l8 * 4ul;
+    device const uchar* w1 = wqe + (ulong)col1 * row_bytes + (ulong)l8 * 4ul;
+    device const float* x_row = x + (ulong)row * k;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint g = g_sub; g < n_groups; g += 4u) {
+        device const float* xb = x_row + (ulong)g * 64ul + (ulong)l8 * 8ul;
+        const float4 x0 = *(device const float4*)(xb);
+        const float4 x1 = *(device const float4*)(xb + 4u);
+        const uint q0 = as_type<uint>(uchar4(*(device const packed_uchar4*)(w0 + (ulong)g * 32ul)));
+        const uint q1 = has1 ? as_type<uint>(uchar4(*(device const packed_uchar4*)(w1 + (ulong)g * 32ul))) : 0u;
+        const ulong si0 = sc0_off + (ulong)g;
+        const float sc0 = (scale_bf16 == 1u) ? mlx_bf16(scale_bf[si0]) : scales[si0];
+        const float bi0 = (scale_bf16 == 1u) ? mlx_bf16(bias_bf[si0]) : biases[si0];
+        const float sx = ((x0.x + x0.y) + (x0.z + x0.w)) + ((x1.x + x1.y) + (x1.z + x1.w));
+        {
+            const uchar4 qb = as_type<uchar4>(q0);
+            const float4 u0 = float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u));
+            const float4 u1 = float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u));
+            a0 += sc0 * (dot(u0, x0) + dot(u1, x1)) + bi0 * sx;
+        }
+        if (has1) {
+            const ulong si1 = sc1_off + (ulong)g;
+            const float sc1 = (scale_bf16 == 1u) ? mlx_bf16(scale_bf[si1]) : scales[si1];
+            const float bi1 = (scale_bf16 == 1u) ? mlx_bf16(bias_bf[si1]) : biases[si1];
+            const uchar4 qb = as_type<uchar4>(q1);
+            const float4 u0 = float4(float(qb.x & 0x0Fu), float(qb.x >> 4u), float(qb.y & 0x0Fu), float(qb.y >> 4u));
+            const float4 u1 = float4(float(qb.z & 0x0Fu), float(qb.z >> 4u), float(qb.w & 0x0Fu), float(qb.w >> 4u));
+            a1 += sc1 * (dot(u0, x0) + dot(u1, x1)) + bi1 * sx;
+        }
+    }
+    const float t0 = simd_sum(a0);
+    if (slid == 0u) out[(ulong)row * n + col0] = t0;
+    if (has1) {
+        const float t1 = simd_sum(a1);
+        if (slid == 0u) out[(ulong)row * n + col1] = t1;
+    }
+}
+
 // in-place SiLU: x * sigmoid(x)
 kernel void silu_inplace(
     device float* data [[buffer(0)]],
@@ -19207,6 +19501,10 @@ pub struct Kernels {
     pub dequant_matmul_mlx_gemm: LazyPipeline,
     pub grouped_dequant_matmul_mlx_gemv: LazyPipeline,
     pub grouped_dequant_matmul_mlx_gemm: LazyPipeline,
+    pub mlx_affine4_g64_mv_f32_sg: LazyPipeline,
+    pub mlx_affine4_g64_mm_f32_sg_tm4: LazyPipeline,
+    pub mlx_affine4_g64_mm_f32_sg_tm8: LazyPipeline,
+    pub grouped_mlx_affine4_g64_sg: LazyPipeline,
     pub rope: LazyPipeline,
     pub fused_swiglu: LazyPipeline,
     pub fused_swiglu_h: LazyPipeline,
@@ -19600,6 +19898,33 @@ pub struct Kernels {
     pub head1b_rescore_q6k: LazyPipeline,
     pub head1b_argmax_reduce: LazyPipeline,
     pub q8_0_mm_gate_up_swiglu_m8: LazyPipeline,
+    pub q8_0_gate_up_swiglu_f32_sg_tm4: LazyPipeline,
+    pub q8_0_gate_up_swiglu_f32_sg_tm8: LazyPipeline,
+    /// T-3213 direct coalesced FP32 register-dot small-M (1..=8) + Split-K pipelines.
+    pub q4k_mm_f32_sg_tm4: LazyPipeline,
+    pub q4k_mm_f32_sg_tm8: LazyPipeline,
+    pub q4k_mm_f32_sg_tm1_sk: LazyPipeline,
+    pub q4k_mm_f32_sg_tm4_sk: LazyPipeline,
+    pub q4k_mm_f32_sg_tm8_sk: LazyPipeline,
+    pub q5k_mm_f32_sg_tm4: LazyPipeline,
+    pub q5k_mm_f32_sg_tm8: LazyPipeline,
+    pub q5k_mm_f32_sg_tm1_sk: LazyPipeline,
+    pub q5k_mm_f32_sg_tm4_sk: LazyPipeline,
+    pub q5k_mm_f32_sg_tm8_sk: LazyPipeline,
+    pub q6k_mm_f32_sg_tm4: LazyPipeline,
+    pub q6k_mm_f32_sg_tm8: LazyPipeline,
+    pub q6k_mm_f32_sg_tm1_sk: LazyPipeline,
+    pub q6k_mm_f32_sg_tm4_sk: LazyPipeline,
+    pub q6k_mm_f32_sg_tm8_sk: LazyPipeline,
+    pub iq4_xs_mm_f32_sg_tm4: LazyPipeline,
+    pub iq4_xs_mm_f32_sg_tm8: LazyPipeline,
+    pub iq4_xs_mm_f32_sg_tm1_sk: LazyPipeline,
+    pub iq4_xs_mm_f32_sg_tm4_sk: LazyPipeline,
+    pub iq4_xs_mm_f32_sg_tm8_sk: LazyPipeline,
+    pub q8_0_mm_f32_sg_nr4_tm4: LazyPipeline,
+    pub q8_0_mm_f32_sg_nr4_tm8: LazyPipeline,
+    pub q8_0_mm_f32_sg_nr4_tm4_sk: LazyPipeline,
+    pub q8_0_mm_f32_sg_nr4_tm8_sk: LazyPipeline,
     pub q8_0_mm_f16_m16_k4: LazyPipeline,
     pub q8_0_mm_f16_m8_k8_bn16: LazyPipeline,
     pub nvfp4_mm_f16_m8: LazyPipeline,
@@ -20431,6 +20756,10 @@ impl Kernels {
             dequant_matmul_mlx_gemm: pipeline("dequant_matmul_mlx_gemm"),
             grouped_dequant_matmul_mlx_gemv: pipeline("grouped_dequant_matmul_mlx_gemv"),
             grouped_dequant_matmul_mlx_gemm: pipeline("grouped_dequant_matmul_mlx_gemm"),
+            mlx_affine4_g64_mv_f32_sg: pipeline("mlx_affine4_g64_mv_f32_sg"),
+            mlx_affine4_g64_mm_f32_sg_tm4: pipeline("mlx_affine4_g64_mm_f32_sg_tm4"),
+            mlx_affine4_g64_mm_f32_sg_tm8: pipeline("mlx_affine4_g64_mm_f32_sg_tm8"),
+            grouped_mlx_affine4_g64_sg: pipeline("grouped_mlx_affine4_g64_sg"),
             rope: pipeline("rope"),
             fused_swiglu: pipeline("fused_swiglu"),
             fused_swiglu_h: pipeline("fused_swiglu_h"),
@@ -20739,6 +21068,32 @@ impl Kernels {
             head1b_rescore_q6k: pipeline("head1b_rescore_q6k"),
             head1b_argmax_reduce: pipeline("head1b_argmax_reduce"),
             q8_0_mm_gate_up_swiglu_m8: pipeline("q8_0_mm_gate_up_swiglu_m8"),
+            q8_0_gate_up_swiglu_f32_sg_tm4: pipeline("q8_0_gate_up_swiglu_f32_sg_tm4"),
+            q8_0_gate_up_swiglu_f32_sg_tm8: pipeline("q8_0_gate_up_swiglu_f32_sg_tm8"),
+            q4k_mm_f32_sg_tm4: pipeline("q4k_mm_f32_sg_tm4"),
+            q4k_mm_f32_sg_tm8: pipeline("q4k_mm_f32_sg_tm8"),
+            q4k_mm_f32_sg_tm1_sk: pipeline("q4k_mm_f32_sg_tm1_sk"),
+            q4k_mm_f32_sg_tm4_sk: pipeline("q4k_mm_f32_sg_tm4_sk"),
+            q4k_mm_f32_sg_tm8_sk: pipeline("q4k_mm_f32_sg_tm8_sk"),
+            q5k_mm_f32_sg_tm4: pipeline("q5k_mm_f32_sg_tm4"),
+            q5k_mm_f32_sg_tm8: pipeline("q5k_mm_f32_sg_tm8"),
+            q5k_mm_f32_sg_tm1_sk: pipeline("q5k_mm_f32_sg_tm1_sk"),
+            q5k_mm_f32_sg_tm4_sk: pipeline("q5k_mm_f32_sg_tm4_sk"),
+            q5k_mm_f32_sg_tm8_sk: pipeline("q5k_mm_f32_sg_tm8_sk"),
+            q6k_mm_f32_sg_tm4: pipeline("q6k_mm_f32_sg_tm4"),
+            q6k_mm_f32_sg_tm8: pipeline("q6k_mm_f32_sg_tm8"),
+            q6k_mm_f32_sg_tm1_sk: pipeline("q6k_mm_f32_sg_tm1_sk"),
+            q6k_mm_f32_sg_tm4_sk: pipeline("q6k_mm_f32_sg_tm4_sk"),
+            q6k_mm_f32_sg_tm8_sk: pipeline("q6k_mm_f32_sg_tm8_sk"),
+            iq4_xs_mm_f32_sg_tm4: pipeline("iq4_xs_mm_f32_sg_tm4"),
+            iq4_xs_mm_f32_sg_tm8: pipeline("iq4_xs_mm_f32_sg_tm8"),
+            iq4_xs_mm_f32_sg_tm1_sk: pipeline("iq4_xs_mm_f32_sg_tm1_sk"),
+            iq4_xs_mm_f32_sg_tm4_sk: pipeline("iq4_xs_mm_f32_sg_tm4_sk"),
+            iq4_xs_mm_f32_sg_tm8_sk: pipeline("iq4_xs_mm_f32_sg_tm8_sk"),
+            q8_0_mm_f32_sg_nr4_tm4: pipeline("q8_0_mm_f32_sg_nr4_tm4"),
+            q8_0_mm_f32_sg_nr4_tm8: pipeline("q8_0_mm_f32_sg_nr4_tm8"),
+            q8_0_mm_f32_sg_nr4_tm4_sk: pipeline("q8_0_mm_f32_sg_nr4_tm4_sk"),
+            q8_0_mm_f32_sg_nr4_tm8_sk: pipeline("q8_0_mm_f32_sg_nr4_tm8_sk"),
             q8_0_mm_f16_m16_k4: pipeline("q8_0_mm_f16_m16_k4"),
             q8_0_mm_f16_m8_k8_bn16: pipeline("q8_0_mm_f16_m8_k8_bn16"),
             nvfp4_mm_f16_m8: pipeline("nvfp4_mm_f16_m8"),
@@ -20952,7 +21307,7 @@ impl Kernels {
     pub(crate) const MPS_F16_X_BYTES: usize = 8 * 1024 * 1024;
     pub(crate) const MPS_F16_W_BYTES: usize = 32 * 1024 * 1024;
     pub(crate) const GDN_CHUNK_SCRATCH_BYTES: usize = 24 * 1024 * 1024;
-    pub(crate) const QSA_SCORES_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
+    pub(crate) const QSA_SCORES_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
 
     pub(crate) fn qsa_scores_scratch(&self) -> Result<&'static crate::mtl::Buffer, String> {
         static SCRATCH: std::sync::OnceLock<Option<crate::mtl::Buffer>> =

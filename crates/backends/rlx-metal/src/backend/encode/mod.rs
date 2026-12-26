@@ -8792,7 +8792,27 @@ impl MetalExecutable {
                         (None, true) => 96,
                         (None, false) => 32,
                     };
-                    let kquant_m8 = crate::backend::encode::ops::kquant_m8_mma()
+                    let kq_direct_m8 = crate::backend::encode::ops::kquant_direct_f32()
+                        && use_gpu_dequant
+                        && (2..=8).contains(&m_u)
+                        && k_u.is_multiple_of(256)
+                        && match scheme {
+                            rlx_ir::QuantScheme::GgufQ4K => {
+                                !rlx_ir::env::flag("RLX_METAL_Q4K_GEMM_DISABLE")
+                            }
+                            rlx_ir::QuantScheme::GgufQ5K => {
+                                !rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE")
+                            }
+                            rlx_ir::QuantScheme::GgufQ6K => {
+                                !rlx_ir::env::flag("RLX_METAL_Q6K_GEMM_DISABLE")
+                            }
+                            rlx_ir::QuantScheme::GgufIQ4XS => {
+                                !rlx_ir::env::flag("RLX_METAL_IQ4XS_GEMM_DISABLE")
+                            }
+                            _ => false,
+                        };
+                    let kquant_m8 = !kq_direct_m8
+                        && crate::backend::encode::ops::kquant_m8_mma()
                         && use_gpu_dequant
                         && (2..=16).contains(&m_u)
                         && k_u.is_multiple_of(256);
@@ -8909,8 +8929,12 @@ impl MetalExecutable {
                     let use_q8_0_mm_sg = use_q8_0_mm_sg && !q8_m16_ok;
                     let use_q8_0_mm_f16 = use_q8_0_mm_sg && f16_mma;
                     let use_nvfp4_mm_f16 = use_nvfp4_mm_sg && f16_mma;
-                    let use_q8_0_mm_f16_m8 = use_q8_0_mm_sg_small && m8_mma && n_u >= 16384;
+                    let use_q8_0_mm_direct = use_q8_0_mm_sg_small
+                        && crate::backend::encode::ops::q8_direct_f32();
+                    let use_q8_0_mm_f16_m8 =
+                        use_q8_0_mm_sg_small && !use_q8_0_mm_direct && m8_mma && n_u >= 16384;
                     let use_q8_0_mm_f16_m8_k4 = (use_q8_0_mm_sg_small
+                        && !use_q8_0_mm_direct
                         && m8_mma
                         && (1..16384).contains(&n_u)
                         && k_u.is_multiple_of(128)
@@ -9354,7 +9378,22 @@ impl MetalExecutable {
                                 k_u,
                                 n_u,
                             );
-                        } else if use_q8_0_mm_f16_m8 {
+                        } else if use_q8_0_mm_direct {
+                        let enc = e!();
+                        encode_direct_f32_sg_mm_wb(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            w_chain_buf,
+                            *x,
+                            w_chain,
+                            *dst,
+                            m_u,
+                            k_u,
+                            n_u,
+                            *scheme,
+                        );
+                    } else if use_q8_0_mm_f16_m8 {
                             let enc = e!();
                             encode_mm_m8_wb(
                                 enc,
@@ -9530,34 +9569,66 @@ impl MetalExecutable {
                         }
                     } else if use_q4k_mv_sg {
                         let enc = e!();
-                        bind_gguf_weight(enc, w_chain_buf);
-                        encode_q4k_mv_f32_sg(
-                            enc,
-                            k,
-                            &self.arena.buffer,
-                            *x,
-                            w_chain,
-                            *dst,
-                            k_u,
-                            n_u,
-                        );
+                        if crate::icb::kquant_sk_count(1, k_u as u32, n_u as u32, *scheme) > 1 {
+                            encode_direct_f32_sg_mm_wb(
+                                enc,
+                                k,
+                                &self.arena.buffer,
+                                w_chain_buf,
+                                *x,
+                                w_chain,
+                                *dst,
+                                1,
+                                k_u,
+                                n_u,
+                                *scheme,
+                            );
+                        } else {
+                            bind_gguf_weight(enc, w_chain_buf);
+                            encode_q4k_mv_f32_sg(
+                                enc,
+                                k,
+                                &self.arena.buffer,
+                                *x,
+                                w_chain,
+                                *dst,
+                                k_u,
+                                n_u,
+                            );
+                        }
                     } else if use_fused_q4k_mv {
                         let enc = e!();
                         bind_gguf_weight(enc, w_chain_buf);
                         encode_q4k_mv_f32(enc, k, &self.arena.buffer, *x, w_chain, *dst, k_u, n_u);
                     } else if use_q5k_mv_sg {
                         let enc = e!();
-                        bind_gguf_weight(enc, w_chain_buf);
-                        encode_q5k_mv_f32_sg(
-                            enc,
-                            k,
-                            &self.arena.buffer,
-                            *x,
-                            w_chain,
-                            *dst,
-                            k_u,
-                            n_u,
-                        );
+                        if crate::icb::kquant_sk_count(1, k_u as u32, n_u as u32, *scheme) > 1 {
+                            encode_direct_f32_sg_mm_wb(
+                                enc,
+                                k,
+                                &self.arena.buffer,
+                                w_chain_buf,
+                                *x,
+                                w_chain,
+                                *dst,
+                                1,
+                                k_u,
+                                n_u,
+                                *scheme,
+                            );
+                        } else {
+                            bind_gguf_weight(enc, w_chain_buf);
+                            encode_q5k_mv_f32_sg(
+                                enc,
+                                k,
+                                &self.arena.buffer,
+                                *x,
+                                w_chain,
+                                *dst,
+                                k_u,
+                                n_u,
+                            );
+                        }
                     } else if use_fused_q5k_mv {
                         let enc = e!();
                         bind_gguf_weight(enc, w_chain_buf);
@@ -9585,17 +9656,33 @@ impl MetalExecutable {
                         encode_q3k_mv_f32(enc, k, &self.arena.buffer, *x, w_chain, *dst, k_u, n_u);
                     } else if use_q6k_mv_sg {
                         let enc = e!();
-                        bind_gguf_weight(enc, w_chain_buf);
-                        encode_q6k_mv_f32_sg(
-                            enc,
-                            k,
-                            &self.arena.buffer,
-                            *x,
-                            w_chain,
-                            *dst,
-                            k_u,
-                            n_u,
-                        );
+                        if crate::icb::kquant_sk_count(1, k_u as u32, n_u as u32, *scheme) > 1 {
+                            encode_direct_f32_sg_mm_wb(
+                                enc,
+                                k,
+                                &self.arena.buffer,
+                                w_chain_buf,
+                                *x,
+                                w_chain,
+                                *dst,
+                                1,
+                                k_u,
+                                n_u,
+                                *scheme,
+                            );
+                        } else {
+                            bind_gguf_weight(enc, w_chain_buf);
+                            encode_q6k_mv_f32_sg(
+                                enc,
+                                k,
+                                &self.arena.buffer,
+                                *x,
+                                w_chain,
+                                *dst,
+                                k_u,
+                                n_u,
+                            );
+                        }
                     } else if use_fused_q6k_mv {
                         let enc = e!();
                         bind_gguf_weight(enc, w_chain_buf);
@@ -9798,16 +9885,47 @@ impl MetalExecutable {
                         );
                     } else if use_fused_iq4_xs_mv {
                         let enc = e!();
-                        bind_gguf_weight(enc, w_chain_buf);
-                        encode_iq4_xs_mv_f32_sg(
+                        if crate::icb::kquant_sk_count(1, k_u as u32, n_u as u32, *scheme) > 1 {
+                            encode_direct_f32_sg_mm_wb(
+                                enc,
+                                k,
+                                &self.arena.buffer,
+                                w_chain_buf,
+                                *x,
+                                w_chain,
+                                *dst,
+                                1,
+                                k_u,
+                                n_u,
+                                *scheme,
+                            );
+                        } else {
+                            bind_gguf_weight(enc, w_chain_buf);
+                            encode_iq4_xs_mv_f32_sg(
+                                enc,
+                                k,
+                                &self.arena.buffer,
+                                *x,
+                                w_chain,
+                                *dst,
+                                k_u,
+                                n_u,
+                            );
+                        }
+                    } else if kq_direct_m8 {
+                        let enc = e!();
+                        encode_direct_f32_sg_mm_wb(
                             enc,
                             k,
                             &self.arena.buffer,
+                            w_chain_buf,
                             *x,
                             w_chain,
                             *dst,
+                            m_u,
                             k_u,
                             n_u,
+                            *scheme,
                         );
                     } else if use_kquant_m8 {
                         let m16 = m_u > 8;
@@ -10037,6 +10155,21 @@ impl MetalExecutable {
                             m_u,
                             k_u,
                             n_u,
+                        );
+                    } else if use_q8_0_mm_direct {
+                        let enc = e!();
+                        encode_direct_f32_sg_mm_wb(
+                            enc,
+                            k,
+                            &self.arena.buffer,
+                            w_chain_buf,
+                            *x,
+                            w_chain,
+                            *dst,
+                            m_u,
+                            k_u,
+                            n_u,
+                            *scheme,
                         );
                     } else if use_q8_0_mm_f16_m8 {
                         let enc = e!();
@@ -11087,6 +11220,28 @@ impl MetalExecutable {
                         && !crate::runtime_config().dequant_gpu_disable
                         && !rlx_gpu_host::mlx_dequant_gpu_disabled();
                     if use_gpu {
+                        let force_gemv_env = rlx_ir::env::flag("RLX_METAL_DEQUANT_FORCE_GEMV");
+                        if kind == 0 && bits == 4 && group_size == 64 && kk.is_multiple_of(64) {
+                            if *m == 1 || force_gemv_env {
+                                crate::prefill_stats::record_dequant_gemv();
+                            } else {
+                                crate::prefill_stats::record_dequant_gemm();
+                            }
+                            encode_mlx_affine4_g64_dense(
+                                e!(),
+                                k,
+                                &self.arena.buffer,
+                                *x,
+                                *w_q,
+                                *scale,
+                                *zp,
+                                *dst,
+                                *m,
+                                *kk,
+                                *n,
+                                force_gemv_env,
+                            );
+                        } else {
                         // RLX_METAL_DEQUANT_FORCE_GEMV: run m>1 as a per-ROW loop of
                         // the m==1 GEMV kernel so every row is bit-identical to the
                         // single-token decode path. The GEMM kernel reduces K in a
@@ -11097,8 +11252,7 @@ impl MetalExecutable {
                         // go the same way by default: the GEMM's tiles are
                         // nearly empty there, and a Qwen3.5-0.8B Q8_0 verify
                         // stage ran 2.5x faster per row through the GEMV.
-                        let force_gemv = *m > 1
-                            && (*m <= 4 || rlx_ir::env::flag("RLX_METAL_DEQUANT_FORCE_GEMV"));
+                        let force_gemv = *m > 1 && (*m <= 4 || force_gemv_env);
                         if *m == 1 || force_gemv {
                             crate::prefill_stats::record_dequant_gemv();
                             if rlx_ir::env::flag("RLX_METAL_PREFILL_TRACE") {
@@ -11156,6 +11310,7 @@ impl MetalExecutable {
                                 bits,
                                 group_size,
                             );
+                        }
                         }
                     } else {
                         deferred_host.push(DeferredHostOp::DequantMatMulMlx {
@@ -11413,7 +11568,24 @@ impl MetalExecutable {
                         && !rlx_gpu_host::mlx_dequant_gpu_disabled();
                     if use_gpu {
                         let (kind, bits, group_size) = launch.unwrap();
-                        if *m == 1 {
+                        if kind == 0 && bits == 4 && group_size == 64 && kk.is_multiple_of(64) {
+                            encode_grouped_mlx_affine4_g64(
+                                e!(),
+                                k,
+                                &self.arena.buffer,
+                                *input,
+                                *w_q,
+                                *scale,
+                                *zp,
+                                *dst,
+                                *expert_idx,
+                                *m,
+                                *kk,
+                                *n,
+                                *slab_bytes,
+                                scale_kind,
+                            );
+                        } else if *m == 1 {
                             encode_grouped_dequant_matmul_mlx_gemv(
                                 e!(),
                                 &k.grouped_dequant_matmul_mlx_gemv,
@@ -11685,6 +11857,9 @@ impl MetalExecutable {
         };
         if wait {
             cmd_buf.wait_until_completed();
+            // Serial command queue FIFO guarantee: any earlier async copy CB
+            // on `dev.queue` has also completed by the time `cmd_buf` finishes.
+            let _ = self.pending_copy_cb.borrow_mut().take();
             // Split the blocking window. `wait` measured on the host covers
             // queue latency, GPU execution, the tail-host thunks below, and
             // readback; only the middle one is the kernels' fault. Without

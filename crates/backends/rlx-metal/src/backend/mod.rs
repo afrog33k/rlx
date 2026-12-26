@@ -176,7 +176,7 @@ pub struct MetalExecutable {
     copy_desc: Option<crate::mtl::Buffer>,
     copy_local_scratch: Vec<(u64, u64, u32)>,
     copy_shared_scratch: Vec<(u64, u64, u32)>,
-    pending_copy_cb: Option<crate::mtl::CommandBuffer>,
+    pending_copy_cb: std::cell::RefCell<Option<crate::mtl::CommandBuffer>>,
     feeds_propagated_on_gpu: bool,
     /// Planner for decode-attention kernel variant selection.
     sdpa_kernel_plan: crate::kernel_plan::KernelPlan,
@@ -1314,6 +1314,7 @@ impl MetalExecutable {
         dst_elem: usize,
         elem_len: usize,
     ) -> bool {
+        self.sync_pending_copies();
         let Some(&in_id) = self.input_ids.get(input_name) else {
             return false;
         };
@@ -1421,9 +1422,17 @@ impl MetalExecutable {
             blit.end_encoding();
             if encoded > 0 {
                 cb.commit();
-                cb.wait_until_completed();
+                // Async FIFO on `dev.queue`: subsequent GPU work on `self` or
+                // `src` runs strictly after this blit without stalling the CPU;
+                // any CPU read/write on either executable waits via
+                // `sync_pending_copies()`.
+                let owned = cb.to_owned();
+                *self.pending_copy_cb.borrow_mut() = Some(owned.clone());
+                *src.pending_copy_cb.borrow_mut() = Some(owned);
             }
         } else {
+            self.sync_pending_copies();
+            src.sync_pending_copies();
             for &(src_id, dst_id, _, copy_bytes) in &pairs {
                 self.arena
                     .copy_node_bytes_prefix_from(dst_id, &src.arena, src_id, copy_bytes);
@@ -1448,6 +1457,8 @@ impl MetalExecutable {
         src: &Self,
         items: &[(&str, usize, usize, usize, usize)],
     ) -> bool {
+        self.sync_pending_copies();
+        src.sync_pending_copies();
         let mut plan: Vec<(NodeId, usize, NodeId, usize, usize, &str)> =
             Vec::with_capacity(items.len());
         for &(dst_name, dst_elem, src_out_idx, src_elem, elem_len) in items {
@@ -1508,6 +1519,7 @@ impl MetalExecutable {
         kv_w: usize,
         scale_b: usize,
     ) -> bool {
+        self.sync_pending_copies();
         if items.is_empty() || commit == 0 || commit > s || kv_w == 0 || scale_b == 0 {
             return false;
         }
@@ -1574,6 +1586,7 @@ impl MetalExecutable {
         hd_idx: usize,
         sel_stride: usize,
     ) -> bool {
+        self.sync_pending_copies();
         if items.is_empty() || commit == 0 || commit > s || r == 0 || hd_idx == 0 {
             return false;
         }
@@ -2284,8 +2297,8 @@ impl MetalExecutable {
         true
     }
 
-    pub(crate) fn sync_pending_copies(&mut self) {
-        if let Some(cb) = self.pending_copy_cb.take() {
+    pub(crate) fn sync_pending_copies(&self) {
+        if let Some(cb) = self.pending_copy_cb.borrow_mut().take() {
             cb.wait_until_completed();
         }
     }
@@ -2386,7 +2399,7 @@ impl MetalExecutable {
         }
         enc.end_encoding();
         cb.commit();
-        self.pending_copy_cb = Some(cb.to_owned());
+        *self.pending_copy_cb.borrow_mut() = Some(cb.to_owned());
         self.copy_desc = Some(desc);
         self.pending_copies.clear();
         true
@@ -2522,6 +2535,7 @@ impl MetalExecutable {
 
     /// Clone into an independent executable (recompiles from the stored graph).
     pub fn clone_for_cache(&self) -> Self {
+        self.sync_pending_copies();
         let mut exe = Self::compile_from_fused(
             self.graph.clone(),
             None,
@@ -2608,6 +2622,7 @@ impl MetalExecutable {
         boundary_parent_ids: Option<&HashMap<String, NodeId>>,
         output_parent_ids: Option<&[(NodeId, NodeId)]>,
     ) {
+        self.sync_pending_copies();
         let dev = metal_device().expect("Metal device");
         let arena_buf = &self.arena.buffer;
 

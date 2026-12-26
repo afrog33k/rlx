@@ -108,6 +108,7 @@ impl MetalExecutable {
     /// so subsequent `run` / `run_read_outputs` calls skip host→arena copies.
     /// [`Self::feed_kv_row`] then appends new tokens with an in-arena memcpy only.
     pub fn bind_gpu_handle(&mut self, name: &str, data: &[f32]) -> bool {
+        self.sync_pending_copies();
         let Some(&id) = self.input_ids.get(name) else {
             return false;
         };
@@ -159,6 +160,7 @@ impl MetalExecutable {
     /// at bind time that writes over the zeros `alloc_shared` already placed.
     /// False when the graph has no such input (the caller keeps a host mirror).
     pub fn bind_gpu_handle_zeroed(&mut self, name: &str) -> bool {
+        self.sync_pending_copies();
         let Some(&id) = self.input_ids.get(name) else {
             return false;
         };

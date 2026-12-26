@@ -267,7 +267,8 @@ impl MetalExecutable {
         }
         let fused = {
             use rlx_opt::pass::Pass;
-            rlx_opt::rlx_compile::dce::DeadCodeElimination.run(crate::fused_ew::fuse(crate::pure_ir_match::fuse(fused)))
+            rlx_opt::rlx_compile::dce::DeadCodeElimination
+                .run(crate::fused_ew::fuse(crate::pure_ir_match::fuse(fused)))
         };
         // Per-node (qkv, attn) BYTE offsets for the surviving native FAB nodes,
         // relative to the FAB scratch base (resolved against the arena below).
@@ -350,8 +351,10 @@ impl MetalExecutable {
                 _ => false,
             });
         let shared_handles = crate::op_registry::active_shared_input_handles();
-        let mut matched_shared_inputs: HashMap<rlx_ir::NodeId, (String, crate::op_registry::SharedInputHandle)> =
-            HashMap::new();
+        let mut matched_shared_inputs: HashMap<
+            rlx_ir::NodeId,
+            (String, crate::op_registry::SharedInputHandle),
+        > = HashMap::new();
         let mut shared_input_buffer: Option<crate::mtl::Buffer> = None;
         if !shared_handles.is_empty() {
             let view_aliases = memory::collect_view_aliases(&fused);
@@ -373,21 +376,19 @@ impl MetalExecutable {
                 if ne == 0 || ne > h.elems {
                     continue;
                 }
-                let ok_consumers = readers_by_root
-                    .get(&node.id)
-                    .is_some_and(|rs| {
-                        !rs.is_empty()
-                            && rs.iter().all(|c| {
-                                matches!(
-                                    &c.op,
-                                    Op::Custom { name: cname, .. }
-                                        if cname == "rlx.metal.rel_bias_gqa"
-                                ) || matches!(
-                                    &c.op,
-                                    Op::MatMul | Op::Narrow { .. } | Op::Reshape { .. }
-                                )
-                            })
-                    });
+                let ok_consumers = readers_by_root.get(&node.id).is_some_and(|rs| {
+                    !rs.is_empty()
+                        && rs.iter().all(|c| {
+                            matches!(
+                                &c.op,
+                                Op::Custom { name: cname, .. }
+                                    if cname == "rlx.metal.rel_bias_gqa"
+                            ) || matches!(
+                                &c.op,
+                                Op::MatMul | Op::Narrow { .. } | Op::Reshape { .. }
+                            )
+                        })
+                });
                 if !ok_consumers {
                     continue;
                 }
@@ -755,19 +756,20 @@ impl MetalExecutable {
                         // weight buffer. DequantMatMul qualifies ONLY for the
                         // schemes whose encoders take a `w_buffer` — see the
                         // `is_quant` note above for what happens otherwise.
-                        let tag_aware =
-                            matches!(c.op, Op::MatMul | Op::DotGeneral { .. } | Op::Gather { .. })
-                                || matches!(&c.op, Op::Custom { name, .. } if crate::pure_ir_match::is_tag_aware_op(name))
-                                || folded_t(c)
-                                || fp8_weight
-                                || gguf_weight
-                                || (ext_quant
-                                    && match &c.op {
-                                        Op::DequantMatMul { scheme } => {
-                                            metal_encoder_binds_weight_buffer(*scheme)
-                                        }
-                                        _ => false,
-                                    });
+                        let tag_aware = matches!(
+                            c.op,
+                            Op::MatMul | Op::DotGeneral { .. } | Op::Gather { .. }
+                        ) || matches!(&c.op, Op::Custom { name, .. } if crate::pure_ir_match::is_tag_aware_op(name))
+                            || folded_t(c)
+                            || fp8_weight
+                            || gguf_weight
+                            || (ext_quant
+                                && match &c.op {
+                                    Op::DequantMatMul { scheme } => {
+                                        metal_encoder_binds_weight_buffer(*scheme)
+                                    }
+                                    _ => false,
+                                });
                         if !tag_aware {
                             all_consumers_tag_aware = false;
                             break;
@@ -1176,8 +1178,10 @@ impl MetalExecutable {
         // every other backing has no per-weight mapping, so 256 bytes is enough.
         #[cfg(all(target_vendor = "apple", not(target_os = "watchos")))]
         let align = if share_scope.is_some()
-            && matches!(weight_alloc, WeightAllocMode::Auto | WeightAllocMode::Shared)
-        {
+            && matches!(
+                weight_alloc,
+                WeightAllocMode::Auto | WeightAllocMode::Shared
+            ) {
             crate::shared_weights::page_size()
         } else {
             256usize
@@ -1523,7 +1527,7 @@ impl MetalExecutable {
             copy_desc: None,
             copy_local_scratch: Vec::new(),
             copy_shared_scratch: Vec::new(),
-            pending_copy_cb: None,
+            pending_copy_cb: std::cell::RefCell::new(None),
             feeds_propagated_on_gpu: false,
         };
         // Bind the MPSGraph executable's input/output arrays to the

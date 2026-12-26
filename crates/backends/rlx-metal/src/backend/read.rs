@@ -61,9 +61,7 @@ impl MetalExecutable {
     }
 
     pub fn read_gpu_handle(&self, name: &str) -> Option<Vec<f32>> {
-        if let Some(ref cb) = self.pending_copy_cb {
-            cb.wait_until_completed();
-        }
+        self.sync_pending_copies();
         for cb in &self.pending_cmd_bufs {
             cb.wait_until_completed();
         }
