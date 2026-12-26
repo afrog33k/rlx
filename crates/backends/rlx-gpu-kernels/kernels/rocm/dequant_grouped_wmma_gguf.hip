@@ -42,8 +42,8 @@ __device__ __forceinline__ int iq4nl_decode(unsigned int nib) {
     return (int)(signed char)((w >> ((nib & 3u) << 3u)) & 0xFFu);
 }
 
-#define GMMA_BM 64u
-#define GMMA_GROUPED_BM 16u
+#define GMMA_BM 128u
+#define GMMA_GROUPED_BM 32u
 #define GMMA_BN 64u
 #define GMMA_BK 128u
 #define GMMA_PAD 8u
@@ -399,7 +399,8 @@ __device__ __forceinline__ void gguf_wmma_tile_run(
 #if defined(__gfx1200__) || defined(__gfx1201__) \
     || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) \
     || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
-    constexpr int MT = (BM_ROWS > 16) ? (BM_ROWS / 32) : 1;
+    constexpr int N_M_WARPS = N_THREADS / 128;
+    constexpr int MT = BM_ROWS / (N_M_WARPS * 16);
     constexpr int A_ITERS = (BM_ROWS * 32) / N_THREADS;
 
     __shared__ __attribute__((aligned(16))) _Float16 s_a[BM_ROWS][GMMA_BK + GMMA_PAD];
@@ -436,7 +437,8 @@ __device__ __forceinline__ void gguf_wmma_tile_run(
 
     unsigned int ncols = N - n0;
     unsigned int ksteps = K / GMMA_BK;
-    bool m_active = (BM_ROWS > 32) || ((base + mw * 16u) < end);
+    bool m_active = (base + mw * (unsigned int)(MT * 16)) < end;
+    bool x_aligned = ((x_f32_off & 3ull) == 0ull);
     unsigned int bn = nw * 16u + r16;
     float w_d = 0.0f;
     float w_dm = 0.0f;
@@ -459,10 +461,18 @@ __device__ __forceinline__ void gguf_wmma_tile_run(
                     + (unsigned long long)xrow * (unsigned long long)K
                     + (unsigned long long)kb * 128ull
                     + (unsigned long long)(chunk * 4u);
-                v0 = xp[0];
-                v1 = xp[1];
-                v2 = xp[2];
-                v3 = xp[3];
+                if (x_aligned) {
+                    float4 xv = *reinterpret_cast<const float4*>(xp);
+                    v0 = xv.x;
+                    v1 = xv.y;
+                    v2 = xv.z;
+                    v3 = xv.w;
+                } else {
+                    v0 = xp[0];
+                    v1 = xp[1];
+                    v2 = xp[2];
+                    v3 = xp[3];
+                }
             }
             unsigned int c0 = chunk * 4u;
             s_a[arow][c0 + 0u] = (_Float16)v0;
@@ -498,11 +508,13 @@ __device__ __forceinline__ void gguf_wmma_tile_run(
                 }
                 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
-                    unsigned int rm = mw * (unsigned int)(MT * 16) + (unsigned int)mt * 16u + r16;
-                    wmma_half8 a_frag = *reinterpret_cast<const wmma_half8*>(
-                        &s_a[rm][kk + parity * 8u]
-                    );
-                    acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_frag, b_frag, acc[mt]);
+                    if ((base + mw * (unsigned int)(MT * 16) + (unsigned int)mt * 16u) < end) {
+                        unsigned int rm = mw * (unsigned int)(MT * 16) + (unsigned int)mt * 16u + r16;
+                        wmma_half8 a_frag = *reinterpret_cast<const wmma_half8*>(
+                            &s_a[rm][kk + parity * 8u]
+                        );
+                        acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_frag, b_frag, acc[mt]);
+                    }
                 }
 #else
                 wmma_half16 b_frag = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
@@ -513,13 +525,15 @@ __device__ __forceinline__ void gguf_wmma_tile_run(
                 }
                 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
-                    unsigned int rm = mw * (unsigned int)(MT * 16) + (unsigned int)mt * 16u + r16;
-                    wmma_half8 a0 = *reinterpret_cast<const wmma_half8*>(&s_a[rm][kk]);
-                    wmma_half8 a1 = *reinterpret_cast<const wmma_half8*>(&s_a[rm][kk + 8u]);
-                    wmma_half16 a_frag = __builtin_shufflevector(
-                        a0, a1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
-                    );
-                    acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, acc[mt]);
+                    if ((base + mw * (unsigned int)(MT * 16) + (unsigned int)mt * 16u) < end) {
+                        unsigned int rm = mw * (unsigned int)(MT * 16) + (unsigned int)mt * 16u + r16;
+                        wmma_half8 a0 = *reinterpret_cast<const wmma_half8*>(&s_a[rm][kk]);
+                        wmma_half8 a1 = *reinterpret_cast<const wmma_half8*>(&s_a[rm][kk + 8u]);
+                        wmma_half16 a_frag = __builtin_shufflevector(
+                            a0, a1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+                        );
+                        acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, acc[mt]);
+                    }
                 }
 #endif
             }
@@ -585,7 +599,7 @@ extern "C" __global__ void __launch_bounds__(128) gguf_grouped_wmma_f16(
 
     const unsigned char* w_bytes = reinterpret_cast<const unsigned char*>(arena) + w_byte_off;
     unsigned long long e_w_row_base = (unsigned long long)e * (unsigned long long)N;
-    gguf_wmma_tile_run<16, 128, true>(
+    gguf_wmma_tile_run<32, 128, true>(
         arena,
         x_f32_off,
         w_bytes,
@@ -612,14 +626,14 @@ extern "C" __global__ void __launch_bounds__(256) gguf_dense_wmma_f16(
     unsigned int N,
     unsigned int scheme_id
 ) {
-    unsigned int n0 = blockIdx.x * GMMA_BN;
-    unsigned int base = blockIdx.y * GMMA_BM;
+    unsigned int base = blockIdx.x * GMMA_BM;
+    unsigned int n0 = blockIdx.y * GMMA_BN;
     if (n0 >= N || base >= M) return;
     unsigned int end = base + GMMA_BM;
     if (end > M) end = M;
 
     const unsigned char* w_bytes = reinterpret_cast<const unsigned char*>(arena) + w_byte_off;
-    gguf_wmma_tile_run<64, 256, false>(
+    gguf_wmma_tile_run<128, 256, false>(
         arena,
         x_f32_off,
         w_bytes,

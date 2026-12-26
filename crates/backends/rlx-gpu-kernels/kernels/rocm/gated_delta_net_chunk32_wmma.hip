@@ -5,7 +5,9 @@
 // Chunk-32 WY-parallel Wave32 WMMA GatedDeltaNet forward for AMD RDNA3 (gfx11*) and RDNA4 (gfx12*).
 // Matches `gated_delta_net_chunk32_prep` / `gated_delta_net_chunk32_recur` (Metal) for n == 128,
 // seq >= 32, !gate_per_channel, !save_checkpoints, supporting both contiguous and strided V rows.
+// Wave 42: vectorized float4/uint4 memory accesses + _Float16 W_scr / M_scr scratch.
 
+typedef _Float16 gdn_half4 __attribute__((ext_vector_type(4)));
 typedef _Float16 gdn_half8 __attribute__((ext_vector_type(8)));
 typedef _Float16 gdn_half16 __attribute__((ext_vector_type(16)));
 typedef float gdn_float8 __attribute__((ext_vector_type(8)));
@@ -131,24 +133,40 @@ extern "C" __global__ void __launch_bounds__(128) gdn_chunk32_wmma_prep(
 
     unsigned long long bh_qkv =
         (unsigned long long)bi * seq * hs_n + (unsigned long long)t0 * hs_n + hi * GDN_N128;
+    bool qk_vec4 = (((q_off | k_off) & 3ull) == 0ull) && ((hs_n & 3u) == 0u);
+    bool kv_vec4 = (((k_off | v_off) & 3ull) == 0ull) && (((hs_n | v_stride) & 3u) == 0u);
 
     gdn_float8 kk = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     gdn_float8 qk = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     for (unsigned int d0 = 0u; d0 < GDN_N128; d0 += 32u) {
-        // 128 threads load [32 rows x 32 cols]: each thread loads 8 elements across rows (strided 4 threads per row or 16x2).
+        // 128 threads load [32 rows x 32 cols] = 256 float4s -> 2 iters per thread.
         #pragma unroll
-        for (unsigned int it = 0u; it < 8u; ++it) {
-            unsigned int idx = tid + it * 128u;
-            unsigned int rr = idx >> 5u;
-            unsigned int dl = idx & 31u;
+        for (unsigned int it = 0u; it < 2u; ++it) {
+            unsigned int idx4 = tid + it * 128u;
+            unsigned int rr = idx4 >> 3u;
+            unsigned int dl = (idx4 & 7u) * 4u;
             if (rr < L) {
                 unsigned long long qoff = bh_qkv + (unsigned long long)rr * hs_n + d0 + dl;
-                K_tile[rr * GDN_PAD40 + dl] = (_Float16)arena[k_off + qoff];
-                Q_tile[rr * GDN_PAD40 + dl] = (_Float16)arena[q_off + qoff];
+                float4 kv, qv;
+                if (qk_vec4) {
+                    kv = *reinterpret_cast<const float4*>(arena + k_off + qoff);
+                    qv = *reinterpret_cast<const float4*>(arena + q_off + qoff);
+                } else {
+                    const float* kp = arena + k_off + qoff;
+                    const float* qp = arena + q_off + qoff;
+                    kv = float4{kp[0], kp[1], kp[2], kp[3]};
+                    qv = float4{qp[0], qp[1], qp[2], qp[3]};
+                }
+                *reinterpret_cast<gdn_half4*>(&K_tile[rr * GDN_PAD40 + dl]) =
+                    gdn_half4{(_Float16)kv.x, (_Float16)kv.y, (_Float16)kv.z, (_Float16)kv.w};
+                *reinterpret_cast<gdn_half4*>(&Q_tile[rr * GDN_PAD40 + dl]) =
+                    gdn_half4{(_Float16)qv.x, (_Float16)qv.y, (_Float16)qv.z, (_Float16)qv.w};
             } else {
-                K_tile[rr * GDN_PAD40 + dl] = (_Float16)0.0f;
-                Q_tile[rr * GDN_PAD40 + dl] = (_Float16)0.0f;
+                *reinterpret_cast<gdn_half4*>(&K_tile[rr * GDN_PAD40 + dl]) =
+                    gdn_half4{(_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f};
+                *reinterpret_cast<gdn_half4*>(&Q_tile[rr * GDN_PAD40 + dl]) =
+                    gdn_half4{(_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f};
             }
         }
         __syncthreads();
@@ -173,15 +191,16 @@ extern "C" __global__ void __launch_bounds__(128) gdn_chunk32_wmma_prep(
     }
     __syncthreads();
 
+    _Float16* m_scr_h = reinterpret_cast<_Float16*>(scratch + m_scr_off);
     unsigned long long m_base =
-        m_scr_off + ((unsigned long long)(bi * heads + hi) * num_chunks + ci) * 1024ull;
+        ((unsigned long long)(bi * heads + hi) * num_chunks + ci) * 1024ull;
     for (unsigned int idx = tid; idx < 1024u; idx += 128u) {
         unsigned int r = idx >> 5u;
         unsigned int c = idx & 31u;
         float val = (c <= r && r < L)
             ? gdn_clamp_exp(G_sh[r] - G_sh[c]) * T_sh[r * GDN_PAD40 + c]
             : 0.0f;
-        scratch[m_base + idx] = val;
+        m_scr_h[m_base + idx] = (_Float16)val;
         float a = (c < r && r < L)
             ? beta_sh[r] * gdn_clamp_exp(G_sh[r] - G_sh[c]) * A_sh[r * GDN_PAD40 + c]
             : 0.0f;
@@ -214,27 +233,50 @@ extern "C" __global__ void __launch_bounds__(128) gdn_chunk32_wmma_prep(
     }
     __syncthreads();
 
+    _Float16* w_scr_h = reinterpret_cast<_Float16*>(scratch + w_scr_off);
     unsigned long long wu_bh = ((unsigned long long)(bi * heads + hi) * seq + t0) * GDN_N128;
     unsigned long long bh_v =
         (unsigned long long)bi * seq * v_stride + (unsigned long long)t0 * v_stride + hi * GDN_N128;
 
     for (unsigned int d0 = 0u; d0 < GDN_N128; d0 += 32u) {
-        // Load TRANSPOSED into K_tile[dl][rr] & Q_tile[dl][rr] so T_h @ scaled_K/V = T_h @ K_tile^T.
+        // Load TRANSPOSED into K_tile[dl][rr] & Q_tile[dl][rr] with vectorized float4 loads.
         #pragma unroll
-        for (unsigned int it = 0u; it < 8u; ++it) {
-            unsigned int idx = tid + it * 128u;
-            unsigned int rr = idx >> 5u;
-            unsigned int dl = idx & 31u;
+        for (unsigned int it = 0u; it < 2u; ++it) {
+            unsigned int idx4 = tid + it * 128u;
+            unsigned int rr = idx4 >> 3u;
+            unsigned int dl = (idx4 & 7u) * 4u;
             if (rr < L) {
                 float bt = beta_sh[rr];
                 float eg = bt * ExpG_sh[rr];
                 unsigned long long koff = bh_qkv + (unsigned long long)rr * hs_n + d0 + dl;
                 unsigned long long voff = bh_v + (unsigned long long)rr * v_stride + d0 + dl;
-                K_tile[dl * GDN_PAD40 + rr] = (_Float16)(arena[k_off + koff] * eg);
-                Q_tile[dl * GDN_PAD40 + rr] = (_Float16)(arena[v_off + voff] * bt);
+                float4 kv, vv;
+                if (kv_vec4) {
+                    kv = *reinterpret_cast<const float4*>(arena + k_off + koff);
+                    vv = *reinterpret_cast<const float4*>(arena + v_off + voff);
+                } else {
+                    const float* kp = arena + k_off + koff;
+                    const float* vp = arena + v_off + voff;
+                    kv = float4{kp[0], kp[1], kp[2], kp[3]};
+                    vv = float4{vp[0], vp[1], vp[2], vp[3]};
+                }
+                K_tile[(dl + 0u) * GDN_PAD40 + rr] = (_Float16)(kv.x * eg);
+                K_tile[(dl + 1u) * GDN_PAD40 + rr] = (_Float16)(kv.y * eg);
+                K_tile[(dl + 2u) * GDN_PAD40 + rr] = (_Float16)(kv.z * eg);
+                K_tile[(dl + 3u) * GDN_PAD40 + rr] = (_Float16)(kv.w * eg);
+                Q_tile[(dl + 0u) * GDN_PAD40 + rr] = (_Float16)(vv.x * bt);
+                Q_tile[(dl + 1u) * GDN_PAD40 + rr] = (_Float16)(vv.y * bt);
+                Q_tile[(dl + 2u) * GDN_PAD40 + rr] = (_Float16)(vv.z * bt);
+                Q_tile[(dl + 3u) * GDN_PAD40 + rr] = (_Float16)(vv.w * bt);
             } else {
-                K_tile[dl * GDN_PAD40 + rr] = (_Float16)0.0f;
-                Q_tile[dl * GDN_PAD40 + rr] = (_Float16)0.0f;
+                K_tile[(dl + 0u) * GDN_PAD40 + rr] = (_Float16)0.0f;
+                K_tile[(dl + 1u) * GDN_PAD40 + rr] = (_Float16)0.0f;
+                K_tile[(dl + 2u) * GDN_PAD40 + rr] = (_Float16)0.0f;
+                K_tile[(dl + 3u) * GDN_PAD40 + rr] = (_Float16)0.0f;
+                Q_tile[(dl + 0u) * GDN_PAD40 + rr] = (_Float16)0.0f;
+                Q_tile[(dl + 1u) * GDN_PAD40 + rr] = (_Float16)0.0f;
+                Q_tile[(dl + 2u) * GDN_PAD40 + rr] = (_Float16)0.0f;
+                Q_tile[(dl + 3u) * GDN_PAD40 + rr] = (_Float16)0.0f;
             }
         }
         __syncthreads();
@@ -256,7 +298,7 @@ extern "C" __global__ void __launch_bounds__(128) gdn_chunk32_wmma_prep(
             if (row < L) {
                 unsigned long long out_idx =
                     wu_bh + (unsigned long long)row * GDN_N128 + d0 + nw * 16u + r16;
-                scratch[w_scr_off + out_idx] = w_acc[e];
+                w_scr_h[out_idx] = (_Float16)w_acc[e];
                 scratch[u_scr_off + out_idx] = u_acc[e];
             }
         }
@@ -310,6 +352,11 @@ extern "C" __global__ void __launch_bounds__(64) gdn_chunk32_wmma_recur(
     unsigned int hs_n = heads * GDN_N128;
     unsigned int num_chunks = (seq + GDN_C32 - 1u) / GDN_C32;
     float scale = rsqrtf((float)GDN_N128);
+    bool q_vec4 = ((q_off & 3ull) == 0ull) && ((hs_n & 3u) == 0u);
+    bool k_vec4 = ((k_off & 3ull) == 0ull) && ((hs_n & 3u) == 0u);
+
+    const _Float16* w_scr_h = reinterpret_cast<const _Float16*>(scratch + w_scr_off);
+    const _Float16* m_scr_h = reinterpret_cast<const _Float16*>(scratch + m_scr_off);
 
     float* s_mat = arena + state_off + (unsigned long long)(bi * heads + hi) * GDN_N128 * GDN_N128;
     gdn_float8 S_reg[4];
@@ -335,7 +382,7 @@ extern "C" __global__ void __launch_bounds__(64) gdn_chunk32_wmma_recur(
             (unsigned long long)bi * seq * hs_n + (unsigned long long)t0 * hs_n + hi * GDN_N128;
         unsigned long long wu_base = bh_g * GDN_N128;
         unsigned long long m_base =
-            m_scr_off + ((unsigned long long)(bi * heads + hi) * num_chunks + ci) * 1024ull;
+            ((unsigned long long)(bi * heads + hi) * num_chunks + ci) * 1024ull;
 
         if (tid < L) {
             G_sh[tid] = scratch[g_scr_off + bh_g + tid];
@@ -350,31 +397,36 @@ extern "C" __global__ void __launch_bounds__(64) gdn_chunk32_wmma_recur(
             ExpDiff_sh[tid] = gdn_clamp_exp(g_end - gv);
         }
 
-        // Load U_sh[32][16] (512 elems / 64 threads = 8 iters)
+        // Load U_sh[32][16] (128 float4s / 64 threads = 2 iters)
+        #pragma unroll
+        for (unsigned int it = 0u; it < 2u; ++it) {
+            unsigned int idx4 = tid + it * 64u;
+            unsigned int r = idx4 >> 2u;
+            unsigned int c4 = (idx4 & 3u) * 4u;
+            *reinterpret_cast<float4*>(&U_sh[idx4 * 4u]) = (r < L)
+                ? *reinterpret_cast<const float4*>(
+                    scratch + u_scr_off + wu_base + (unsigned long long)r * GDN_N128 + tile_col + c4
+                )
+                : float4{0.0f, 0.0f, 0.0f, 0.0f};
+        }
+        // Load M_sh[32][40] from _Float16 m_scr_h (128 uint4s / 64 threads = 2 iters)
+        #pragma unroll
+        for (unsigned int it = 0u; it < 2u; ++it) {
+            unsigned int idx8 = tid + it * 64u;
+            unsigned int r = idx8 >> 2u;
+            unsigned int c8 = (idx8 & 3u) * 8u;
+            *reinterpret_cast<uint4*>(&M_sh[r * GDN_PAD40 + c8]) =
+                *reinterpret_cast<const uint4*>(m_scr_h + m_base + (unsigned long long)idx8 * 8ull);
+        }
+        // Load W into Mat_sh[32][136] from _Float16 w_scr_h (512 uint4s / 64 threads = 8 iters)
         #pragma unroll
         for (unsigned int it = 0u; it < 8u; ++it) {
-            unsigned int idx = tid + it * 64u;
-            unsigned int r = idx >> 4u;
-            unsigned int c = idx & 15u;
-            U_sh[idx] = (r < L)
-                ? scratch[u_scr_off + wu_base + (unsigned long long)r * GDN_N128 + tile_col + c]
-                : 0.0f;
-        }
-        // Load M_sh[32][40] (1024 elems / 64 = 16 iters)
-        #pragma unroll
-        for (unsigned int it = 0u; it < 16u; ++it) {
-            unsigned int idx = tid + it * 64u;
-            unsigned int r = idx >> 5u;
-            unsigned int c = idx & 31u;
-            M_sh[r * GDN_PAD40 + c] = (_Float16)scratch[m_base + idx];
-        }
-        // Load W into Mat_sh[32][136] (4096 elems / 64 = 64 iters)
-        for (unsigned int idx = tid; idx < GDN_C32 * GDN_N128; idx += 64u) {
-            unsigned int r = idx >> 7u;
-            unsigned int d = idx & 127u;
-            u_sh.wq.Mat_sh[r * GDN_PAD136 + d] = (r < L)
-                ? (_Float16)scratch[w_scr_off + wu_base + (unsigned long long)r * GDN_N128 + d]
-                : (_Float16)0.0f;
+            unsigned int idx8 = tid + it * 64u;
+            unsigned int r = idx8 >> 4u;
+            unsigned int d8 = (idx8 & 15u) * 8u;
+            *reinterpret_cast<uint4*>(&u_sh.wq.Mat_sh[r * GDN_PAD136 + d8]) = (r < L)
+                ? *reinterpret_cast<const uint4*>(w_scr_h + wu_base + (unsigned long long)r * GDN_N128 + d8)
+                : uint4{0u, 0u, 0u, 0u};
         }
         // Stage S_reg[4] transposed into S_h[col][d]
         #pragma unroll
@@ -403,13 +455,26 @@ extern "C" __global__ void __launch_bounds__(64) gdn_chunk32_wmma_recur(
         }
         __syncthreads();
 
-        // Load Q * ExpG into Mat_sh[32][136]
-        for (unsigned int idx = tid; idx < GDN_C32 * GDN_N128; idx += 64u) {
-            unsigned int r = idx >> 7u;
-            unsigned int d = idx & 127u;
-            u_sh.wq.Mat_sh[r * GDN_PAD136 + d] = (r < L)
-                ? (_Float16)(arena[q_off + bh_qkv + (unsigned long long)r * hs_n + d] * ExpG_sh[r])
-                : (_Float16)0.0f;
+        // Load Q * ExpG into Mat_sh[32][136] (1024 float4s / 64 threads = 16 iters)
+        for (unsigned int idx4 = tid; idx4 < 1024u; idx4 += 64u) {
+            unsigned int r = idx4 >> 5u;
+            unsigned int d4 = (idx4 & 31u) * 4u;
+            if (r < L) {
+                float eg = ExpG_sh[r];
+                unsigned long long qoff = bh_qkv + (unsigned long long)r * hs_n + d4;
+                float4 qv;
+                if (q_vec4) {
+                    qv = *reinterpret_cast<const float4*>(arena + q_off + qoff);
+                } else {
+                    const float* qp = arena + q_off + qoff;
+                    qv = float4{qp[0], qp[1], qp[2], qp[3]};
+                }
+                *reinterpret_cast<gdn_half4*>(&u_sh.wq.Mat_sh[r * GDN_PAD136 + d4]) =
+                    gdn_half4{(_Float16)(qv.x * eg), (_Float16)(qv.y * eg), (_Float16)(qv.z * eg), (_Float16)(qv.w * eg)};
+            } else {
+                *reinterpret_cast<gdn_half4*>(&u_sh.wq.Mat_sh[r * GDN_PAD136 + d4]) =
+                    gdn_half4{(_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f};
+            }
         }
         __syncthreads();
 
@@ -437,13 +502,30 @@ extern "C" __global__ void __launch_bounds__(64) gdn_chunk32_wmma_recur(
         }
         __syncthreads();
 
-        // Load K * ExpDiff transposed into K_col_sh[128][40]
-        for (unsigned int idx = tid; idx < GDN_C32 * GDN_N128; idx += 64u) {
-            unsigned int r = idx >> 7u;
-            unsigned int d = idx & 127u;
-            u_sh.K_col_sh[d * GDN_PAD40 + r] = (r < L)
-                ? (_Float16)(arena[k_off + bh_qkv + (unsigned long long)r * hs_n + d] * ExpDiff_sh[r])
-                : (_Float16)0.0f;
+        // Load K * ExpDiff transposed into K_col_sh[128][40] (1024 float4s / 64 threads = 16 iters)
+        for (unsigned int idx4 = tid; idx4 < 1024u; idx4 += 64u) {
+            unsigned int r = idx4 >> 5u;
+            unsigned int d4 = (idx4 & 31u) * 4u;
+            if (r < L) {
+                float ed = ExpDiff_sh[r];
+                unsigned long long koff = bh_qkv + (unsigned long long)r * hs_n + d4;
+                float4 kv;
+                if (k_vec4) {
+                    kv = *reinterpret_cast<const float4*>(arena + k_off + koff);
+                } else {
+                    const float* kp = arena + k_off + koff;
+                    kv = float4{kp[0], kp[1], kp[2], kp[3]};
+                }
+                u_sh.K_col_sh[(d4 + 0u) * GDN_PAD40 + r] = (_Float16)(kv.x * ed);
+                u_sh.K_col_sh[(d4 + 1u) * GDN_PAD40 + r] = (_Float16)(kv.y * ed);
+                u_sh.K_col_sh[(d4 + 2u) * GDN_PAD40 + r] = (_Float16)(kv.z * ed);
+                u_sh.K_col_sh[(d4 + 3u) * GDN_PAD40 + r] = (_Float16)(kv.w * ed);
+            } else {
+                u_sh.K_col_sh[(d4 + 0u) * GDN_PAD40 + r] = (_Float16)0.0f;
+                u_sh.K_col_sh[(d4 + 1u) * GDN_PAD40 + r] = (_Float16)0.0f;
+                u_sh.K_col_sh[(d4 + 2u) * GDN_PAD40 + r] = (_Float16)0.0f;
+                u_sh.K_col_sh[(d4 + 3u) * GDN_PAD40 + r] = (_Float16)0.0f;
+            }
         }
         __syncthreads();
 

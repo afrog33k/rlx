@@ -249,7 +249,7 @@ pub fn supports_gguf_grouped_wmma(scheme_id: u32, m: usize, k: usize, num_expert
 }
 
 pub fn grouped_wmma_scratch_bytes(m: usize, num_experts: usize) -> usize {
-    let max_tasks = num_experts + m.div_ceil(16);
+    let max_tasks = num_experts + m.div_ceil(32);
     (num_experts + 2 + m + 2 * max_tasks + 16) * std::mem::size_of::<u32>()
 }
 
@@ -288,7 +288,7 @@ pub fn run_dequant_matmul_gguf_wmma(
         crate::kernels::gguf_dense_wmma_f16_kernel(ctx)
             .launch_checked(
                 stream,
-                ((n as u32).div_ceil(64).max(1), (m as u32).div_ceil(64).max(1), 1),
+                ((m as u32).div_ceil(128).max(1), (n as u32).div_ceil(64).max(1), 1),
                 (256, 1, 1),
                 0,
                 &mut params,
@@ -319,7 +319,7 @@ pub fn run_dequant_grouped_matmul_gguf_wmma(
 ) {
     use core::ffi::c_void;
     debug_assert!(supports_gguf_grouped_wmma(scheme_id, m, k, num_experts));
-    let bm = 16u32;
+    let bm = 32u32;
     let nt = (n as u32).div_ceil(64).max(1);
     let max_tasks = (num_experts as u32) + (m as u32).div_ceil(bm);
 
@@ -426,9 +426,9 @@ pub fn run_gdn_chunk32_wmma(
     let bh = batch * heads;
     let num_chunks = seq.div_ceil(32);
     let w_scr_off: u64 = 0;
-    let u_scr_off = align64_f32(bh * seq * 128) as u64;
+    let u_scr_off = align64_f32(bh * seq * 64) as u64;
     let m_scr_off = (u_scr_off as usize + align64_f32(bh * seq * 128)) as u64;
-    let g_scr_off = (m_scr_off as usize + align64_f32(bh * num_chunks * 1024)) as u64;
+    let g_scr_off = (m_scr_off as usize + align64_f32(bh * num_chunks * 512)) as u64;
     let total_f32 = g_scr_off as usize + align64_f32(bh * seq);
     let Some(mut scr_ptr) = ctx.gdn_chunk32_scratch_ptr(total_f32) else {
         return false;
