@@ -3272,9 +3272,16 @@ impl RocmExecutable {
                         // twin of rlx-cuda's `RLX_CUDA_GGUF_HOST`, which ROCm lacked.
                         // Bisects "is the GPU dequant/gemm wrong?" from "are the
                         // packed weights even right in the arena?".
+                        let host_forced = rlx_ir::env::flag("RLX_ROCM_GGUF_HOST");
+                        let dense_wmma = !host_forced
+                            && crate::gguf_gpu::supports_gguf_dense_wmma(
+                                *scheme_id,
+                                *m as usize,
+                                *k as usize,
+                            );
                         let use_gpu = self.dequant_scratch_off > 0
                             && self.blas.is_some()
-                            && !rlx_ir::env::flag("RLX_ROCM_GGUF_HOST");
+                            && !host_forced;
                         let mut cap_status: i32 = 0;
                         let recording = unsafe {
                             (self.ctx.runtime.hip_stream_is_capturing)(stream, &mut cap_status)
@@ -3289,7 +3296,7 @@ impl RocmExecutable {
                              recording; check RLX_ROCM_KERNEL_LIBS."
                             );
                         }
-                        if recording && !use_gpu {
+                        if recording && !use_gpu && !dense_wmma {
                             panic!(
                                 "rlx-rocm: DequantMatmulGguf (scheme {scheme_id}, m {m}, n {n}, k {k}) \
                              cannot fall back to host while this stream is recording"
@@ -3349,6 +3356,19 @@ impl RocmExecutable {
                                 *x_byte_off as usize,
                                 *w_byte_off as usize,
                                 self.dequant_scratch_off,
+                                *out_byte_off as usize,
+                            );
+                        } else if dense_wmma {
+                            crate::gguf_gpu::run_dequant_matmul_gguf_wmma(
+                                &self.ctx,
+                                stream,
+                                &self.arena.buffer,
+                                *m as usize,
+                                *k as usize,
+                                *n as usize,
+                                *scheme_id,
+                                *x_byte_off as usize,
+                                *w_byte_off as usize,
                                 *out_byte_off as usize,
                             );
                         } else if use_gpu {
@@ -3753,7 +3773,16 @@ impl RocmExecutable {
                         );
                     }
                     if !served {
-                        let use_routed = !rlx_ir::env::flag("RLX_ROCM_GGUF_HOST")
+                        let host_forced = rlx_ir::env::flag("RLX_ROCM_GGUF_HOST");
+                        let use_grouped_wmma = !host_forced
+                            && self.dequant_scratch_off > 0
+                            && crate::gguf_gpu::supports_gguf_grouped_wmma(
+                                *scheme_id,
+                                *m as usize,
+                                *k as usize,
+                                *num_experts as usize,
+                            );
+                        let use_routed = !host_forced
                             && !crate::gguf_gpu::gguf_routed_env_disabled()
                             && crate::gguf_gpu::gguf_routed_gemv_supported(
                                 *scheme_id,
@@ -3762,8 +3791,27 @@ impl RocmExecutable {
                             );
                         let use_gpu = self.dequant_scratch_off > 0
                             && self.blas.is_some()
-                            && !rlx_ir::env::flag("RLX_ROCM_GGUF_HOST");
-                        if use_gpu
+                            && !host_forced;
+                        if use_grouped_wmma {
+                            crate::gguf_gpu::run_dequant_grouped_matmul_gguf_wmma(
+                                &self.ctx,
+                                stream,
+                                &self.arena.buffer,
+                                *m as usize,
+                                *k as usize,
+                                *n as usize,
+                                *num_experts as usize,
+                                *scheme_id,
+                                *x_byte_off as usize,
+                                *w_byte_off as usize,
+                                *idx_byte_off as usize,
+                                self.dequant_scratch_off,
+                                *out_byte_off as usize,
+                                *x_row_div as usize,
+                                *idx_width as usize,
+                                *idx_row_stride as usize,
+                            );
+                        } else if use_gpu
                             && crate::gguf_gpu::nvfp4_fused_supported(
                                 *scheme_id,
                                 *m as usize,

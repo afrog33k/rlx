@@ -7316,6 +7316,12 @@ fn prewarm_schedule(
                         }
                         _ => {}
                     }
+                } else if crate::gguf_gpu::supports_gguf_dense_wmma(
+                    *scheme_id,
+                    *m as usize,
+                    *k as usize,
+                ) {
+                    let _ = gguf_dense_wmma_f16_kernel(ctx);
                 } else if !did_gguf_dequant {
                     did_gguf_dequant = true;
                     let _ = dequant_gguf_kernel(ctx);
@@ -7396,7 +7402,12 @@ fn prewarm_schedule(
                 let _ = argmax_block_kernel(ctx);
             }
             Step::DequantGroupedMatmulGguf {
-                m, k, n, scheme_id, ..
+                m,
+                k,
+                n,
+                num_experts,
+                scheme_id,
+                ..
             } => {
                 if *scheme_id == 0 && *k == 512 && *n >= 16 && *m > 8 && *m <= 128 {
                     let _ = moe_dedup_bucket_kernel(ctx);
@@ -7404,6 +7415,14 @@ fn prewarm_schedule(
                 }
                 if crate::kreg_hook::enabled() {
                     did_kreg = true;
+                } else if crate::gguf_gpu::supports_gguf_grouped_wmma(
+                    *scheme_id,
+                    *m as usize,
+                    *k as usize,
+                    *num_experts as usize,
+                ) {
+                    let _ = gguf_grouped_plan_kernel(ctx);
+                    let _ = gguf_grouped_wmma_f16_kernel(ctx);
                 } else if !did_grouped_gguf {
                     did_grouped_gguf = true;
                     let _ = dequant_gguf_indexed_kernel(ctx);

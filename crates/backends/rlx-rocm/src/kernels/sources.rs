@@ -6,6 +6,7 @@
 
 pub use rlx_gpu_kernels::*;
 
+pub use rlx_gpu_kernels::rocm::DEQUANT_GROUPED_WMMA_GGUF_HIP;
 pub use rlx_gpu_kernels::rocm::GEMV_SPLITK_CU;
 pub use rlx_gpu_kernels::rocm::MATMUL_MFMA_CU;
 

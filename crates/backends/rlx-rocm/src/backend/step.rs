@@ -7280,6 +7280,12 @@ impl Step {
                             *m as usize,
                             *k as usize,
                         ))
+                        || crate::gguf_gpu::supports_gguf_grouped_wmma(
+                            *scheme_id,
+                            *m as usize,
+                            *k as usize,
+                            *num_experts as usize,
+                        )
                         || crate::gguf_gpu::grouped_device_supported(*m as usize)
                 }
             }

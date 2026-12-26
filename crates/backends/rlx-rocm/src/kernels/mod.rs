@@ -1314,6 +1314,24 @@ kernel_cache!(
     "dequant_matmul_gguf_gemv_rows_q6_k_wmma_gfx12"
 );
 kernel_cache!(
+    GGUF_GROUPED_PLAN,
+    gguf_grouped_plan_kernel,
+    DEQUANT_GROUPED_WMMA_GGUF_HIP,
+    "gguf_grouped_plan"
+);
+kernel_cache!(
+    GGUF_GROUPED_WMMA_F16,
+    gguf_grouped_wmma_f16_kernel,
+    DEQUANT_GROUPED_WMMA_GGUF_HIP,
+    "gguf_grouped_wmma_f16"
+);
+kernel_cache!(
+    GGUF_DENSE_WMMA_F16,
+    gguf_dense_wmma_f16_kernel,
+    DEQUANT_GROUPED_WMMA_GGUF_HIP,
+    "gguf_dense_wmma_f16"
+);
+kernel_cache!(
     DEQUANT_MATMUL_GGUF_HC_COMBINE_RMS_NORM_MIX_Q8_0,
     dequant_matmul_gguf_hc_combine_rms_norm_mix_q8_0_kernel,
     DEQUANT_MATMUL_GGUF_CU,
@@ -2023,6 +2041,9 @@ pub fn prewarm_all(ctx: &Arc<RocmContext>) {
     let _ = dequant_grouped_matmul_gguf_routed_q4_k_k512_combine_with_shared_q8_kernel(ctx);
     let _ = dequant_grouped_matmul_gguf_routed_q4_k_k512_ride_q8_dedup_kernel(ctx);
     let _ = dequant_matmul_gguf_gemv_rows_q6_k_wmma_gfx12_kernel(ctx);
+    let _ = gguf_grouped_plan_kernel(ctx);
+    let _ = gguf_grouped_wmma_f16_kernel(ctx);
+    let _ = gguf_dense_wmma_f16_kernel(ctx);
     let _ = dequant_matmul_gguf_hc_combine_rms_norm_mix_q8_0_kernel(ctx);
     let _ = dequant_matmul_gguf_gdn_gated_rms_norm_q8_0_kernel(ctx);
     let _ = qwen4_carried_conv1d_gdn_prep_kernel(ctx);

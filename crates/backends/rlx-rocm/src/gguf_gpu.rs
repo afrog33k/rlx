@@ -86,6 +86,8 @@ pub fn dequant_gguf_scratch_bytes(graph: &Graph) -> usize {
                     0
                 };
                 max = max.max(splitk_bytes.max(1024 * 1024));
+            } else if scheme.is_gguf() && supports_gguf_dense_wmma(scheme_id, m, k) {
+                continue;
             } else {
                 let f32_bytes = k * n * std::mem::size_of::<f32>();
                 let need = if fast_prefill_enabled()
@@ -106,6 +108,13 @@ pub fn dequant_gguf_scratch_bytes(graph: &Graph) -> usize {
             let k = in_shape.dim(in_shape.rank() - 1).unwrap_static();
             let n = node.shape.dim(node.shape.rank() - 1).unwrap_static();
             let scheme_id = crate::gguf_host::gguf_scheme_id(*scheme);
+            let slab_bytes = slab_bytes_for(*scheme, k, n);
+            let total_w_bytes = graph.node(node.inputs[1]).shape.num_elements().unwrap_or(0);
+            let num_experts = total_w_bytes / slab_bytes.max(1);
+            if scheme.is_gguf() && supports_gguf_grouped_wmma(scheme_id, m, k, num_experts) {
+                max = max.max(grouped_wmma_scratch_bytes(m, num_experts));
+                continue;
+            }
             if scheme.is_gguf()
                 && !gguf_routed_env_disabled()
                 && gguf_routed_gemv_supported(scheme_id, m, k)
@@ -207,6 +216,171 @@ pub fn dflash_lds_attn_enabled() -> bool {
 
 pub fn fast_prefill_enabled() -> bool {
     !rlx_ir::env::flag("RLX_ROCM_PARITY") && rlx_ir::env::flag("RLX_ROCM_FAST_PREFILL")
+}
+
+pub fn rocm_wmma_arch_supported() -> bool {
+    crate::hip::rocm_target_arch().is_some_and(|a| a.starts_with("gfx11") || a.starts_with("gfx12"))
+}
+
+pub fn supports_gguf_dense_wmma(scheme_id: u32, m: usize, k: usize) -> bool {
+    rocm_wmma_arch_supported()
+        && !rlx_ir::env::flag("RLX_ROCM_PARITY")
+        && !rlx_ir::env::flag("RLX_ROCM_GGUF_WMMA_DISABLE")
+        && m >= 17
+        && match scheme_id {
+            11 | 20 => k.is_multiple_of(128),
+            0 | 1 | 2 | 7 => k.is_multiple_of(256),
+            _ => false,
+        }
+}
+
+pub fn supports_gguf_grouped_wmma(scheme_id: u32, m: usize, k: usize, num_experts: usize) -> bool {
+    rocm_wmma_arch_supported()
+        && !rlx_ir::env::flag("RLX_ROCM_PARITY")
+        && !rlx_ir::env::flag("RLX_ROCM_GGUF_WMMA_DISABLE")
+        && m >= 64
+        && num_experts > 0
+        && num_experts <= 512
+        && match scheme_id {
+            11 | 20 => k.is_multiple_of(128),
+            0 | 1 | 2 | 7 => k.is_multiple_of(256),
+            _ => false,
+        }
+}
+
+pub fn grouped_wmma_scratch_bytes(m: usize, num_experts: usize) -> usize {
+    let max_tasks = num_experts + m.div_ceil(32);
+    (num_experts + 2 + m + 2 * max_tasks + 16) * std::mem::size_of::<u32>()
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn run_dequant_matmul_gguf_wmma(
+    ctx: &Arc<RocmContext>,
+    stream: crate::hip::HipStream,
+    buffer: &HipBuffer<f32>,
+    m: usize,
+    k: usize,
+    n: usize,
+    scheme_id: u32,
+    x_byte_off: usize,
+    w_byte_off: usize,
+    out_byte_off: usize,
+) {
+    use core::ffi::c_void;
+    debug_assert!(supports_gguf_dense_wmma(scheme_id, m, k));
+    let mut dev = buffer.ptr;
+    let x_f32_off = (x_byte_off / 4) as u64;
+    let w_off_u64 = w_byte_off as u64;
+    let out_f32_off = (out_byte_off / 4) as u64;
+    let (m_u, k_u, n_u, scheme_u) = (m as u32, k as u32, n as u32, scheme_id);
+    let mut params: [*mut c_void; 8] = [
+        &mut dev as *mut _ as *mut c_void,
+        &x_f32_off as *const _ as *mut c_void,
+        &w_off_u64 as *const _ as *mut c_void,
+        &out_f32_off as *const _ as *mut c_void,
+        &m_u as *const _ as *mut c_void,
+        &k_u as *const _ as *mut c_void,
+        &n_u as *const _ as *mut c_void,
+        &scheme_u as *const _ as *mut c_void,
+    ];
+    unsafe {
+        crate::kernels::gguf_dense_wmma_f16_kernel(ctx)
+            .launch_checked(
+                stream,
+                ((n as u32).div_ceil(64).max(1), (m as u32).div_ceil(64).max(1), 1),
+                (256, 1, 1),
+                0,
+                &mut params,
+            )
+            .expect("rlx-rocm: gguf_dense_wmma_f16 launch failed");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn run_dequant_grouped_matmul_gguf_wmma(
+    ctx: &Arc<RocmContext>,
+    stream: crate::hip::HipStream,
+    buffer: &HipBuffer<f32>,
+    m: usize,
+    k: usize,
+    n: usize,
+    num_experts: usize,
+    scheme_id: u32,
+    x_byte_off: usize,
+    w_byte_off: usize,
+    idx_byte_off: usize,
+    scratch_byte_off: usize,
+    out_byte_off: usize,
+    x_row_div: usize,
+    idx_width: usize,
+    idx_row_stride: usize,
+) {
+    use core::ffi::c_void;
+    debug_assert!(supports_gguf_grouped_wmma(scheme_id, m, k, num_experts));
+    let bm = 32u32;
+    let nt = (n as u32).div_ceil(64).max(1);
+    let max_tasks = (num_experts as u32) + (m as u32).div_ceil(bm);
+
+    let mut dev = buffer.ptr;
+    let x_f32_off = (x_byte_off / 4) as u64;
+    let w_off_u64 = w_byte_off as u64;
+    let idx_f32_off = (idx_byte_off / 4) as u64;
+    let out_f32_off = (out_byte_off / 4) as u64;
+    let scratch_u32_off = (scratch_byte_off / 4) as u64;
+    let (m_u, k_u, n_u, ne_u, scheme_u) = (
+        m as u32,
+        k as u32,
+        n as u32,
+        num_experts as u32,
+        scheme_id,
+    );
+    let idx_w_u = idx_width.max(1) as u32;
+    let idx_s_u = idx_row_stride.max(1) as u32;
+    let x_div_u = x_row_div.max(1) as u32;
+
+    let mut plan_params: [*mut c_void; 8] = [
+        &mut dev as *mut _ as *mut c_void,
+        &idx_f32_off as *const _ as *mut c_void,
+        &scratch_u32_off as *const _ as *mut c_void,
+        &m_u as *const _ as *mut c_void,
+        &ne_u as *const _ as *mut c_void,
+        &bm as *const _ as *mut c_void,
+        &idx_w_u as *const _ as *mut c_void,
+        &idx_s_u as *const _ as *mut c_void,
+    ];
+    unsafe {
+        crate::kernels::gguf_grouped_plan_kernel(ctx)
+            .launch_checked(stream, (1, 1, 1), (256, 1, 1), 0, &mut plan_params)
+            .expect("rlx-rocm: gguf_grouped_plan launch failed");
+    }
+
+    let mut wmma_params: [*mut c_void; 12] = [
+        &mut dev as *mut _ as *mut c_void,
+        &x_f32_off as *const _ as *mut c_void,
+        &w_off_u64 as *const _ as *mut c_void,
+        &out_f32_off as *const _ as *mut c_void,
+        &scratch_u32_off as *const _ as *mut c_void,
+        &m_u as *const _ as *mut c_void,
+        &k_u as *const _ as *mut c_void,
+        &n_u as *const _ as *mut c_void,
+        &ne_u as *const _ as *mut c_void,
+        &scheme_u as *const _ as *mut c_void,
+        &nt as *const _ as *mut c_void,
+        &x_div_u as *const _ as *mut c_void,
+    ];
+    unsafe {
+        crate::kernels::gguf_grouped_wmma_f16_kernel(ctx)
+            .launch_checked(
+                stream,
+                (max_tasks * nt, 1, 1),
+                (256, 1, 1),
+                0,
+                &mut wmma_params,
+            )
+            .expect("rlx-rocm: gguf_grouped_wmma_f16 launch failed");
+    }
 }
 
 fn launch_f32_to_f16(
@@ -7493,6 +7667,287 @@ mod swiglu_routed_tests {
             assert!(max_s < 1e-5, "n_layers={n_layers} s={s} s_err={max_s}");
             assert!(max_cr < 1e-6, "n_layers={n_layers} s={s} cr_err={max_cr}");
             assert!(max_gr < 1e-2, "n_layers={n_layers} s={s} gr_err={max_gr}");
+        }
+    }
+
+    fn make_wmma_test_weights(scheme: rlx_ir::quant::QuantScheme, rows: usize, k: usize) -> Vec<u8> {
+        let blk_elems = scheme.gguf_block_size() as usize;
+        let blk_bytes = scheme.gguf_block_bytes() as usize;
+        let row_bytes = (k / blk_elems) * blk_bytes;
+        let mut out = vec![0u8; rows * row_bytes];
+        let f16_bits: [u16; 4] = [0x299a, 0x2c00, 0xa800, 0x2e66];
+        for r in 0..rows {
+            for b in 0..(k / blk_elems) {
+                let off = r * row_bytes + b * blk_bytes;
+                match scheme {
+                    rlx_ir::quant::QuantScheme::GgufQ4K
+                    | rlx_ir::quant::QuantScheme::GgufQ5K => {
+                        let d = f16_bits[(r + b) % f16_bits.len()].to_le_bytes();
+                        let dm = f16_bits[(r + b + 1) % f16_bits.len()].to_le_bytes();
+                        out[off] = d[0];
+                        out[off + 1] = d[1];
+                        out[off + 2] = dm[0];
+                        out[off + 3] = dm[1];
+                        for i in 4..blk_bytes {
+                            out[off + i] = (((r * 13 + b * 7 + i * 29) ^ (i >> 1)) & 0xFF) as u8;
+                        }
+                    }
+                    rlx_ir::quant::QuantScheme::GgufQ6K => {
+                        for i in 0..192 {
+                            out[off + i] = ((r * 11 + b * 17 + i * 19) & 0xFF) as u8;
+                        }
+                        for i in 192..208 {
+                            out[off + i] = ((((r + b + i) % 13) as i8) - 6) as u8;
+                        }
+                        let d = f16_bits[(r + b) % f16_bits.len()].to_le_bytes();
+                        out[off + 208] = d[0];
+                        out[off + 209] = d[1];
+                    }
+                    rlx_ir::quant::QuantScheme::GgufIQ4XS => {
+                        let d = f16_bits[(r + b) % f16_bits.len()].to_le_bytes();
+                        out[off] = d[0];
+                        out[off + 1] = d[1];
+                        for i in 2..blk_bytes {
+                            out[off + i] = ((r * 17 + b * 5 + i * 23) & 0xFF) as u8;
+                        }
+                    }
+                    rlx_ir::quant::QuantScheme::GgufQ8_0 => {
+                        let d = f16_bits[(r + b) % f16_bits.len()].to_le_bytes();
+                        out[off] = d[0];
+                        out[off + 1] = d[1];
+                        for i in 2..34 {
+                            out[off + i] = ((((r * 7 + b * 3 + i * 11) % 61) as i8) - 30) as u8;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn gguf_dense_wmma_f16_parity_all_schemes() {
+        let Some(ctx) = crate::device::rocm_context() else {
+            return;
+        };
+        if !super::rocm_wmma_arch_supported() {
+            return;
+        }
+        let (m, k, n) = (67usize, 512usize, 192usize);
+        let x_host: Vec<f32> = (0..(m * k))
+            .map(|i| (((i * 17) % 113) as f32 - 56.0) * 0.025)
+            .collect();
+        let schemes = [
+            (0u32, rlx_ir::quant::QuantScheme::GgufQ4K),
+            (1u32, rlx_ir::quant::QuantScheme::GgufQ5K),
+            (2u32, rlx_ir::quant::QuantScheme::GgufQ6K),
+            (7u32, rlx_ir::quant::QuantScheme::GgufIQ4XS),
+            (20u32, rlx_ir::quant::QuantScheme::GgufQ8_0),
+        ];
+        for (scheme_id, scheme) in schemes {
+            let w_host = make_wmma_test_weights(scheme, n, k);
+            let mut cpu_out = vec![0.0f32; m * n];
+            rlx_cpu::gguf_matmul::gguf_matmul_bt(&x_host, &w_host, &mut cpu_out, m, k, n, scheme);
+
+            let x_bytes = m * k * 4;
+            let w_byte_off = x_bytes.next_multiple_of(16);
+            let out_byte_off = (w_byte_off + w_host.len()).next_multiple_of(16);
+            let total_f32 = (out_byte_off + m * n * 4).div_ceil(4);
+            let buf = HipBuffer::<f32>::alloc_zeros(&ctx.runtime, total_f32).expect("alloc");
+            unsafe {
+                (ctx.runtime.hip_memcpy_htod)(
+                    buf.ptr,
+                    x_host.as_ptr() as *const _,
+                    x_bytes,
+                )
+                .ok()
+                .expect("htod x");
+                (ctx.runtime.hip_memcpy_htod)(
+                    buf.ptr + w_byte_off as u64,
+                    w_host.as_ptr() as *const _,
+                    w_host.len(),
+                )
+                .ok()
+                .expect("htod w");
+            }
+            super::run_dequant_matmul_gguf_wmma(
+                &ctx,
+                ctx.default_stream,
+                &buf,
+                m,
+                k,
+                n,
+                scheme_id,
+                0,
+                w_byte_off,
+                out_byte_off,
+            );
+            unsafe {
+                (ctx.runtime.hip_stream_sync)(ctx.default_stream)
+                    .ok()
+                    .expect("sync");
+            }
+            let mut gpu_out = vec![0.0f32; m * n];
+            unsafe {
+                (ctx.runtime.hip_memcpy_dtoh)(
+                    gpu_out.as_mut_ptr() as *mut _,
+                    buf.ptr + out_byte_off as u64,
+                    m * n * 4,
+                )
+                .ok()
+                .expect("dtoh out");
+            }
+            let max_abs = cpu_out.iter().map(|v| v.abs()).fold(1e-6f32, f32::max);
+            let mut max_diff = 0.0f32;
+            for (g, c) in gpu_out.iter().zip(cpu_out.iter()) {
+                assert!(g.is_finite(), "non-finite output for scheme {scheme_id}");
+                max_diff = max_diff.max((g - c).abs());
+            }
+            let rel = max_diff / max_abs;
+            eprintln!("gguf_dense_wmma_f16 scheme={scheme_id} max_diff={max_diff:.6} rel={rel:.6}");
+            assert!(rel < 5e-3, "scheme={scheme_id} rel={rel} >= 5e-3");
+        }
+    }
+
+    #[test]
+    fn gguf_grouped_wmma_f16_parity_all_schemes() {
+        let Some(ctx) = crate::device::rocm_context() else {
+            return;
+        };
+        if !super::rocm_wmma_arch_supported() {
+            return;
+        }
+        let (m, k, n, num_experts) = (128usize, 512usize, 128usize, 8usize);
+        let schemes = [
+            (0u32, rlx_ir::quant::QuantScheme::GgufQ4K),
+            (1u32, rlx_ir::quant::QuantScheme::GgufQ5K),
+            (2u32, rlx_ir::quant::QuantScheme::GgufQ6K),
+            (7u32, rlx_ir::quant::QuantScheme::GgufIQ4XS),
+            (20u32, rlx_ir::quant::QuantScheme::GgufQ8_0),
+        ];
+        for x_row_div in [1usize, 4usize] {
+            let x_src_rows = m / x_row_div;
+            let x_src_host: Vec<f32> = (0..(x_src_rows * k))
+                .map(|i| (((i * 23) % 97) as f32 - 48.0) * 0.025)
+                .collect();
+            let mut x_expanded = vec![0.0f32; m * k];
+            for r in 0..m {
+                let sr = r / x_row_div;
+                x_expanded[r * k..(r + 1) * k].copy_from_slice(&x_src_host[sr * k..(sr + 1) * k]);
+            }
+            let (idx_width, idx_row_stride) = if x_row_div == 1 { (1usize, 1usize) } else { (4usize, 6usize) };
+            let ids_compact: Vec<f32> = (0..m).map(|r| ((r * 3 + r / 8) % num_experts) as f32).collect();
+            let ids_buf = if idx_width == idx_row_stride {
+                ids_compact.clone()
+            } else {
+                let nrows = m / idx_width;
+                let mut padded = vec![999.0f32; nrows * idx_row_stride];
+                for r in 0..nrows {
+                    for c in 0..idx_width {
+                        padded[r * idx_row_stride + c] = ids_compact[r * idx_width + c];
+                    }
+                }
+                padded
+            };
+
+            for (scheme_id, scheme) in schemes {
+                let w_host = make_wmma_test_weights(scheme, num_experts * n, k);
+                let mut cpu_out = vec![0.0f32; m * n];
+                rlx_cpu::gguf_matmul::gguf_grouped_matmul_bt(
+                    &x_expanded,
+                    &w_host,
+                    &ids_compact,
+                    &mut cpu_out,
+                    m,
+                    k,
+                    n,
+                    num_experts,
+                    scheme,
+                );
+
+                let x_bytes = x_src_host.len() * 4;
+                let w_byte_off = x_bytes.next_multiple_of(16);
+                let idx_byte_off = (w_byte_off + w_host.len()).next_multiple_of(16);
+                let scratch_byte_off = (idx_byte_off + ids_buf.len() * 4).next_multiple_of(16);
+                let scratch_bytes = super::grouped_wmma_scratch_bytes(m, num_experts);
+                let out_byte_off = (scratch_byte_off + scratch_bytes).next_multiple_of(16);
+                let total_f32 = (out_byte_off + m * n * 4).div_ceil(4);
+                let buf = HipBuffer::<f32>::alloc_zeros(&ctx.runtime, total_f32).expect("alloc");
+                unsafe {
+                    (ctx.runtime.hip_memcpy_htod)(
+                        buf.ptr,
+                        x_src_host.as_ptr() as *const _,
+                        x_bytes,
+                    )
+                    .ok()
+                    .expect("htod x");
+                    (ctx.runtime.hip_memcpy_htod)(
+                        buf.ptr + w_byte_off as u64,
+                        w_host.as_ptr() as *const _,
+                        w_host.len(),
+                    )
+                    .ok()
+                    .expect("htod w");
+                    (ctx.runtime.hip_memcpy_htod)(
+                        buf.ptr + idx_byte_off as u64,
+                        ids_buf.as_ptr() as *const _,
+                        ids_buf.len() * 4,
+                    )
+                    .ok()
+                    .expect("htod idx");
+                }
+                super::run_dequant_grouped_matmul_gguf_wmma(
+                    &ctx,
+                    ctx.default_stream,
+                    &buf,
+                    m,
+                    k,
+                    n,
+                    num_experts,
+                    scheme_id,
+                    0,
+                    w_byte_off,
+                    idx_byte_off,
+                    scratch_byte_off,
+                    out_byte_off,
+                    x_row_div,
+                    idx_width,
+                    idx_row_stride,
+                );
+                unsafe {
+                    (ctx.runtime.hip_stream_sync)(ctx.default_stream)
+                        .ok()
+                        .expect("sync");
+                }
+                let mut gpu_out = vec![0.0f32; m * n];
+                unsafe {
+                    (ctx.runtime.hip_memcpy_dtoh)(
+                        gpu_out.as_mut_ptr() as *mut _,
+                        buf.ptr + out_byte_off as u64,
+                        m * n * 4,
+                    )
+                    .ok()
+                    .expect("dtoh out");
+                }
+                let max_abs = cpu_out.iter().map(|v| v.abs()).fold(1e-6f32, f32::max);
+                let mut max_diff = 0.0f32;
+                for (g, c) in gpu_out.iter().zip(cpu_out.iter()) {
+                    assert!(
+                        g.is_finite(),
+                        "non-finite grouped output for scheme {scheme_id} x_row_div={x_row_div}"
+                    );
+                    max_diff = max_diff.max((g - c).abs());
+                }
+                let rel = max_diff / max_abs;
+                eprintln!(
+                    "gguf_grouped_wmma_f16 scheme={scheme_id} x_row_div={x_row_div} max_diff={max_diff:.6} rel={rel:.6}"
+                );
+                assert!(
+                    rel < 5e-3,
+                    "scheme={scheme_id} x_row_div={x_row_div} rel={rel} >= 5e-3"
+                );
+            }
         }
     }
 }
