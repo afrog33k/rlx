@@ -523,11 +523,115 @@ kernel void llada2_group_limited_gate_spec(
         }
     }
 }
+
+kernel void llada2_group_limited_gate_flat(
+    device const char* sig_buf      [[buffer(0)]],
+    device const char* route_buf    [[buffer(1)]],
+    device char*       out_buf      [[buffer(2)]],
+    constant Llada2GateParams& p    [[buffer(3)]],
+    uint tgid                       [[threadgroup_position_in_grid]],
+    ushort tid                      [[thread_index_in_simdgroup]]
+) {
+    const uint t = tgid;
+    if (t >= p.rows) return;
+    const uint num_experts = p.num_experts;
+    const uint top_k = p.top_k;
+
+    device const float* sig_ptr = (device const float*)(sig_buf + p.sig_off) + ulong(t) * num_experts;
+    device const float* route_ptr = (device const float*)(route_buf + p.route_off) + ulong(t) * num_experts;
+    device float* out_ptr = (device float*)(out_buf + p.out_off) + ulong(t) * (top_k * 2u);
+
+    float rv[8];
+    if (p.apply_softmax != 0u) {
+        float lmax = as_type<float>(0xff800000u);
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) {
+            uint e = uint(tid) + 32u * s;
+            float x = (e < num_experts) ? sig_ptr[e] : as_type<float>(0xff800000u);
+            rv[s] = x;
+            lmax = max(lmax, x);
+        }
+        float gmax = simd_max(lmax);
+        float lsum = 0.0f;
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) {
+            uint e = uint(tid) + 32u * s;
+            float ex = (e < num_experts) ? exp(rv[s] - gmax) : 0.0f;
+            rv[s] = ex;
+            lsum += ex;
+        }
+        float inv_sum = 1.0f / simd_sum(lsum);
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) {
+            uint e = uint(tid) + 32u * s;
+            rv[s] = (e < num_experts) ? (rv[s] * inv_sum) : as_type<float>(0xff800000u);
+        }
+    } else {
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) {
+            uint e = uint(tid) + 32u * s;
+            rv[s] = (e < num_experts) ? route_ptr[e] : as_type<float>(0xff800000u);
+        }
+    }
+
+    uint my_pick_i = 0u;
+    float my_pick_v = 0.0f;
+    for (uint ki = 0u; ki < top_k; ++ki) {
+        float bv = as_type<float>(0xff800000u);
+        uint bi = 0xFFFFFFFFu;
+        #pragma unroll
+        for (uint s = 0u; s < 8u; ++s) {
+            uint e = uint(tid) + 32u * s;
+            if (e < num_experts) {
+                float v = rv[s];
+                if (bi == 0xFFFFFFFFu || v > bv || (v == bv && e < bi)) {
+                    bv = v;
+                    bi = e;
+                }
+            }
+        }
+        #pragma unroll
+        for (ushort sh = 16u; sh > 0u; sh >>= 1u) {
+            float v2 = simd_shuffle_down(bv, sh);
+            uint i2 = simd_shuffle_down(bi, sh);
+            if (i2 != 0xFFFFFFFFu && (bi == 0xFFFFFFFFu || v2 > bv || (v2 == bv && i2 < bi))) {
+                bv = v2;
+                bi = i2;
+            }
+        }
+        float best_v = simd_broadcast(bv, 0u);
+        uint best_i = simd_broadcast(bi, 0u);
+        if (best_i < num_experts) {
+            if (uint(tid) == ki) {
+                my_pick_i = best_i;
+                my_pick_v = (p.apply_softmax != 0u) ? best_v : sig_ptr[best_i];
+            }
+            #pragma unroll
+            for (uint s = 0u; s < 8u; ++s) {
+                if (uint(tid) + 32u * s == best_i) {
+                    rv[s] = as_type<float>(0xff800000u);
+                }
+            }
+        }
+    }
+
+    float sum = 0.0f;
+    for (uint ki = 0u; ki < top_k; ++ki) {
+        sum += simd_broadcast(my_pick_v, ushort(ki));
+    }
+    float norm = (top_k > 1u) ? (1.0f / (sum + 1e-20f)) : 1.0f;
+    if (uint(tid) < top_k) {
+        out_ptr[tid] = float(my_pick_i);
+        out_ptr[top_k + tid] = my_pick_v * norm * p.routed_scaling;
+    }
+}
 "#;
 
 struct GatePipes {
     direct: ComputePipelineState,
     icb: ComputePipelineState,
+    flat_direct: ComputePipelineState,
+    flat_icb: ComputePipelineState,
     spec_direct: ComputePipelineState,
     spec_icb: ComputePipelineState,
 }
@@ -559,6 +663,21 @@ fn gate_pipes() -> Result<&'static GatePipes, String> {
                 .new_compute_pipeline_state(&desc)
                 .map_err(|e| format!("llada2_gate icb pipeline: {e:?}"))?;
 
+            let flat_func = lib
+                .get_function("llada2_group_limited_gate_flat", None)
+                .map_err(|e| format!("llada2_gate get_function(flat): {e:?}"))?;
+            let flat_direct = dev
+                .device
+                .new_compute_pipeline_state_with_function(&flat_func)
+                .map_err(|e| format!("llada2_gate flat pipeline: {e:?}"))?;
+            let flat_desc = ComputePipelineDescriptor::new();
+            flat_desc.set_support_indirect_command_buffers(true);
+            flat_desc.set_compute_function(Some(&flat_func));
+            let flat_icb = dev
+                .device
+                .new_compute_pipeline_state(&flat_desc)
+                .map_err(|e| format!("llada2_gate flat icb pipeline: {e:?}"))?;
+
             let spec_func = lib
                 .get_function("llada2_group_limited_gate_spec", None)
                 .map_err(|e| format!("llada2_gate get_function(spec): {e:?}"))?;
@@ -576,6 +695,8 @@ fn gate_pipes() -> Result<&'static GatePipes, String> {
             Ok(GatePipes {
                 direct,
                 icb,
+                flat_direct,
+                flat_icb,
                 spec_direct,
                 spec_icb,
             })
@@ -629,9 +750,16 @@ impl MetalGpuKernel for Llada2GateMetalGpu {
             return Ok(());
         }
         let spec_budget = resolve_spec_budget(rows, &a);
+        let use_flat = spec_budget == 0
+            && a.n_group == 1
+            && a.topk_group == 1
+            && a.num_experts <= 256
+            && a.top_k <= 32;
         let pipes = gate_pipes()?;
         let p = if spec_budget > 0 {
             &pipes.spec_direct
+        } else if use_flat {
+            &pipes.flat_direct
         } else {
             &pipes.direct
         };
@@ -701,9 +829,16 @@ impl MetalGpuKernel for Llada2GateMetalGpu {
             return Ok(false);
         }
         let spec_budget = resolve_spec_budget(rows, &a);
+        let use_flat = spec_budget == 0
+            && a.n_group == 1
+            && a.topk_group == 1
+            && a.num_experts <= 256
+            && a.top_k <= 32;
         let pipes = gate_pipes()?;
         let p = if spec_budget > 0 {
             &pipes.spec_icb
+        } else if use_flat {
+            &pipes.flat_icb
         } else {
             &pipes.icb
         };

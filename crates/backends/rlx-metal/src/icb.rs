@@ -3193,7 +3193,7 @@ fn encode_head1b_builds(
         enc.dispatch_thread_groups(
             MTLSize {
                 width: j.n_dim as u64,
-                height: nb as u64,
+                height: 1,
                 depth: 1,
             },
             MTLSize {
@@ -3216,7 +3216,8 @@ pub fn kquant_sk_count(m: u32, k: u32, n: u32, scheme: rlx_ir::quant::QuantSchem
     }
     match scheme {
         Q::GgufQ4K | Q::GgufQ5K | Q::GgufQ6K | Q::GgufIQ4XS => {
-            if !crate::backend::encode::ops::kquant_direct_f32() || !k.is_multiple_of(256) {
+            if (m > 1 && !crate::backend::encode::ops::kquant_direct_f32()) || !k.is_multiple_of(256)
+            {
                 return 1;
             }
             let disabled = match scheme {
@@ -5361,8 +5362,9 @@ fn encode_thunk_into_icb(
                             }
                         }
                         if *m <= 8
-                            && (*kdim as usize).is_multiple_of(256)
-                            && rlx_ir::env::var("RLX_Q8_BN16").as_deref() == Some("1")
+                            && *n >= 2048
+                            && (*kdim as usize).is_multiple_of(128)
+                            && rlx_ir::env::var("RLX_Q8_BN16").as_deref() != Some("0")
                         {
                             (
                                 kk.q8_0_mm_f16_m8_k8_bn16.icb(),

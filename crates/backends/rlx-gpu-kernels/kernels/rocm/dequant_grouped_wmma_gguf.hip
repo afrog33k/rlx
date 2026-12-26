@@ -1637,16 +1637,17 @@ extern "C" __global__ void __launch_bounds__(256) gguf_grouped_wmma_f16(
     unsigned int ntile = blockIdx.x - task * nt;
 
     const unsigned int* sc = reinterpret_cast<const unsigned int*>(arena) + scratch_u32_off;
+    unsigned int max_tasks = E + (m + GMMA_GROUPED_BM - 1u) / GMMA_GROUPED_BM;
     unsigned int ntask = sc[0];
-    if (task >= ntask) return;
+    if (task >= ntask || task >= max_tasks) return;
 
     const unsigned int* plan_off = sc + 1u;
     const unsigned int* plan_perm = plan_off + (E + 1u);
-    unsigned int max_tasks = E + (m + GMMA_GROUPED_BM - 1u) / GMMA_GROUPED_BM;
     const unsigned int* task_e = plan_perm + m;
     const unsigned int* task_base = task_e + max_tasks;
 
     unsigned int e = task_e[task];
+    if (e >= E) return;
     unsigned int base = task_base[task];
     unsigned int end = plan_off[e + 1u];
     unsigned int n0 = ntile * GMMA_BN;
@@ -1802,16 +1803,17 @@ extern "C" __global__ void __launch_bounds__(256) gguf_grouped_wmma_f16_s(
     unsigned int task = blockIdx.x / nt;
     unsigned int ntile = blockIdx.x - task * nt;
 
+    unsigned int max_tasks = E + (m + GMMA_GROUPED_BM - 1u) / GMMA_GROUPED_BM;
     unsigned int ntask = plan_buf[0];
-    if (task >= ntask) return;
+    if (task >= ntask || task >= max_tasks) return;
 
     const unsigned int* plan_off = plan_buf + 1u;
     const unsigned int* plan_perm = plan_off + (E + 1u);
-    unsigned int max_tasks = E + (m + GMMA_GROUPED_BM - 1u) / GMMA_GROUPED_BM;
     const unsigned int* task_e = plan_perm + m;
     const unsigned int* task_base = task_e + max_tasks;
 
     unsigned int e = task_e[task];
+    if (e >= E) return;
     unsigned int base = task_base[task];
     unsigned int end = plan_off[e + 1u];
     unsigned int n0 = ntile * GMMA_BN;
@@ -1843,16 +1845,17 @@ extern "C" __global__ void __launch_bounds__(256) gguf_grouped_swiglu_wmma_f16_s
     unsigned int task = blockIdx.x / nt;
     unsigned int ntile = blockIdx.x - task * nt;
 
+    unsigned int max_tasks = E + (m + GMMA_GROUPED_BM - 1u) / GMMA_GROUPED_BM;
     unsigned int ntask = plan_buf[0];
-    if (task >= ntask) return;
+    if (task >= ntask || task >= max_tasks) return;
 
     const unsigned int* plan_off = plan_buf + 1u;
     const unsigned int* plan_perm = plan_off + (E + 1u);
-    unsigned int max_tasks = E + (m + GMMA_GROUPED_BM - 1u) / GMMA_GROUPED_BM;
     const unsigned int* task_e = plan_perm + m;
     const unsigned int* task_base = task_e + max_tasks;
 
     unsigned int e = task_e[task];
+    if (e >= E) return;
     unsigned int base = task_base[task];
     unsigned int end = plan_off[e + 1u];
     unsigned int n0 = ntile * 32u;

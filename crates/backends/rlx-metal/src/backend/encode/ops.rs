@@ -6468,18 +6468,19 @@ pub(crate) fn m8_mma() -> bool {
     rlx_ir::env::flag_or("RLX_METAL_M8_MMA", true)
 }
 
-/// `RLX_METAL_KQUANT_DIRECT_F32=1` (default ON): use direct coalesced FP32
+/// `RLX_METAL_KQUANT_DIRECT_F32=1` (opt-in, default OFF): use direct coalesced FP32
 /// register-dot kernels (`*_mm_f32_sg_tm4/tm8` + Split-K) for `m = 2..=8` on
-/// `Q4_K / Q5_K / Q6_K / IQ4_XS`, eliminating SMEM-MMA barriers & half rounding.
+/// `Q4_K / Q5_K / Q6_K / IQ4_XS`. Default OFF on M2 Ultra because X-shared MMA
+/// (`*_mm_f16_m8*`) avoids redundant per-column X reloads (2.1x-2.3x faster).
 pub(crate) fn kquant_direct_f32() -> bool {
-    rlx_ir::env::var("RLX_METAL_KQUANT_DIRECT_F32").as_deref() != Some("0")
+    rlx_ir::env::flag_or("RLX_METAL_KQUANT_DIRECT_F32", false)
 }
 
-/// `RLX_METAL_Q8_DIRECT_F32=1` (default ON): use direct coalesced FP32
+/// `RLX_METAL_Q8_DIRECT_F32=1` (opt-in, default OFF): use direct coalesced FP32
 /// register-dot `NR0=4` + Split-K kernels for `Q8_0` (`m = 2..=8`) and fused
-/// `Q8_0GateUpSwiGlu` (`m = 1..=8`), eliminating SMEM-MMA barriers & half rounding.
+/// `Q8_0GateUpSwiGlu` (`m = 1..=8`). Default OFF on M2 Ultra so X-shared MMA runs.
 pub(crate) fn q8_direct_f32() -> bool {
-    rlx_ir::env::var("RLX_METAL_Q8_DIRECT_F32").as_deref() != Some("0")
+    rlx_ir::env::flag_or("RLX_METAL_Q8_DIRECT_F32", false)
 }
 
 pub(crate) fn kquant_m8_mma() -> bool {
@@ -6494,10 +6495,10 @@ pub(crate) fn q5k_q8a_enabled() -> bool {
     rlx_ir::env::flag_or("RLX_METAL_Q5K_Q8A", false)
 }
 
-/// `RLX_METAL_HEAD1B=1` (opt-in, default OFF): fuse large-vocab `GgufQ6K` LM head (`n >= 65536`,
-/// `m <= 8`) + `TopK { k: 1 }` into a 2-bit FWHT shortlist + exact FP32 `Q6_K` rescore.
+/// `RLX_METAL_HEAD1B=1` (default ON, opt-out `=0`): fuse large-vocab `GgufQ6K` LM head
+/// (`n >= 65536`, `m <= 8`) + `TopK { k: 1 }` into a 2-bit FWHT shortlist + exact FP32 `Q6_K` rescore.
 pub(crate) fn head1b_enabled() -> bool {
-    rlx_ir::env::flag_or("RLX_METAL_HEAD1B", false)
+    rlx_ir::env::flag_or("RLX_METAL_HEAD1B", true)
 }
 
 /// Minimum output vocab `N` for [`head1b_enabled`] fusion (`RLX_METAL_HEAD1B_MIN_N`, default `65536`).
@@ -6512,15 +6513,12 @@ pub(crate) fn head1b_min_n() -> u32 {
 }
 
 /// Minimum output columns `N` for wide 32-col `kquant_m8` MMA kernel (`*mm_f16_m8`).
-/// Override with `RLX_METAL_KQUANT_WIDE_MIN` (default `16384`).
+/// Override with `RLX_METAL_KQUANT_WIDE_MIN` (default `8192`).
 pub(crate) fn kquant_m8_wide_min() -> u32 {
-    static VAL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *VAL.get_or_init(|| {
-        rlx_ir::env::var("RLX_METAL_KQUANT_WIDE_MIN")
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(16384)
-    })
+    rlx_ir::env::var("RLX_METAL_KQUANT_WIDE_MIN")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(8192)
 }
 
 /// `RLX_METAL_STEEL_GEMM=1`: take the steel `2×2` warp-tiled F16 GEMMs (bank-
@@ -6818,7 +6816,7 @@ pub fn prefill_mps_min_macs() -> u64 {
 pub fn prefill_mps_min_n() -> usize {
     rlx_ir::env::var("RLX_METAL_PREFILL_MPS_MIN_N")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(512)
+        .unwrap_or(256)
 }
 
 /// Shared eligibility predicate for `MPSMatrixMultiplication` F16 prefill matmul
@@ -7232,7 +7230,7 @@ pub(crate) fn encode_q6k_head1b_argmax_wb(
     enc.dispatch_thread_groups(
         crate::mtl::MTLSize {
             width: n_u32 as u64,
-            height: nb as u64,
+            height: 1,
             depth: 1,
         },
         crate::mtl::MTLSize {
@@ -7407,8 +7405,10 @@ pub(crate) fn encode_q8_0_mm_f16_m8_k4_wb(
         enc.memory_barrier_buffers();
         return;
     }
-    let use_bn16 =
-        m_dim <= 8 && k_dim.is_multiple_of(256) && rlx_ir::env::var("RLX_Q8_BN16").as_deref() == Some("1");
+    let use_bn16 = m_dim <= 8
+        && n_dim >= 2048
+        && k_dim.is_multiple_of(128)
+        && rlx_ir::env::var("RLX_Q8_BN16").as_deref() != Some("0");
     enc.set_compute_pipeline_state(if m_dim > 8 {
         &k.q8_0_mm_f16_m16_k4
     } else if use_bn16 {

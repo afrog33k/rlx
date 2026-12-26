@@ -629,6 +629,12 @@ pub fn run_dequant_grouped_matmul_gguf_wmma_opt(
     let idx_s_u = idx_row_stride.max(1) as u32;
     let x_div_u = x_row_div.max(1) as u32;
 
+    // Resolve/compile the consumer WMMA kernel BEFORE writing the shared grouped plan
+    // scratch buffer so a first-call hipRTC compile never opens a race window between
+    // `gguf_grouped_plan_buf` and `gguf_grouped_wmma_f16_s`.
+    let wmma_kernel =
+        crate::kernels::gguf_wmma_specialized_kernel(ctx, 5, scheme_id, "gguf_grouped_wmma_f16_s");
+
     let (mut plan_ptr, dedicated_plan) = match ctx.grouped_plan_scratch_ptr(plan_u32) {
         Some(ptr) => (ptr, true),
         None => (buffer.ptr + scratch_byte_off as u64, false),
@@ -666,7 +672,7 @@ pub fn run_dequant_grouped_matmul_gguf_wmma_opt(
         &x_div_u as *const _ as *mut c_void,
     ];
     unsafe {
-        crate::kernels::gguf_wmma_specialized_kernel(ctx, 5, scheme_id, "gguf_grouped_wmma_f16_s")
+        wmma_kernel
             .launch_checked(
                 stream,
                 (max_tasks * nt, 1, 1),
@@ -719,6 +725,16 @@ pub fn run_dequant_grouped_swiglu_gguf_wmma_opt(
     let idx_s_u = idx_row_stride.max(1) as u32;
     let x_div_u = x_row_div.max(1) as u32;
 
+    // Resolve/compile the consumer WMMA kernel BEFORE writing the shared grouped plan
+    // scratch buffer so a first-call hipRTC compile never opens a race window between
+    // `gguf_grouped_plan_buf` and `gguf_grouped_swiglu_wmma_f16_s`.
+    let wmma_kernel = crate::kernels::gguf_wmma_specialized_kernel(
+        ctx,
+        6,
+        scheme_id,
+        "gguf_grouped_swiglu_wmma_f16_s",
+    );
+
     let (mut plan_ptr, dedicated_plan) = match ctx.grouped_plan_scratch_ptr(plan_u32) {
         Some(ptr) => (ptr, true),
         None => (buffer.ptr + scratch_byte_off as u64, false),
@@ -757,20 +773,15 @@ pub fn run_dequant_grouped_swiglu_gguf_wmma_opt(
         &x_div_u as *const _ as *mut c_void,
     ];
     unsafe {
-        crate::kernels::gguf_wmma_specialized_kernel(
-            ctx,
-            6,
-            scheme_id,
-            "gguf_grouped_swiglu_wmma_f16_s",
-        )
-        .launch_checked(
-            stream,
-            (max_tasks * nt, 1, 1),
-            (256, 1, 1),
-            0,
-            &mut wmma_params,
-        )
-        .expect("rlx-rocm: gguf_grouped_swiglu_wmma_f16_s launch failed");
+        wmma_kernel
+            .launch_checked(
+                stream,
+                (max_tasks * nt, 1, 1),
+                (256, 1, 1),
+                0,
+                &mut wmma_params,
+            )
+            .expect("rlx-rocm: gguf_grouped_swiglu_wmma_f16_s launch failed");
     }
     dedicated_plan
 }
@@ -8904,6 +8915,11 @@ mod swiglu_routed_tests {
         }
     }
 
+    fn lock_grouped_plan_test() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn gguf_grouped_wmma_f16_parity_all_schemes() {
         let Some(ctx) = crate::device::rocm_context() else {
@@ -8912,6 +8928,9 @@ mod swiglu_routed_tests {
         if !super::rocm_wmma_arch_supported() {
             return;
         }
+        // Serialize tests sharing `ctx.grouped_plan_scratch` on `ctx.default_stream`
+        // under default parallel `cargo test` so E=8 and E=16 plans cannot interleave.
+        let _plan_guard = lock_grouped_plan_test();
         let (m, k, n, num_experts) = (128usize, 512usize, 128usize, 8usize);
         let schemes = [
             (0u32, rlx_ir::quant::QuantScheme::GgufQ4K),
@@ -9532,6 +9551,9 @@ mod swiglu_routed_tests {
         if !super::rocm_wmma_arch_supported() {
             return;
         }
+        // Serialize tests sharing `ctx.grouped_plan_scratch` on `ctx.default_stream`
+        // under default parallel `cargo test` so E=8 and E=16 plans cannot interleave.
+        let _plan_guard = lock_grouped_plan_test();
         let (m, k, n, num_experts) = (128usize, 512usize, 128usize, 16usize);
         let x_row_div = 4usize;
         let x_src_rows = m / x_row_div;
