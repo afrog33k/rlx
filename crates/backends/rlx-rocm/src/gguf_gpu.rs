@@ -9248,29 +9248,17 @@ mod swiglu_routed_tests {
                     .collect();
                 let w_host = make_wmma_test_weights(scheme, n, k);
                 let mut cpu_out = vec![0.0f32; m * n];
-                // Compute exact FP32 reference via `dequant_block` (avoids rlx_cpu's
-                // m==1 Q4_K Q8_K-quantized-activation shortcut which adds ~0.6% quant error).
-                let blk_elems = scheme.gguf_block_size() as usize;
-                let blk_bytes = scheme.gguf_block_bytes() as usize;
-                let row_blks = k / blk_elems;
-                let mut blk_f32 = [0.0f32; 256];
-                for j in 0..n {
-                    for b in 0..row_blks {
-                        let off = (j * row_blks + b) * blk_bytes;
-                        rlx_cpu::gguf_matmul::dequant_block(
-                            scheme,
-                            &w_host[off..off + blk_bytes],
-                            &mut blk_f32[..blk_elems],
-                        );
-                        for r in 0..m {
-                            let mut acc = 0.0f32;
-                            let x_base = r * k + b * blk_elems;
-                            for e in 0..blk_elems {
-                                acc += x_host[x_base + e] * blk_f32[e];
-                            }
-                            cpu_out[r * n + j] += acc;
-                        }
-                    }
+                if m == 1 {
+                    // Use m=2 serial path to get exact FP32 reference (avoids rlx_cpu's
+                    // m==1 Q4_K Q8_K-quantized-activation shortcut with ~0.6% quant error).
+                    let mut x2 = Vec::with_capacity(2 * k);
+                    x2.extend_from_slice(&x_host);
+                    x2.extend_from_slice(&x_host);
+                    let mut out2 = vec![0.0f32; 2 * n];
+                    rlx_cpu::gguf_matmul::gguf_matmul_bt_serial(&x2, &w_host, &mut out2, 2, k, n, scheme);
+                    cpu_out.copy_from_slice(&out2[..n]);
+                } else {
+                    rlx_cpu::gguf_matmul::gguf_matmul_bt_serial(&x_host, &w_host, &mut cpu_out, m, k, n, scheme);
                 }
 
                 let x_bytes = m * k * 4;
@@ -9343,29 +9331,17 @@ mod swiglu_routed_tests {
                     .collect();
                 let w_host = make_wmma_test_weights(scheme, n, k);
                 let mut cpu_out = vec![0.0f32; m * n];
-                // Compute exact FP32 reference via `dequant_block` (avoids rlx_cpu's
-                // m==1 Q4_K Q8_K-quantized-activation shortcut which adds ~0.6% quant error).
-                let blk_elems = scheme.gguf_block_size() as usize;
-                let blk_bytes = scheme.gguf_block_bytes() as usize;
-                let row_blks = k / blk_elems;
-                let mut blk_f32 = [0.0f32; 256];
-                for j in 0..n {
-                    for b in 0..row_blks {
-                        let off = (j * row_blks + b) * blk_bytes;
-                        rlx_cpu::gguf_matmul::dequant_block(
-                            scheme,
-                            &w_host[off..off + blk_bytes],
-                            &mut blk_f32[..blk_elems],
-                        );
-                        for r in 0..m {
-                            let mut acc = 0.0f32;
-                            let x_base = r * k + b * blk_elems;
-                            for e in 0..blk_elems {
-                                acc += x_host[x_base + e] * blk_f32[e];
-                            }
-                            cpu_out[r * n + j] += acc;
-                        }
-                    }
+                if m == 1 {
+                    // Use m=2 serial path to get exact FP32 reference (avoids rlx_cpu's
+                    // m==1 Q4_K Q8_K-quantized-activation shortcut with ~0.6% quant error).
+                    let mut x2 = Vec::with_capacity(2 * k);
+                    x2.extend_from_slice(&x_host);
+                    x2.extend_from_slice(&x_host);
+                    let mut out2 = vec![0.0f32; 2 * n];
+                    rlx_cpu::gguf_matmul::gguf_matmul_bt_serial(&x2, &w_host, &mut out2, 2, k, n, scheme);
+                    cpu_out.copy_from_slice(&out2[..n]);
+                } else {
+                    rlx_cpu::gguf_matmul::gguf_matmul_bt_serial(&x_host, &w_host, &mut cpu_out, m, k, n, scheme);
                 }
                 let x_bytes = m * k * 4;
                 let w_byte_off = x_bytes.next_multiple_of(16);
@@ -10001,29 +9977,17 @@ mod swiglu_routed_tests {
                     .collect();
                 let w_host = make_wmma_test_weights(scheme, n, k);
                 let mut cpu_out = vec![0.0f32; m * n];
-                // Compute exact FP32 reference via `dequant_block` (avoids rlx_cpu's
-                // m==1 Q4_K Q8_K-quantized-activation shortcut which adds ~0.6% quant error).
-                let blk_elems = scheme.gguf_block_size() as usize;
-                let blk_bytes = scheme.gguf_block_bytes() as usize;
-                let row_blks = k / blk_elems;
-                let mut blk_f32 = [0.0f32; 256];
-                for j in 0..n {
-                    for b in 0..row_blks {
-                        let off = (j * row_blks + b) * blk_bytes;
-                        rlx_cpu::gguf_matmul::dequant_block(
-                            scheme,
-                            &w_host[off..off + blk_bytes],
-                            &mut blk_f32[..blk_elems],
-                        );
-                        for r in 0..m {
-                            let mut acc = 0.0f32;
-                            let x_base = r * k + b * blk_elems;
-                            for e in 0..blk_elems {
-                                acc += x_host[x_base + e] * blk_f32[e];
-                            }
-                            cpu_out[r * n + j] += acc;
-                        }
-                    }
+                if m == 1 {
+                    // Use m=2 serial path to get exact FP32 reference (avoids rlx_cpu's
+                    // m==1 Q4_K Q8_K-quantized-activation shortcut with ~0.6% quant error).
+                    let mut x2 = Vec::with_capacity(2 * k);
+                    x2.extend_from_slice(&x_host);
+                    x2.extend_from_slice(&x_host);
+                    let mut out2 = vec![0.0f32; 2 * n];
+                    rlx_cpu::gguf_matmul::gguf_matmul_bt_serial(&x2, &w_host, &mut out2, 2, k, n, scheme);
+                    cpu_out.copy_from_slice(&out2[..n]);
+                } else {
+                    rlx_cpu::gguf_matmul::gguf_matmul_bt_serial(&x_host, &w_host, &mut cpu_out, m, k, n, scheme);
                 }
                 let x_bytes = m * k * 4;
                 let w_off = x_bytes.next_multiple_of(16);
