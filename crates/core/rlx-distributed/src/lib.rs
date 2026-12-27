@@ -72,9 +72,16 @@ pub use rlx_driver::{
 // ── Graph-node seam + shared weight source ──
 pub use graph::{NamedTensor, Pipeline, Stage, StageRunner};
 pub use session_fabric::{
-    FabricTransferStats, RLXACK_MAGIC, RLXSNAP_MAGIC, SESSION_FABRIC_TAG_BASE, SnapshotAck,
-    SnapshotFrame, fnv1a_64, pull_snapshot_transport, push_snapshot_transport, read_snapshot_ack,
-    read_snapshot_frame, write_snapshot_ack, write_snapshot_frame,
+    ChunkedSnapshotReceiver, ChunkedSnapshotSender, DEFAULT_STREAM_CHUNK_BYTES,
+    DEFAULT_TCP_SOCKBUF_BYTES, FabricTransferStats, MAX_CHUNK_PAYLOAD_BYTES, MAX_MODEL_ID_BYTES,
+    MAX_SNAPSHOT_BYTES, MAX_STREAM_CHUNKS, RLXACK_MAGIC, RLXSNAP_MAGIC, RLXSNAP2_KIND_CHUNK,
+    RLXSNAP2_KIND_END_OF_SESSION, RLXSNAP2_MAGIC, ReceivedStreamSession,
+    SESSION_FABRIC_STREAM_TAG_BASE, SESSION_FABRIC_TAG_BASE, SessionTcpPool, SnapshotAck,
+    SnapshotChunkFrame, SnapshotChunkHeader, SnapshotFrame, SnapshotStreamFrameKind, fnv1a_64,
+    fnv1a_64_update, pull_snapshot_chunked_transport, pull_snapshot_transport,
+    push_snapshot_chunked_transport, push_snapshot_transport, read_chunk_frame,
+    read_chunk_frame_after_magic, read_snapshot_ack, read_snapshot_frame, tune_tcp_stream,
+    write_chunk_frame, write_end_of_session_frame, write_snapshot_ack, write_snapshot_frame,
 };
 pub use source::{Param, ParamSource};
 
