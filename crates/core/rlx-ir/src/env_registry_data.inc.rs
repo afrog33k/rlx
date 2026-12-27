@@ -6617,6 +6617,15 @@
         layer: EnvLayer::Backend("rocm"),
     },
     EnvVarEntry {
+        name: "RLX_ROCM_SHARED_PARAMS",
+        group: "rocm",
+        summary: "Back shared parameters with one HIP VMM region across graphs to avoid parameter duplication",
+        kind: EnvKind::Bool,
+        stability: EnvStability::Internal,
+        aliases: &[],
+        layer: EnvLayer::Backend("rocm"),
+    },
+    EnvVarEntry {
         name: "RLX_ROCM_SSM_HOST_FALLBACK",
         group: "rocm",
         summary: "Force SSM ops onto the host on ROCm",
