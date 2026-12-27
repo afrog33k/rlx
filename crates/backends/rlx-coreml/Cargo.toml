@@ -19,6 +19,9 @@ default = []
 # inference builds keep the lean lowering surface and pay zero cost. Enabled
 # transitively by `rlx-runtime`'s own `training` feature.
 training = []
+# Experimental direct AppleNeuralEngine.framework private SPI (_ANEInMemoryModel,
+# _ANERequest, IOSurface, dual-ANE kANEFAneInstanceHint). Off by default.
+experimental-raw-ane = []
 
 [dependencies]
 rlx-ir = { workspace = true }
