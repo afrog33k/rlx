@@ -220,27 +220,47 @@ fn write_wire_floats_into(dst: &mut [u8], vals: &[f32], fmt: SnapshotWireFormat)
                 .zip(q_bytes.chunks_mut(SESSION_SNAPSHOT_Q8_BLOCK))
                 .enumerate()
             {
+                let mut sum_check = 0.0f32;
                 let mut max_abs = 0.0f32;
                 for &x in chunk {
                     let ax = x.abs();
-                    if ax.is_finite() && ax > max_abs {
-                        max_abs = ax;
-                    }
+                    sum_check += ax;
+                    max_abs = max_abs.max(ax);
                 }
-                let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 0.0 };
-                scales_bytes[bi * 4..(bi + 1) * 4].copy_from_slice(&scale.to_le_bytes());
-                if scale > 0.0 {
-                    let inv = 127.0 / max_abs;
-                    for (&x, q_out) in chunk.iter().zip(q_chunk.iter_mut()) {
-                        let q = if x.is_finite() {
-                            (x * inv).round().clamp(-127.0, 127.0) as i8
-                        } else {
-                            0i8
-                        };
-                        *q_out = q as u8;
+                if sum_check.is_finite() {
+                    let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 0.0 };
+                    scales_bytes[bi * 4..(bi + 1) * 4].copy_from_slice(&scale.to_le_bytes());
+                    if scale > 0.0 {
+                        let inv = 127.0 / max_abs;
+                        for (&x, q_out) in chunk.iter().zip(q_chunk.iter_mut()) {
+                            *q_out = ((x * inv).round().clamp(-127.0, 127.0) as i8) as u8;
+                        }
+                    } else {
+                        q_chunk.fill(0);
                     }
                 } else {
-                    q_chunk.fill(0);
+                    let mut finite_max = 0.0f32;
+                    for &x in chunk {
+                        let ax = x.abs();
+                        if ax.is_finite() && ax > finite_max {
+                            finite_max = ax;
+                        }
+                    }
+                    let scale = if finite_max > 0.0 { finite_max / 127.0 } else { 0.0 };
+                    scales_bytes[bi * 4..(bi + 1) * 4].copy_from_slice(&scale.to_le_bytes());
+                    if scale > 0.0 {
+                        let inv = 127.0 / finite_max;
+                        for (&x, q_out) in chunk.iter().zip(q_chunk.iter_mut()) {
+                            let q = if x.is_finite() {
+                                (x * inv).round().clamp(-127.0, 127.0) as i8
+                            } else {
+                                0i8
+                            };
+                            *q_out = q as u8;
+                        }
+                    } else {
+                        q_chunk.fill(0);
+                    }
                 }
             }
         }
@@ -528,6 +548,19 @@ pub struct SessionWireView<'a> {
     pub total_floats: usize,
 }
 
+pub struct SessionWireExportParts<'a> {
+    pub past_len: usize,
+    pub layers_k: &'a [&'a [f32]],
+    pub layers_v: &'a [&'a [f32]],
+    pub layers_kv_base: &'a [usize],
+    pub tokens: &'a [u32],
+    pub extra_tensors: &'a [(&'a str, &'a [f32])],
+    pub u32_vecs: &'a [(&'a str, &'a [u32])],
+    pub scalars: &'a [(&'a str, u64)],
+    pub last_logits: Option<&'a [f32]>,
+    pub has_extra: bool,
+}
+
 impl SessionSnapshot {
     pub fn new(kv: crate::kv_cache::LayerKvCache, tokens: Vec<u32>) -> Self {
         Self {
@@ -571,49 +604,47 @@ impl SessionSnapshot {
         out
     }
 
-    /// Serialize this snapshot into `out` using `fmt`, retaining `out`'s high-water
-    /// length/capacity (only calling `resize` when `total_bytes > out.len()`).
-    /// Returns the number of wire bytes written (`&out[..returned]`).
-    pub fn to_wire_bytes_with_format_into(
-        &self,
+    /// Serialize borrowed snapshot slices directly into `out` using `fmt`,
+    /// avoiding any intermediate owned [`SessionSnapshot`] copy.
+    pub fn write_wire_parts_into(
+        parts: &SessionWireExportParts<'_>,
         fmt: SnapshotWireFormat,
         out: &mut Vec<u8>,
     ) -> usize {
-        let n_layers = self.kv.layers_k.len();
+        let n_layers = parts.layers_k.len();
         assert_eq!(
-            self.kv.layers_v.len(),
+            parts.layers_v.len(),
             n_layers,
             "RLXQ4SN1 requires matching layers_k and layers_v lengths"
         );
-        let n_kv_base = self.kv.layers_kv_base.len();
-        let flags = u32::from(self.extra.is_some()) | fmt.flag_bits();
+        let n_kv_base = parts.layers_kv_base.len();
+        let flags = u32::from(parts.has_extra) | fmt.flag_bits();
         let kv_fmt = fmt.resolve_tensor_format(true);
 
         let mut total_bytes = 8 + 4 * 4 + 2 * 8;
         total_bytes += n_layers * 16;
         let mut total_floats = 0usize;
-        for (k, v) in self.kv.layers_k.iter().zip(self.kv.layers_v.iter()) {
+        for (k, v) in parts.layers_k.iter().zip(parts.layers_v.iter()) {
             total_floats += k.len() + v.len();
             total_bytes +=
                 wire_floats_byte_len(k.len(), kv_fmt) + wire_floats_byte_len(v.len(), kv_fmt);
         }
         total_bytes += n_kv_base * std::mem::size_of::<u64>();
-        total_bytes += self.tokens.len() * std::mem::size_of::<u32>();
-        if let Some(ref ex) = self.extra {
+        total_bytes += parts.tokens.len() * std::mem::size_of::<u32>();
+        if parts.has_extra {
             total_bytes += 13;
-            for (name, t) in &ex.tensors {
+            for &(name, t) in parts.extra_tensors {
                 let tfmt = fmt.resolve_tensor_format(name.starts_with("dflash.kv."));
                 total_floats += t.len();
                 total_bytes += 4 + name.len() + 8 + wire_floats_byte_len(t.len(), tfmt);
             }
-            for (name, v) in &ex.u32_vecs {
+            for &(name, v) in parts.u32_vecs {
                 total_bytes += 4 + name.len() + 8 + v.len() * std::mem::size_of::<u32>();
             }
-            for (name, _) in &ex.scalars {
+            for &(name, _) in parts.scalars {
                 total_bytes += 4 + name.len() + 8;
             }
-            if let Some(ref l) = ex.last_logits {
-                // Keep last_logits in f32 (< 1 MiB) so first-token greedy argmax matches exactly.
+            if let Some(l) = parts.last_logits {
                 total_bytes += 8 + l.len() * std::mem::size_of::<f32>();
             }
         }
@@ -631,60 +662,68 @@ impl SessionSnapshot {
             u32::try_from(n_kv_base).expect("RLXQ4SN1 kv_base count exceeds u32::MAX"),
         ];
         write_cursor_le(dst_all, &mut pos, &hdr_u32);
-        let hdr_u64 = [self.kv.past_len as u64, self.tokens.len() as u64];
+        let hdr_u64 = [parts.past_len as u64, parts.tokens.len() as u64];
         write_cursor_le(dst_all, &mut pos, &hdr_u64);
 
-        let n_extra_tensors = self.extra.as_ref().map_or(0, |ex| ex.tensors.len());
+        let n_extra_tensors = if parts.has_extra {
+            parts.extra_tensors.len()
+        } else {
+            0
+        };
         let mut tasks: Vec<(&[f32], usize, usize, SnapshotWireFormat)> =
             Vec::with_capacity(n_layers * 2 + n_extra_tensors);
 
-        for (k, v) in self.kv.layers_k.iter().zip(self.kv.layers_v.iter()) {
+        for (&k, &v) in parts.layers_k.iter().zip(parts.layers_v.iter()) {
             let kv_lens = [k.len() as u64, v.len() as u64];
             write_cursor_le(dst_all, &mut pos, &kv_lens);
             let k_blen = wire_floats_byte_len(k.len(), kv_fmt);
             if k_blen > 0 {
-                tasks.push((k.as_slice(), pos, k_blen, kv_fmt));
+                tasks.push((k, pos, k_blen, kv_fmt));
                 pos += k_blen;
             }
             let v_blen = wire_floats_byte_len(v.len(), kv_fmt);
             if v_blen > 0 {
-                tasks.push((v.as_slice(), pos, v_blen, kv_fmt));
+                tasks.push((v, pos, v_blen, kv_fmt));
                 pos += v_blen;
             }
         }
 
-        let bases: Vec<u64> = self.kv.layers_kv_base.iter().map(|&x| x as u64).collect();
-        write_cursor_le(dst_all, &mut pos, &bases);
-        write_cursor_le(dst_all, &mut pos, &self.tokens);
+        for &b in parts.layers_kv_base {
+            write_cursor_le(dst_all, &mut pos, &[b as u64]);
+        }
+        write_cursor_le(dst_all, &mut pos, parts.tokens);
 
-        if let Some(ref ex) = self.extra {
+        if parts.has_extra {
             let counts = [
-                u32::try_from(ex.tensors.len()).expect("RLXQ4SN1 tensor count exceeds u32::MAX"),
-                u32::try_from(ex.u32_vecs.len()).expect("RLXQ4SN1 u32_vec count exceeds u32::MAX"),
-                u32::try_from(ex.scalars.len()).expect("RLXQ4SN1 scalar count exceeds u32::MAX"),
+                u32::try_from(parts.extra_tensors.len())
+                    .expect("RLXQ4SN1 tensor count exceeds u32::MAX"),
+                u32::try_from(parts.u32_vecs.len())
+                    .expect("RLXQ4SN1 u32_vec count exceeds u32::MAX"),
+                u32::try_from(parts.scalars.len())
+                    .expect("RLXQ4SN1 scalar count exceeds u32::MAX"),
             ];
             write_cursor_le(dst_all, &mut pos, &counts);
-            for (name, t) in &ex.tensors {
+            for &(name, t) in parts.extra_tensors {
                 write_cursor_str(dst_all, &mut pos, name);
                 write_cursor_le(dst_all, &mut pos, &[t.len() as u64]);
                 let tfmt = fmt.resolve_tensor_format(name.starts_with("dflash.kv."));
                 let blen = wire_floats_byte_len(t.len(), tfmt);
                 if blen > 0 {
-                    tasks.push((t.as_slice(), pos, blen, tfmt));
+                    tasks.push((t, pos, blen, tfmt));
                     pos += blen;
                 }
             }
-            for (name, v) in &ex.u32_vecs {
+            for &(name, v) in parts.u32_vecs {
                 write_cursor_str(dst_all, &mut pos, name);
                 write_cursor_le(dst_all, &mut pos, &[v.len() as u64]);
                 write_cursor_le(dst_all, &mut pos, v);
             }
-            for (name, val) in &ex.scalars {
+            for &(name, val) in parts.scalars {
                 write_cursor_str(dst_all, &mut pos, name);
-                write_cursor_le(dst_all, &mut pos, &[*val]);
+                write_cursor_le(dst_all, &mut pos, &[val]);
             }
-            match ex.last_logits {
-                Some(ref logits) => {
+            match parts.last_logits {
+                Some(logits) => {
                     write_cursor_bytes(dst_all, &mut pos, &[1u8]);
                     write_cursor_le(dst_all, &mut pos, &[logits.len() as u64]);
                     write_cursor_le(dst_all, &mut pos, logits);
@@ -704,7 +743,6 @@ impl SessionSnapshot {
             return total_bytes;
         }
 
-        // Split disjoint mutable destination slices without unsafe, then balance across workers.
         let mut jobs: Vec<(&[f32], &mut [u8], SnapshotWireFormat)> = Vec::with_capacity(tasks.len());
         let mut cursor = dst_all;
         let mut base = 0usize;
@@ -741,6 +779,60 @@ impl SessionSnapshot {
             }
         });
         total_bytes
+    }
+
+    /// Serialize this snapshot into `out` using `fmt`, retaining `out`'s high-water
+    /// length/capacity (only calling `resize` when `total_bytes > out.len()`).
+    /// Returns the number of wire bytes written (`&out[..returned]`).
+    pub fn to_wire_bytes_with_format_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> usize {
+        let layers_k: Vec<&[f32]> = self.kv.layers_k.iter().map(Vec::as_slice).collect();
+        let layers_v: Vec<&[f32]> = self.kv.layers_v.iter().map(Vec::as_slice).collect();
+        let extra_tensors: Vec<(&str, &[f32])> = self
+            .extra
+            .as_ref()
+            .map(|ex| {
+                ex.tensors
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_slice()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let u32_vecs: Vec<(&str, &[u32])> = self
+            .extra
+            .as_ref()
+            .map(|ex| {
+                ex.u32_vecs
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_slice()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let scalars: Vec<(&str, u64)> = self
+            .extra
+            .as_ref()
+            .map(|ex| ex.scalars.iter().map(|(k, v)| (k.as_str(), *v)).collect())
+            .unwrap_or_default();
+        let last_logits = self
+            .extra
+            .as_ref()
+            .and_then(|ex| ex.last_logits.as_deref());
+        let parts = SessionWireExportParts {
+            past_len: self.kv.past_len,
+            layers_k: &layers_k,
+            layers_v: &layers_v,
+            layers_kv_base: &self.kv.layers_kv_base,
+            tokens: &self.tokens,
+            extra_tensors: &extra_tensors,
+            u32_vecs: &u32_vecs,
+            scalars: &scalars,
+            last_logits,
+            has_extra: self.extra.is_some(),
+        };
+        Self::write_wire_parts_into(&parts, fmt, out)
     }
 
     /// Deserialize `RLXQ4SN1` binary wire framing (`F32`, `Bf16`, `Q8`, or `Hybrid`) into a [`SessionSnapshot`].
@@ -1372,6 +1464,35 @@ pub trait LmRunner: Send {
         self.export_session()
     }
 
+    /// Zero-copy serialize this runner's live session directly into `out`.
+    fn export_session_wire_into(
+        &self,
+        _fmt: SnapshotWireFormat,
+        _out: &mut Vec<u8>,
+    ) -> Option<usize> {
+        None
+    }
+
+    /// Zero-copy serialize ONLY captured `dflash.taps` pre-seed metadata into `out`
+    /// for pipelined RDMA overlap with target KV transfer.
+    fn export_taps_preseed_wire_into(
+        &self,
+        _fmt: SnapshotWireFormat,
+        _out: &mut Vec<u8>,
+    ) -> Option<usize> {
+        None
+    }
+
+    /// Zero-copy serialize session without duplicating `dflash.taps` (after
+    /// [`Self::export_taps_preseed_wire_into`]). Defaults to full wire export.
+    fn export_session_wire_without_taps_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> Option<usize> {
+        self.export_session_wire_into(fmt, out)
+    }
+
     /// Restore a previously exported session so generation resumes from a
     /// cached prefix. Returns `true` if applied.
     fn restore_session(&mut self, _snap: &SessionSnapshot) -> bool {
@@ -1418,6 +1539,11 @@ pub trait LmRunner: Send {
             "this LmRunner does not support multimodal generation"
         ))
     }
+}
+
+/// Zero-copy receiver source for pipelined two-stage `RLXQ4SN1` session imports.
+pub trait WirePayloadSource: Send {
+    fn recv_payload(&mut self) -> std::result::Result<(&[u8], f64), String>;
 }
 
 /// Beam search from `first` (the logits after the prompt). Each step every
@@ -1563,6 +1689,30 @@ impl LmRunner for Box<dyn LmRunner> {
 
     fn export_session_into(&self, recycle: &mut Vec<Vec<f32>>) -> Option<SessionSnapshot> {
         (**self).export_session_into(recycle)
+    }
+
+    fn export_session_wire_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> Option<usize> {
+        (**self).export_session_wire_into(fmt, out)
+    }
+
+    fn export_taps_preseed_wire_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> Option<usize> {
+        (**self).export_taps_preseed_wire_into(fmt, out)
+    }
+
+    fn export_session_wire_without_taps_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> Option<usize> {
+        (**self).export_session_wire_without_taps_into(fmt, out)
     }
 
     fn restore_session(&mut self, snap: &SessionSnapshot) -> bool {
@@ -1814,6 +1964,30 @@ impl<R: LmRunner> LmRunner for HostDriven<R> {
 
     fn export_session_into(&self, recycle: &mut Vec<Vec<f32>>) -> Option<SessionSnapshot> {
         self.inner.export_session_into(recycle)
+    }
+
+    fn export_session_wire_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> Option<usize> {
+        self.inner.export_session_wire_into(fmt, out)
+    }
+
+    fn export_taps_preseed_wire_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> Option<usize> {
+        self.inner.export_taps_preseed_wire_into(fmt, out)
+    }
+
+    fn export_session_wire_without_taps_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> Option<usize> {
+        self.inner.export_session_wire_without_taps_into(fmt, out)
     }
 
     fn restore_session(&mut self, snap: &SessionSnapshot) -> bool {
@@ -3125,6 +3299,69 @@ mod snapshot_wire_tests {
                 let mut out = vec![0.0f32; lw.count];
                 decode_wire_floats_into_slice(lw.src, &mut out, lw.fmt);
                 assert_f32_bits_eq(&out, dex.last_logits.as_ref().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn write_wire_parts_into_and_branchless_q8_match_to_wire_bytes_exact() {
+        let mut snap = make_synthetic_snapshot(2, 40_000, 20_000);
+        // Inject zeros, NaN, +/-Inf blocks into layer 0 to verify branchless Q8 fallback parity.
+        snap.kv.layers_k[0][0..64].fill(0.0);
+        snap.kv.layers_k[0][64] = f32::NAN;
+        snap.kv.layers_k[0][65] = f32::INFINITY;
+        snap.kv.layers_k[0][66] = f32::NEG_INFINITY;
+
+        for fmt in [
+            SnapshotWireFormat::F32,
+            SnapshotWireFormat::Bf16,
+            SnapshotWireFormat::Q8,
+            SnapshotWireFormat::Hybrid,
+        ] {
+            let expected = snap.to_wire_bytes_with_format(fmt);
+            let mut got_buf = Vec::new();
+            let layers_k: Vec<&[f32]> = snap.kv.layers_k.iter().map(Vec::as_slice).collect();
+            let layers_v: Vec<&[f32]> = snap.kv.layers_v.iter().map(Vec::as_slice).collect();
+            let ex = snap.extra.as_ref().unwrap();
+            let extra_tensors: Vec<(&str, &[f32])> = ex
+                .tensors
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_slice()))
+                .collect();
+            let u32_vecs: Vec<(&str, &[u32])> = ex
+                .u32_vecs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_slice()))
+                .collect();
+            let scalars: Vec<(&str, u64)> =
+                ex.scalars.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+            let parts = SessionWireExportParts {
+                past_len: snap.kv.past_len,
+                layers_k: &layers_k,
+                layers_v: &layers_v,
+                layers_kv_base: &snap.kv.layers_kv_base,
+                tokens: &snap.tokens,
+                extra_tensors: &extra_tensors,
+                u32_vecs: &u32_vecs,
+                scalars: &scalars,
+                last_logits: ex.last_logits.as_deref(),
+                has_extra: true,
+            };
+            let n = SessionSnapshot::write_wire_parts_into(&parts, fmt, &mut got_buf);
+            assert_eq!(n, expected.len());
+            assert_eq!(&got_buf[..n], expected.as_slice());
+
+            // Also verify NaN/Inf fallback block quantizes NaN/Inf to 0 without tainting finite siblings.
+            if fmt == SnapshotWireFormat::Q8 {
+                let dec = SessionSnapshot::from_wire_bytes(&got_buf[..n]).expect("decode nan/inf");
+                assert!(dec.kv.layers_k[0][0..64].iter().all(|&x| x == 0.0));
+                assert_eq!(dec.kv.layers_k[0][64], 0.0);
+                assert_eq!(dec.kv.layers_k[0][65], 0.0);
+                assert_eq!(dec.kv.layers_k[0][66], 0.0);
+                assert!(
+                    (dec.kv.layers_k[0][67] - snap.kv.layers_k[0][67]).abs() <= 0.1,
+                    "finite element in NaN/Inf block should still decode accurately"
+                );
             }
         }
     }
