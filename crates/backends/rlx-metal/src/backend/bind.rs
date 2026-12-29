@@ -204,6 +204,278 @@ impl MetalExecutable {
         true
     }
 
+    fn resolve_resident_handle_slot(&self, name: &str) -> Option<(usize, *mut u8, usize, rlx_ir::DType, usize)> {
+        let &id = self.input_ids.get(name)?;
+        if let Some(&shared_off) = self.shared_input_offsets.get(&id)
+            && let Some(ref sb) = self.shared_input_buffer
+        {
+            let cap = self.graph.node(id).shape.num_elements().unwrap_or(0);
+            let dt = self.graph.node(id).shape.dtype();
+            let base = sb.contents() as *mut u8;
+            return Some((base as usize, unsafe { base.add(shared_off) }, shared_off, dt, cap));
+        }
+        if self.arena.has_buffer(id) {
+            let cap = *self.arena.element_counts.get(&id).unwrap_or(&0);
+            let dt = self.arena.dtype(id);
+            let off = self.arena.byte_offset(id);
+            let base = self.arena.buffer.contents() as *mut u8;
+            return Some((base as usize, unsafe { base.add(off) }, off, dt, cap));
+        }
+        None
+    }
+
+    fn check_disjoint_byte_ranges(ranges: &mut Vec<(usize, usize, usize)>) -> bool {
+        if ranges.len() <= 1 {
+            return true;
+        }
+        ranges.sort_unstable_by_key(|&(buf_id, start, _)| (buf_id, start));
+        for pair in ranges.windows(2) {
+            let (b0, _, e0) = pair[0];
+            let (b1, s1, _) = pair[1];
+            if b0 == b1 && e0 > s1 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Mark input `name` resident on device without zeroing or writing its memory.
+    pub fn mark_gpu_handle_resident(&mut self, name: &str) -> bool {
+        self.sync_pending_copies();
+        if self.resolve_resident_handle_slot(name).is_none() {
+            return false;
+        }
+        self.gpu_handle_resident.insert(name.to_string());
+        self.gpu_handles.insert(name.to_string(), Vec::new());
+        true
+    }
+
+    /// Bind a prefix slice (`data.len() <= cap`) into the resident GPU handle
+    /// without touching the trailing `[data.len()..cap)` region.
+    pub fn bind_gpu_handle_prefix(&mut self, name: &str, data: &[f32]) -> bool {
+        self.sync_pending_copies();
+        let Some((_, dst_ptr, _, dt, cap)) = self.resolve_resident_handle_slot(name) else {
+            return false;
+        };
+        if data.len() > cap || dt != rlx_ir::DType::F32 {
+            // Check if arena supports other scalar dtypes for `bind_gpu_handle_prefix`:
+            // shared_input_buffer slots only store F32 directly; arena supports dtype conversion.
+            if let Some(&id) = self.input_ids.get(name)
+                && data.len() <= cap
+                && self.shared_input_offsets.get(&id).is_none()
+                && self.arena.has_buffer(id)
+                && !matches!(
+                    dt,
+                    rlx_ir::DType::C64 | rlx_ir::DType::C128 | rlx_ir::DType::F64
+                )
+            {
+                if !data.is_empty() {
+                    self.arena.write_from_f32(id, data);
+                }
+                self.gpu_handle_resident.insert(name.to_string());
+                self.gpu_handles.insert(name.to_string(), Vec::new());
+                return true;
+            }
+            return false;
+        }
+        if !data.is_empty() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), dst_ptr as *mut f32, data.len());
+            }
+        }
+        self.gpu_handle_resident.insert(name.to_string());
+        self.gpu_handles.insert(name.to_string(), Vec::new());
+        true
+    }
+
+    /// Sync once, validate disjoint slots, write prefix slices across P-cores,
+    /// and mark all written and `mark_resident_only` handles resident.
+    pub fn bind_gpu_handles_prefix_batch(
+        &mut self,
+        items: &[(&str, &[f32])],
+        mark_resident_only: &[&str],
+    ) -> bool {
+        self.sync_pending_copies();
+        #[derive(Clone, Copy)]
+        struct SendMutPtr(*mut u8);
+        unsafe impl Send for SendMutPtr {}
+        unsafe impl Sync for SendMutPtr {}
+
+        let mut planned: Vec<(&str, SendMutPtr, rlx_ir::DType, &[f32])> =
+            Vec::with_capacity(items.len());
+        let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(items.len());
+        let mut total_elems = 0usize;
+
+        for &(name, data) in items {
+            let Some((buf_id, dst_ptr, byte_off, dt, cap)) =
+                self.resolve_resident_handle_slot(name)
+            else {
+                return false;
+            };
+            let is_shared = self
+                .input_ids
+                .get(name)
+                .is_some_and(|id| self.shared_input_offsets.contains_key(id));
+            if is_shared && dt != rlx_ir::DType::F32 {
+                return false;
+            }
+            if matches!(
+                dt,
+                rlx_ir::DType::C64 | rlx_ir::DType::C128 | rlx_ir::DType::F64
+            ) {
+                return false;
+            }
+            if data.len() > cap {
+                return false;
+            }
+            if !data.is_empty() {
+                let bytes = data.len() * dt.size_bytes().max(1);
+                ranges.push((buf_id, byte_off, byte_off + bytes));
+                total_elems += data.len();
+            }
+            planned.push((name, SendMutPtr(dst_ptr), dt, data));
+        }
+
+        if !Self::check_disjoint_byte_ranges(&mut ranges) {
+            return false;
+        }
+        for &name in mark_resident_only {
+            if self.resolve_resident_handle_slot(name).is_none() {
+                return false;
+            }
+        }
+
+        let n_workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(8);
+        let parallelizable = planned.iter().all(|&(_, _, dt, _)| {
+            matches!(
+                dt,
+                rlx_ir::DType::F32 | rlx_ir::DType::F16 | rlx_ir::DType::BF16
+            )
+        });
+        if total_elems >= 65_536 && planned.len() >= 2 && n_workers > 1 && parallelizable {
+            let mut sorted: Vec<(SendMutPtr, rlx_ir::DType, &[f32])> = planned
+                .iter()
+                .filter(|&&(_, _, _, d)| !d.is_empty())
+                .map(|&(_, ptr, dt, d)| (ptr, dt, d))
+                .collect();
+            sorted.sort_unstable_by(|a, b| b.2.len().cmp(&a.2.len()));
+            let mut buckets: Vec<(usize, Vec<(SendMutPtr, rlx_ir::DType, &[f32])>)> =
+                (0..n_workers).map(|_| (0usize, Vec::new())).collect();
+            for job in sorted {
+                let best = buckets
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (w, _))| *w)
+                    .map_or(0, |(i, _)| i);
+                buckets[best].0 += job.2.len();
+                buckets[best].1.push(job);
+            }
+            std::thread::scope(|s| {
+                for (_, wjobs) in buckets {
+                    if wjobs.is_empty() {
+                        continue;
+                    }
+                    s.spawn(move || {
+                        for (ptr, dt, data) in wjobs {
+                            // KEEP COMMENT: ranges validated disjoint above.
+                            unsafe {
+                                let dst = ptr;
+                                Arena::write_f32_slice_to_ptr(
+                                    dst.0,
+                                    dt,
+                                    data.len(),
+                                    data,
+                                    false,
+                                );
+                            }
+                        }
+                    });
+                }
+            });
+        } else {
+            for &(_, ptr, dt, data) in &planned {
+                if !data.is_empty() {
+                    unsafe {
+                        Arena::write_f32_slice_to_ptr(ptr.0, dt, data.len(), data, true);
+                    }
+                }
+            }
+        }
+
+        for &(name, _, _, _) in &planned {
+            self.gpu_handle_resident.insert(name.to_string());
+            self.gpu_handles.insert(name.to_string(), Vec::new());
+        }
+        for &name in mark_resident_only {
+            self.gpu_handle_resident.insert(name.to_string());
+            self.gpu_handles.insert(name.to_string(), Vec::new());
+        }
+        true
+    }
+
+    /// Expose disjoint unified-memory `&mut [f32]` handle slices directly to
+    /// `write_all` (zero intermediate buffers), then mark all written and
+    /// `mark_resident_only` handles resident.
+    pub fn write_gpu_handles_f32_in_place(
+        &mut self,
+        items: &[(&str, usize)],
+        mark_resident_only: &[&str],
+        write_all: &mut dyn FnMut(&mut [&mut [f32]]),
+    ) -> bool {
+        self.sync_pending_copies();
+        let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(items.len());
+        let mut slice_specs: Vec<(*mut f32, usize)> = Vec::with_capacity(items.len());
+
+        for &(name, elem_len) in items {
+            let Some((buf_id, dst_ptr, byte_off, dt, cap)) =
+                self.resolve_resident_handle_slot(name)
+            else {
+                return false;
+            };
+            if dt != rlx_ir::DType::F32 || elem_len > cap {
+                return false;
+            }
+            if elem_len > 0 {
+                let bytes = elem_len * std::mem::size_of::<f32>();
+                ranges.push((buf_id, byte_off, byte_off + bytes));
+            }
+            slice_specs.push((dst_ptr as *mut f32, elem_len));
+        }
+        if !Self::check_disjoint_byte_ranges(&mut ranges) {
+            return false;
+        }
+        for &name in mark_resident_only {
+            if self.resolve_resident_handle_slot(name).is_none() {
+                return false;
+            }
+        }
+
+        let mut slices: Vec<&mut [f32]> = slice_specs
+            .into_iter()
+            .map(|(ptr, len)| {
+                if len == 0 {
+                    &mut []
+                } else {
+                    // SAFETY: disjoint non-overlapping unified-memory ranges verified above.
+                    unsafe { std::slice::from_raw_parts_mut(ptr, len) }
+                }
+            })
+            .collect();
+        write_all(&mut slices);
+
+        for &(name, _) in items {
+            self.gpu_handle_resident.insert(name.to_string());
+            self.gpu_handles.insert(name.to_string(), Vec::new());
+        }
+        for &name in mark_resident_only {
+            self.gpu_handle_resident.insert(name.to_string());
+            self.gpu_handles.insert(name.to_string(), Vec::new());
+        }
+        true
+    }
+
     /// ZERO-COPY optimizer step for GPU-resident training. For each trainable
     /// weight — a resident arena `Input` bound via [`Self::bind_gpu_handle`] — whose
     /// gradient sits at output slot `1 + i` (backward outputs are

@@ -934,6 +934,77 @@ impl CompiledGraph {
         ok
     }
 
+    fn mark_bound_with_carried_feed(&mut self, name: &str) {
+        if let Some(io) = self.io.as_mut() {
+            io.mark_input_bound(name);
+            if let Some(idx) = io.carried_output(name) {
+                self.inner.set_gpu_handle_feed(name, idx);
+            }
+        }
+    }
+
+    /// Mark input `name` resident on device without zeroing or writing its memory.
+    pub fn mark_gpu_handle_resident(&mut self, name: &str) -> bool {
+        let ok = self.inner.mark_gpu_handle_resident(name);
+        if ok {
+            self.mark_bound_with_carried_feed(name);
+        }
+        ok
+    }
+
+    /// Bind a prefix slice (`data.len() <= cap`) into the resident GPU handle
+    /// without touching the remaining tail.
+    pub fn bind_gpu_handle_prefix(&mut self, name: &str, data: &[f32]) -> bool {
+        let ok = self.inner.bind_gpu_handle_prefix(name, data);
+        if ok {
+            self.mark_bound_with_carried_feed(name);
+        }
+        ok
+    }
+
+    /// Batch-write prefix slices into disjoint resident GPU handles and mark
+    /// `mark_resident_only` handles resident in one call.
+    pub fn bind_gpu_handles_prefix_batch(
+        &mut self,
+        items: &[(&str, &[f32])],
+        mark_resident_only: &[&str],
+    ) -> bool {
+        let ok = self
+            .inner
+            .bind_gpu_handles_prefix_batch(items, mark_resident_only);
+        if ok {
+            for &(name, _) in items {
+                self.mark_bound_with_carried_feed(name);
+            }
+            for &name in mark_resident_only {
+                self.mark_bound_with_carried_feed(name);
+            }
+        }
+        ok
+    }
+
+    /// Expose disjoint unified-memory `&mut [f32]` slices for the named handles
+    /// so the caller can write/decode directly in place, then mark them resident.
+    pub fn write_gpu_handles_f32_in_place(
+        &mut self,
+        items: &[(&str, usize)],
+        mark_resident_only: &[&str],
+        write_all: &mut dyn FnMut(&mut [&mut [f32]]),
+    ) -> bool {
+        let ok = self
+            .inner
+            .write_gpu_handles_f32_in_place(items, mark_resident_only, write_all);
+        if ok {
+            for &(name, _) in items {
+                self.mark_bound_with_carried_feed(name);
+            }
+            for &name in mark_resident_only {
+                self.mark_bound_with_carried_feed(name);
+            }
+        }
+        ok
+    }
+
     /// Export a resident GPU input handle's underlying device memory so a
     /// sibling executable compiled inside [`crate::with_shared_gpu_handles`]
     /// can read and write it directly without duplicating the allocation.

@@ -618,6 +618,38 @@ pub trait ExecutableGraph: Send {
         false
     }
 
+    /// Mark input `name` resident on device without zeroing or writing its memory.
+    fn mark_gpu_handle_resident(&mut self, _name: &str) -> bool {
+        false
+    }
+
+    /// Bind a prefix slice (`data.len() <= cap`) into a resident GPU handle
+    /// without touching the remaining slot tail.
+    fn bind_gpu_handle_prefix(&mut self, _name: &str, _data: &[f32]) -> bool {
+        false
+    }
+
+    /// Batch-write prefix slices into disjoint resident GPU handles and mark
+    /// `mark_resident_only` handles resident in one call.
+    fn bind_gpu_handles_prefix_batch(
+        &mut self,
+        _items: &[(&str, &[f32])],
+        _mark_resident_only: &[&str],
+    ) -> bool {
+        false
+    }
+
+    /// Expose disjoint unified-memory `&mut [f32]` slices for the named handles
+    /// so the caller can write/decode directly in place, then mark them resident.
+    fn write_gpu_handles_f32_in_place(
+        &mut self,
+        _items: &[(&str, usize)],
+        _mark_resident_only: &[&str],
+        _write_all: &mut dyn FnMut(&mut [&mut [f32]]),
+    ) -> bool {
+        false
+    }
+
     fn has_gpu_handle(&self, _name: &str) -> bool {
         false
     }

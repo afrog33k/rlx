@@ -128,6 +128,29 @@ impl ExecutableGraph for MetalExecutableWrapper {
     fn bind_gpu_handle_zeroed(&mut self, name: &str) -> bool {
         self.inner.bind_gpu_handle_zeroed(name)
     }
+    fn mark_gpu_handle_resident(&mut self, name: &str) -> bool {
+        self.inner.mark_gpu_handle_resident(name)
+    }
+    fn bind_gpu_handle_prefix(&mut self, name: &str, data: &[f32]) -> bool {
+        self.inner.bind_gpu_handle_prefix(name, data)
+    }
+    fn bind_gpu_handles_prefix_batch(
+        &mut self,
+        items: &[(&str, &[f32])],
+        mark_resident_only: &[&str],
+    ) -> bool {
+        self.inner
+            .bind_gpu_handles_prefix_batch(items, mark_resident_only)
+    }
+    fn write_gpu_handles_f32_in_place(
+        &mut self,
+        items: &[(&str, usize)],
+        mark_resident_only: &[&str],
+        write_all: &mut dyn FnMut(&mut [&mut [f32]]),
+    ) -> bool {
+        self.inner
+            .write_gpu_handles_f32_in_place(items, mark_resident_only, write_all)
+    }
     fn prepare_resident_gpu_handle(&mut self, name: &str) -> bool {
         self.inner.prepare_resident_gpu_handle(name)
     }
