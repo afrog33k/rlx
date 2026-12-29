@@ -6495,6 +6495,14 @@ pub(crate) fn q5k_q8a_enabled() -> bool {
     rlx_ir::env::flag_or("RLX_METAL_Q5K_Q8A", false)
 }
 
+/// `RLX_METAL_Q4K_AF4H=1` (opt-in, default OFF while certifying): GPU-repack dense
+/// `Q4_K` matrices (`k % 256 == 0, n < 16384`) into `AF4H` (5.0 bpw SoA: sequential
+/// `uint4` nibbles + `half2(d*sc, -dmin*m)`). Runs 305.1 GB/s `m=1` and 149.2 GB/s
+/// `m=8` `split_k=4` MMA on Apple M4 Max.
+pub(crate) fn q4k_af4h_enabled() -> bool {
+    rlx_ir::env::flag_or("RLX_METAL_Q4K_AF4H", false)
+}
+
 /// `RLX_METAL_HEAD1B=1` (default ON, opt-out `=0`): fuse large-vocab `GgufQ6K` LM head
 /// (`n >= 65536`, `m <= 8`) + `TopK { k: 1 }` into a 2-bit FWHT shortlist + exact FP32 `Q6_K` rescore.
 pub(crate) fn head1b_enabled() -> bool {

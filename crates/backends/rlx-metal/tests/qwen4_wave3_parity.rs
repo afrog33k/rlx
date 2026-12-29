@@ -9444,6 +9444,151 @@ fn wave38a_q6k_head1b_argmax_exact() {
 }
 
 #[test]
+fn wave50_q4k_af4h_repack_m1_and_m8_parity() {
+    let f = DType::F32;
+    for &(m, k, n) in &[(1usize, 2048usize, 4096usize), (4, 2048, 4096), (8, 2048, 4096), (8, 512, 260)] {
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 19 + 3) % 127) as f32 - 63.0) * 0.01)
+            .collect();
+        let w_f32: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 31 + 7) % 113) as f32 - 56.0) * 0.007)
+            .collect();
+        let w_bytes = rlx_gguf::quantize(&w_f32, rlx_gguf::GgmlType::Q4K).expect("q4k");
+
+        let mut g = Graph::new("wave50_q4k_af4h");
+        let x_in = g.input("x", Shape::new(&[m, k], f));
+        let z_in = g.param("z", Shape::new(&[m, k], f));
+        let x_sum = g.add_node(
+            Op::Binary(rlx_ir::op::BinaryOp::Add),
+            vec![x_in, z_in],
+            Shape::new(&[m, k], f),
+        );
+        let w_in = g.param("w", Shape::new(&[w_bytes.len()], DType::U8));
+        let y = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ4K,
+            },
+            vec![x_sum, w_in],
+            Shape::new(&[m, n], f),
+        );
+        g.set_outputs(vec![y]);
+        let z_zeros = vec![0u8; m * k * 4];
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param_typed("z", &z_zeros, DType::F32);
+        c_cpu.set_param_typed("w", &w_bytes, DType::U8);
+        let cpu = c_cpu.run(&[("x", x.as_slice())]).remove(0);
+
+        let met_af4h = {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+            let _af4h = rlx_ir::env::scoped("RLX_METAL_Q4K_AF4H", "1");
+            let mut s = Session::new(Device::Metal).compile(g.clone());
+            s.set_param_typed("z", &z_zeros, DType::F32);
+            s.set_param_typed("w", &w_bytes, DType::U8);
+            s.run(&[("x", x.as_slice())]).remove(0)
+        };
+
+        let peak = cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let max_vs_cpu = cpu
+            .iter()
+            .zip(&met_af4h)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&a, &b) in cpu.iter().zip(&met_af4h) {
+            dot += (a as f64) * (b as f64);
+            na += (a as f64) * (a as f64);
+            nb += (b as f64) * (b as f64);
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
+        let tol_cpu = if m == 1 {
+            2e-3 * (1.0 + peak)
+        } else {
+            3e-3 * (1.0 + peak)
+        };
+        eprintln!(
+            "wave50_q4k_af4h m={m} k={k} n={n}: peak={peak:.4} vs_cpu={max_vs_cpu:.6e} (tol={tol_cpu:.6e}) cos={cos:.8}"
+        );
+        assert!(cos > 0.99995, "wave50_q4k_af4h m={m} k={k} n={n} cos={cos}");
+        assert!(
+            max_vs_cpu <= tol_cpu,
+            "wave50_q4k_af4h m={m} k={k} n={n} max_vs_cpu={max_vs_cpu} > tol={tol_cpu}"
+        );
+    }
+
+    // Cold-DRAM ICB speed comparison: AF4H vs default Q4_K (F16_MMA=1) at m=1 and m=8 (k=2048, n=4096).
+    let (k, n) = (2048usize, 4096usize);
+    let w_f32: Vec<f32> = (0..n * k)
+        .map(|i| (((i * 31 + 7) % 113) as f32 - 56.0) * 0.007)
+        .collect();
+    let w_bytes = rlx_gguf::quantize(&w_f32, rlx_gguf::GgmlType::Q4K).expect("q4k");
+    let n_unique = 60usize; // ~270 MiB cold Q4_K, ~300 MiB AF4H
+    let q4k_bytes_total = w_bytes.len() * n_unique;
+    for &m in &[1usize, 8usize] {
+        let mut g = Graph::new(format!("wave50_q4k_af4h_bench_m{m}"));
+        let x_in = g.input("x", Shape::new(&[m, k], f));
+        let z_in = g.param("z", Shape::new(&[m, k], f));
+        let x_sum = g.add_node(
+            Op::Binary(rlx_ir::op::BinaryOp::Add),
+            vec![x_in, z_in],
+            Shape::new(&[m, k], f),
+        );
+        let mut acc = None;
+        for r in 0..n_unique {
+            let w_in = g.param(format!("w{r}"), Shape::new(&[w_bytes.len()], DType::U8));
+            let y = g.add_node(
+                Op::DequantMatMul {
+                    scheme: QuantScheme::GgufQ4K,
+                },
+                vec![x_sum, w_in],
+                Shape::new(&[m, n], f),
+            );
+            acc = Some(match acc {
+                None => y,
+                Some(a) => g.add_node(
+                    Op::Binary(rlx_ir::op::BinaryOp::Add),
+                    vec![a, y],
+                    Shape::new(&[m, n], f),
+                ),
+            });
+        }
+        g.set_outputs(vec![acc.unwrap()]);
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 19 + 3) % 127) as f32 - 63.0) * 0.01)
+            .collect();
+        let z_zeros = vec![0u8; m * k * 4];
+        for (label, af4h_on) in [("default_f16mma", "0"), ("af4h", "1")] {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+            let _f16 = rlx_ir::env::scoped("RLX_METAL_F16_MMA", "1");
+            let _af4h = rlx_ir::env::scoped("RLX_METAL_Q4K_AF4H", af4h_on);
+            let mut s = Session::new(Device::Metal).compile(g.clone());
+            s.set_param_typed("z", &z_zeros, DType::F32);
+            for r in 0..n_unique {
+                s.set_param_typed(&format!("w{r}"), &w_bytes, DType::U8);
+            }
+            for _ in 0..3 {
+                let _ = s.run(&[("x", x.as_slice())]);
+            }
+            let mut ts = Vec::new();
+            for _ in 0..7 {
+                let t0 = std::time::Instant::now();
+                let out = s.run(&[("x", x.as_slice())]).remove(0);
+                std::hint::black_box(&out);
+                ts.push(t0.elapsed().as_secs_f64());
+            }
+            ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med_s = ts[ts.len() / 2];
+            let op_ms = med_s * 1e3 / (n_unique as f64);
+            let eff_gb_s = (q4k_bytes_total as f64) / med_s / 1e9;
+            eprintln!(
+                "wave50_bench m={m} {label:15}: total_ms={:.2} op_ms={op_ms:.4} eff_q4k_gb_s={eff_gb_s:.1}",
+                med_s * 1e3
+            );
+        }
+    }
+}
+
+#[test]
 fn wave38b_q4k_q8a_repack_match_cpu() {
     let f = DType::F32;
     for &(m, k, n) in &[(4usize, 2048usize, 4096usize), (8, 2048, 4096), (4, 512, 260)] {

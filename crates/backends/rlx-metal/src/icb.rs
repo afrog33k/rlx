@@ -256,6 +256,7 @@ pub struct IcbSegment {
     pub q8_repacks: Vec<Q8ColRepack>,
     pub q5k_q8a_repacks: Vec<Q8ColRepack>,
     pub q4k_q8a_repacks: Vec<Q8ColRepack>,
+    pub q4k_af4h_repacks: Vec<Q4kAf4hRepack>,
     pub head1b_builds: Vec<Q8ColRepack>,
     pub f32w_f16_repacks: Vec<F32wF16Repack>,
     /// True until [`Self::flush_down_transposes`] has run for the weights now
@@ -276,6 +277,16 @@ pub struct Q8ColRepack {
     pub src_is_weight: bool,
     pub dst: std::sync::Arc<Buffer>,
     pub dst_off: u64,
+    pub k_dim: u32,
+    pub n_dim: u32,
+}
+
+pub struct Q4kAf4hRepack {
+    pub src_off: usize,
+    pub src_is_weight: bool,
+    pub dst: std::sync::Arc<Buffer>,
+    pub dst_off: u64,
+    pub plane1_off: u64,
     pub k_dim: u32,
     pub n_dim: u32,
 }
@@ -395,6 +406,7 @@ impl IcbSegment {
                 && self.q8_repacks.is_empty()
                 && self.q5k_q8a_repacks.is_empty()
                 && self.q4k_q8a_repacks.is_empty()
+                && self.q4k_af4h_repacks.is_empty()
                 && self.head1b_builds.is_empty()
                 && self.f32w_f16_repacks.is_empty())
         {
@@ -425,6 +437,13 @@ impl IcbSegment {
                 .chain(self.q4k_q8a_repacks.iter())
                 .chain(self.head1b_builds.iter())
             {
+                let d: &crate::mtl::BufferRef = &r.dst;
+                let dp = d as *const crate::mtl::BufferRef;
+                if !seen_ptrs.contains(&dp) {
+                    seen_ptrs.push(dp);
+                }
+            }
+            for r in &self.q4k_af4h_repacks {
                 let d: &crate::mtl::BufferRef = &r.dst;
                 let dp = d as *const crate::mtl::BufferRef;
                 if !seen_ptrs.contains(&dp) {
@@ -473,6 +492,16 @@ impl IcbSegment {
                     arena,
                     weight_buffer,
                     &self.q4k_q8a_repacks,
+                );
+            }
+            if !self.q4k_af4h_repacks.is_empty() {
+                let kk = crate::kernels::kernels();
+                encode_q4k_af4h_repacks(
+                    &kk.q4k_repack_af4h,
+                    enc,
+                    arena,
+                    weight_buffer,
+                    &self.q4k_af4h_repacks,
                 );
             }
             if !self.head1b_builds.is_empty() {
@@ -953,6 +982,19 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                     if k.is_multiple_of(64) && !rlx_ir::env::flag("RLX_METAL_NVFP4_MM_OFF") =>
                 {
                     Some(1)
+                }
+                QuantScheme::GgufQ4K
+                    if k.is_multiple_of(256)
+                        && *n < 16384
+                        && crate::backend::encode::ops::q4k_af4h_enabled()
+                        && (*m == 1 || (2..=8).contains(m))
+                        && !rlx_ir::env::flag(if *m == 1 {
+                            "RLX_METAL_Q4K_FUSED_DISABLE"
+                        } else {
+                            "RLX_METAL_Q4K_GEMM_DISABLE"
+                        }) =>
+                {
+                    if *m == 1 { Some(1) } else { Some(2) }
                 }
                 QuantScheme::GgufQ4K
                     if k.is_multiple_of(256)
@@ -2035,6 +2077,10 @@ fn encode_icb_commands(
         std::sync::Arc<Buffer>,
         std::collections::HashMap<(usize, u32, u32), u64>,
     )>,
+    q4k_af4h_slab: Option<&(
+        std::sync::Arc<Buffer>,
+        std::collections::HashMap<(usize, u32, u32), (u64, u64)>,
+    )>,
     head1b_slab: Option<&(
         std::sync::Arc<Buffer>,
         std::collections::HashMap<(usize, u32, u32), u64>,
@@ -2170,6 +2216,7 @@ fn encode_icb_commands(
             down_t_slab,
             q8_col_slab,
             q5k_q8a_slab,
+            q4k_af4h_slab,
             head1b_slab,
             f32w_f16_slab,
             t,
@@ -2182,7 +2229,42 @@ fn encode_icb_commands(
             kk,
             skip_small_moe_route,
         );
-        let uses_scr = match t {
+        let q4k_af4h_hit = matches!(
+            t,
+            Thunk::DequantMatMulGguf {
+                m,
+                k,
+                n,
+                scheme: rlx_ir::quant::QuantScheme::GgufQ4K,
+                x_f16: false,
+                dst_f16: false,
+                ..
+            } if *m == 1
+                && k.is_multiple_of(256)
+                && *n < 16384
+                && q4k_af4h_slab.is_some()
+        );
+        let q4k_af4h_mm_scr = matches!(
+            t,
+            Thunk::DequantMatMulGguf {
+                m,
+                k,
+                n,
+                scheme: rlx_ir::quant::QuantScheme::GgufQ4K,
+                x_f16: false,
+                dst_f16: false,
+                ..
+            } if (2..=8).contains(m)
+                && k.is_multiple_of(256)
+                && *n < 16384
+                && q4k_af4h_slab.is_some()
+        );
+        let uses_scr = if q4k_af4h_hit {
+            false
+        } else if q4k_af4h_mm_scr {
+            true
+        } else {
+            match t {
             Thunk::DequantMatMulGguf {
                 m,
                 k,
@@ -2251,7 +2333,7 @@ fn encode_icb_commands(
             }
             Thunk::Q6kHead1bArgmax { .. } => true,
             _ => false,
-        };
+        }};
         let mut fence = match barriers {
             Some(set) => set.contains(&abs_idx),
             None => true,
@@ -2404,6 +2486,14 @@ fn build_segment_with_alt(
         }
         None => (None, Vec::new(), Vec::new()),
     };
+    let q4k_af4h_built = build_icb_q4k_af4h_slab(icb_thunks, has_weight, dev);
+    let (q4k_af4h_slab, q4k_af4h_repacks) = match q4k_af4h_built {
+        Some((slab, slots, repacks)) => {
+            owned.borrow_mut().push(std::sync::Arc::clone(&slab));
+            (Some((slab, slots)), repacks)
+        }
+        None => (None, Vec::new()),
+    };
     let head1b_built = build_icb_head1b_slab(icb_thunks, has_weight, dev);
     let (head1b_slab, head1b_builds) = match head1b_built {
         Some((slab, slots, builds)) => {
@@ -2433,6 +2523,7 @@ fn build_segment_with_alt(
         down_t_slab.as_ref(),
         q8_col_slab.as_ref(),
         q5k_q8a_slab.as_ref(),
+        q4k_af4h_slab.as_ref(),
         head1b_slab.as_ref(),
         f32w_f16_slab.as_ref(),
         &extra,
@@ -2484,6 +2575,7 @@ fn build_segment_with_alt(
                 down_t_slab.as_ref(),
                 q8_col_slab.as_ref(),
                 q5k_q8a_slab.as_ref(),
+                q4k_af4h_slab.as_ref(),
                 head1b_slab.as_ref(),
                 f32w_f16_slab.as_ref(),
                 &extra,
@@ -2542,6 +2634,7 @@ fn build_segment_with_alt(
         q8_repacks,
         q5k_q8a_repacks,
         q4k_q8a_repacks,
+        q4k_af4h_repacks,
         head1b_builds,
         f32w_f16_repacks,
         down_t_dirty: std::cell::Cell::new(true),
@@ -2980,6 +3073,125 @@ fn encode_kquant_q8a_repacks(
             },
             MTLSize {
                 width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+}
+
+fn build_icb_q4k_af4h_slab(
+    thunks: &[(&Thunk, usize)],
+    has_weight: bool,
+    dev: &crate::mtl::Device,
+) -> Option<(
+    std::sync::Arc<Buffer>,
+    std::collections::HashMap<(usize, u32, u32), (u64, u64)>,
+    Vec<Q4kAf4hRepack>,
+)> {
+    if crate::runtime_config().dequant_gpu_disable
+        || !crate::backend::encode::ops::q4k_af4h_enabled()
+    {
+        return None;
+    }
+    let m1_disabled = rlx_ir::env::flag("RLX_METAL_Q4K_FUSED_DISABLE");
+    let mm_disabled = rlx_ir::env::flag("RLX_METAL_Q4K_GEMM_DISABLE");
+    let mut specs: std::collections::HashMap<(usize, u32, u32), (u64, u64)> =
+        std::collections::HashMap::new();
+    let mut total: u64 = 0;
+    for &(t, _) in thunks {
+        let Thunk::DequantMatMulGguf {
+            w_q,
+            m,
+            k,
+            n,
+            scheme,
+            x_f16,
+            dst_f16,
+            ..
+        } = t
+        else {
+            continue;
+        };
+        if !matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ4K)
+            || *x_f16
+            || *dst_f16
+            || !k.is_multiple_of(256)
+            || *n == 0
+            || *n >= 16384
+            || (!has_weight && crate::thunk::is_weight_off(*w_q))
+        {
+            continue;
+        }
+        let m_ok = (*m == 1 && !m1_disabled) || ((2..=8).contains(m) && !mm_disabled);
+        if !m_ok {
+            continue;
+        }
+        let key = (*w_q, *k, *n);
+        if specs.contains_key(&key) {
+            continue;
+        }
+        let plane0_bytes = (*n as u64) * (*k as u64 / 2);
+        let plane1_off = (plane0_bytes + 255) & !255;
+        let plane1_bytes = (*n as u64) * (*k as u64 / 32) * 4;
+        let slot_bytes = (plane1_off + plane1_bytes + 255) & !255;
+        specs.insert(key, (total, plane1_off));
+        total += slot_bytes;
+    }
+    if specs.is_empty() || total == 0 {
+        return None;
+    }
+    let buf = std::sync::Arc::new(dev.new_buffer(total, MTLResourceOptions::StorageModePrivate));
+    let mut slots = std::collections::HashMap::with_capacity(specs.len());
+    let mut repacks = Vec::with_capacity(specs.len());
+    for (&(w_q, k_dim, n_dim), &(dst_off, plane1_off)) in &specs {
+        slots.insert((w_q, k_dim, n_dim), (dst_off, plane1_off));
+        repacks.push(Q4kAf4hRepack {
+            src_off: crate::thunk::raw_off(w_q),
+            src_is_weight: crate::thunk::is_weight_off(w_q),
+            dst: std::sync::Arc::clone(&buf),
+            dst_off,
+            plane1_off,
+            k_dim,
+            n_dim,
+        });
+    }
+    Some((buf, slots, repacks))
+}
+
+fn encode_q4k_af4h_repacks(
+    pipe: &crate::kernels::LazyPipeline,
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    arena: &Buffer,
+    weight_buffer: Option<&Buffer>,
+    jobs: &[Q4kAf4hRepack],
+) {
+    enc.set_compute_pipeline_state(pipe);
+    for j in jobs {
+        let src_buf: &Buffer = if j.src_is_weight {
+            weight_buffer.expect("q4k_af4h_repack weight_buffer")
+        } else {
+            arena
+        };
+        let src_off = j.src_off as u64;
+        let dst_off = j.dst_off;
+        let plane1_off = j.plane1_off;
+        let nb = j.k_dim / 256;
+        enc.set_buffer(0, Some(src_buf), 0);
+        enc.set_buffer(1, Some(&*j.dst), 0);
+        enc.set_bytes(2, 8, &src_off as *const u64 as *const _);
+        enc.set_bytes(3, 8, &dst_off as *const u64 as *const _);
+        enc.set_bytes(4, 8, &plane1_off as *const u64 as *const _);
+        enc.set_bytes(5, 4, &nb as *const u32 as *const _);
+        enc.set_bytes(6, 4, &j.n_dim as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: j.n_dim as u64,
+                height: nb as u64,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
                 height: 1,
                 depth: 1,
             },
@@ -3806,6 +4018,10 @@ fn encode_thunk_into_icb(
     q5k_q8a_slab: Option<&(
         std::sync::Arc<Buffer>,
         std::collections::HashMap<(usize, u32, u32), u64>,
+    )>,
+    q4k_af4h_slab: Option<&(
+        std::sync::Arc<Buffer>,
+        std::collections::HashMap<(usize, u32, u32), (u64, u64)>,
     )>,
     head1b_slab: Option<&(
         std::sync::Arc<Buffer>,
@@ -5109,6 +5325,78 @@ fn encode_thunk_into_icb(
                 write_u32_at(24, *kdim);
                 write_u32_at(28, *n);
                 write_u32_at(32, *m);
+                let q4k_af4h_mm_ok = matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ4K)
+                    && (2..=8).contains(m)
+                    && *n < 16384
+                    && kdim.is_multiple_of(256)
+                    && !rlx_ir::env::flag("RLX_METAL_Q4K_GEMM_DISABLE")
+                    && crate::backend::encode::ops::q4k_af4h_enabled();
+                if q4k_af4h_mm_ok
+                    && let Some((slab_buf, slots)) = q4k_af4h_slab
+                    && let Some(&(slot_off, plane1_off)) = slots.get(&(*w_q, *kdim, *n))
+                    && (*m as u64 * *n as u64 * 4u64) <= 524_288
+                    && let Ok(scr) = kk.q8_split_scratch()
+                {
+                    let cb1 = cb_off + CONSTANTS_BYTES_PER_CMD;
+                    write_u64_at(8, slot_off);
+                    write_u64_at(40, plane1_off);
+                    unsafe {
+                        let p = constants_buf.contents() as *mut u8;
+                        std::ptr::write(p.add(cb1) as *mut u64, *dst as u64);
+                        std::ptr::write(p.add(cb1 + 8) as *mut u32, *m);
+                        std::ptr::write(p.add(cb1 + 12) as *mut u32, *n);
+                        std::ptr::write(p.add(cb1 + 16) as *mut u32, 4u32);
+                    }
+                    cmd.set_compute_pipeline_state(kk.q4k_af4h_mm_f16_m8_sk4.icb());
+                    cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                    cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_at(0));
+                    cmd.set_kernel_buffer(2, Some(&**constants_buf), cb_at(8));
+                    cmd.set_kernel_buffer(3, Some(scr), 0);
+                    cmd.set_kernel_buffer(4, Some(&**constants_buf), cb_at(40));
+                    cmd.set_kernel_buffer(5, Some(&**constants_buf), cb_at(32));
+                    cmd.set_kernel_buffer(6, Some(&**constants_buf), cb_at(24));
+                    cmd.set_kernel_buffer(7, Some(&**constants_buf), cb_at(28));
+                    cmd.set_kernel_buffer(8, Some(&**slab_buf), 0);
+                    cmd.concurrent_dispatch_threadgroups(
+                        MTLSize {
+                            width: (*n as u64).div_ceil(32),
+                            height: 1,
+                            depth: 4,
+                        },
+                        MTLSize {
+                            width: 128,
+                            height: 1,
+                            depth: 1,
+                        },
+                    );
+                    let c1 = icb.indirect_compute_command_at_index((cmd_idx + 1) as u64);
+                    c1.set_barrier();
+                    c1.set_compute_pipeline_state(kk.q8_0_sk_reduce.icb());
+                    c1.set_kernel_buffer(0, Some(&**arena), 0);
+                    c1.set_kernel_buffer(1, Some(scr), 0);
+                    c1.set_kernel_buffer(2, Some(&**constants_buf), cb1 as u64);
+                    c1.set_kernel_buffer(3, Some(&**constants_buf), (cb1 + 8) as u64);
+                    c1.set_kernel_buffer(4, Some(&**constants_buf), (cb1 + 12) as u64);
+                    c1.set_kernel_buffer(5, Some(&**constants_buf), (cb1 + 16) as u64);
+                    c1.concurrent_dispatch_threads(
+                        MTLSize {
+                            width: *n as u64,
+                            height: *m as u64,
+                            depth: 1,
+                        },
+                        MTLSize {
+                            width: 256u64.min(*n as u64).max(1),
+                            height: 1,
+                            depth: 1,
+                        },
+                    );
+                    let slab_static: &'static Buffer =
+                        unsafe { &*((&**slab_buf) as *const Buffer) };
+                    let mut res = resources.borrow_mut();
+                    res.push(slab_static);
+                    res.push(scr);
+                    return;
+                }
                 let q8a_scheme_ok = match scheme {
                     rlx_ir::quant::QuantScheme::GgufQ5K => {
                         !rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE")
@@ -5811,6 +6099,41 @@ fn encode_thunk_into_icb(
                     resources.borrow_mut().push(scr);
                     return;
                 }
+            }
+            if matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ4K)
+                && *n < 16384
+                && kdim.is_multiple_of(256)
+                && !rlx_ir::env::flag("RLX_METAL_Q4K_FUSED_DISABLE")
+                && crate::backend::encode::ops::q4k_af4h_enabled()
+                && let Some((slab_buf, slots)) = q4k_af4h_slab
+                && let Some(&(slot_off, plane1_off)) = slots.get(&(*w_q, *kdim, *n))
+            {
+                write_u64_at(8, slot_off);
+                write_u64_at(40, plane1_off);
+                cmd.set_compute_pipeline_state(kk.q4k_af4h_mv_m1.icb());
+                cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_at(0));
+                cmd.set_kernel_buffer(2, Some(&**constants_buf), cb_at(8));
+                cmd.set_kernel_buffer(3, Some(&**constants_buf), cb_at(16));
+                cmd.set_kernel_buffer(4, Some(&**constants_buf), cb_at(40));
+                cmd.set_kernel_buffer(5, Some(&**constants_buf), cb_at(24));
+                cmd.set_kernel_buffer(6, Some(&**constants_buf), cb_at(28));
+                cmd.set_kernel_buffer(7, Some(&**slab_buf), 0);
+                cmd.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: (*n as u64).div_ceil(8),
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 128,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+                let slab_static: &'static Buffer = unsafe { &*((&**slab_buf) as *const Buffer) };
+                resources.borrow_mut().push(slab_static);
+                return;
             }
             if matches!(
                 scheme,
