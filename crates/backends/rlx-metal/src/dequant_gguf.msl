@@ -3030,11 +3030,13 @@ kernel void moe_route_count_u32(
             const uint c = route[counts_at + e];
             route[offsets_at + e] = acc;
             acc += c;
-            const uint nt = (c + 31u) / 32u;
-            for (uint ti = 0u; ti < nt; ++ti) {
-                route[tile32_at + 1u + t_tot + ti] = (e << 16u) | ti;
+            if (e < num_experts) {
+                const uint nt = (c + 31u) / 32u;
+                for (uint ti = 0u; ti < nt; ++ti) {
+                    route[tile32_at + 1u + t_tot + ti] = (e << 16u) | ti;
+                }
+                t_tot += nt;
             }
-            t_tot += nt;
         }
         route[offsets_at + nb] = acc;
         route[tile32_at] = t_tot;
@@ -3074,11 +3076,13 @@ kernel void moe_route_count_bm16_u32(
             const uint c = route[counts_at + e];
             route[offsets_at + e] = acc;
             acc += c;
-            const uint nt = (c + 15u) / 16u;
-            for (uint ti = 0u; ti < nt; ++ti) {
-                route[tile32_at + 1u + t_tot + ti] = (e << 16u) | ti;
+            if (e < num_experts) {
+                const uint nt = (c + 15u) / 16u;
+                for (uint ti = 0u; ti < nt; ++ti) {
+                    route[tile32_at + 1u + t_tot + ti] = (e << 16u) | ti;
+                }
+                t_tot += nt;
             }
-            t_tot += nt;
         }
         route[offsets_at + nb] = acc;
         route[tile32_at] = t_tot;
@@ -4513,6 +4517,257 @@ kernel void q4k_af4h_mm_f16_m8_k4(
             half((pk >> 20u) & 0xFu),
             half((pk >> 24u) & 0xFu),
             half((pk >> 28u) & 0xFu)
+        );
+        *(threadgroup half4*)(Bh_sg + c_in * 40u + seg * 8u + 0u) = fma(u0, dm.x, dm.y);
+        *(threadgroup half4*)(Bh_sg + c_in * 40u + seg * 8u + 4u) = fma(u1, dm.x, dm.y);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            simdgroup_half8x8 a, w;
+            simdgroup_load(a, Ah_sg + ks, 40u);
+            simdgroup_load(w, Bh_sg + ks, 40u, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc, a, w, acc);
+        }
+        if (b0 + 4u < nblocks32) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    simdgroup_store(acc, Cs + (uint)sgid * 64u, 8u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tix < 64u) {
+        const uint r = tix >> 3u;
+        const uint c = col0 + (tix & 7u);
+        if (r < m_dim && c < n_dim) {
+            dst[(ulong)r * n_dim + c] =
+                (Cs[0u * 64u + tix] + Cs[1u * 64u + tix])
+              + (Cs[2u * 64u + tix] + Cs[3u * 64u + tix]);
+        }
+    }
+}
+
+// ── Wave 52: Lossless-equivalent Q5_K -> AF5H (6.0 bpw SoA) repack + fast m=1/m=8 ──
+// Per matrix [n_dim, k_dim] (k_dim % 256 == 0, nb = k_dim / 256, nblocks32 = nb * 8):
+//   Plane 0 (dst + dst_off): packed low nibbles [n_dim, k_dim/2] bytes, sequential pairs
+//     (low nibble = even k, high nibble = odd k), 16 B (1 uint4) per 32-weight sub-block.
+//   Plane 1 (dst + dst_off + plane1_off, 256B-aligned): uint high-bit mask [n_dim, nblocks32]
+//     (bit l = 5th bit of element l in sub-block), 4 B (1 uint) per 32-weight sub-block.
+//   Plane 2 (dst + dst_off + plane2_off, 256B-aligned): half2(d*sc, -dmin*m) [n_dim, nblocks32],
+//     4 B (1 half2) per 32-weight sub-block.
+// Total: 24 B / 32 weights = 6.0 bpw (vs 5.5 bpw raw Q5_K, vs 9.0 bpw Q8A).
+// Grid: (n_dim, nb, 1), TG: 128 threads (8 sub-blocks x 16 pairs/sub-block).
+kernel void q5k_repack_af5h(
+    device const uchar* src        [[buffer(0)]],
+    device uchar*       dst        [[buffer(1)]],
+    constant ulong&     src_off    [[buffer(2)]],
+    constant ulong&     dst_off    [[buffer(3)]],
+    constant ulong&     plane1_off [[buffer(4)]],
+    constant ulong&     plane2_off [[buffer(5)]],
+    constant uint&      nb         [[buffer(6)]],
+    constant uint&      n_dim      [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]]
+) {
+    const uint col = tgid.x;
+    const uint blk_idx = tgid.y;
+    if (col >= n_dim || blk_idx >= nb) return;
+
+    device const uchar* blk = src + src_off + ((ulong)col * nb + blk_idx) * 176ul;
+    const uint sb = tid >> 4u;   // 0..7
+    const uint p  = tid & 15u;   // 0..15 (pair 2*p, 2*p+1)
+    const uint g  = sb >> 1u;    // 0..3
+    const bool is_hi = (sb & 1u) != 0u;
+    const uchar b0 = blk[48u + g * 32u + 2u * p];
+    const uchar b1 = blk[48u + g * 32u + 2u * p + 1u];
+    const uchar q0 = is_hi ? (b0 >> 4u) : (b0 & 0x0Fu);
+    const uchar q1 = is_hi ? (b1 >> 4u) : (b1 & 0x0Fu);
+
+    const ulong nblocks32 = (ulong)nb * 8ul;
+    const ulong sb_global = (ulong)col * nblocks32 + (ulong)blk_idx * 8ul + sb;
+    dst[dst_off + sb_global * 16ul + p] = uchar(q0 | (q1 << 4u));
+
+    if (p == 0u) {
+        const uint um = 1u << sb;
+        uint hb = 0u;
+        for (uint l = 0u; l < 32u; ++l) {
+            if ((blk[16u + l] & um) != 0u) {
+                hb |= (1u << l);
+            }
+        }
+        ((device uint*)(dst + dst_off + plane1_off))[sb_global] = hb;
+
+        const float d    = float(*(device const half*)(blk + 0u));
+        const float dmin = float(*(device const half*)(blk + 2u));
+        uint sc, mv;
+        dq_get_scale_min_k4(blk + 4u, sb, sc, mv);
+        const half dl     = half(d * float(sc));
+        const half neg_ml = half(-(dmin * float(mv)));
+        ((device half2*)(dst + dst_off + plane2_off))[sb_global] = half2(dl, neg_ml);
+    }
+}
+
+// Coalesced 16 B uint4 + 4 B high-bit mask + 4 B half2 GEMV for AF5H-repacked Q5_K (m == 1, NR0=2).
+kernel void q5k_af5h_mv_m1(
+    device float* arena        [[buffer(0)]],
+    constant ulong& x_off      [[buffer(1)]],
+    constant ulong& w_off      [[buffer(2)]],
+    constant ulong& dst_off    [[buffer(3)]],
+    constant ulong& plane1_off [[buffer(4)]],
+    constant ulong& plane2_off [[buffer(5)]],
+    constant uint& k_dim       [[buffer(6)]],
+    constant uint& n_dim       [[buffer(7)]],
+    device const uchar* wbuf   [[buffer(8)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    ushort sgid                [[simdgroup_index_in_threadgroup]],
+    ushort slid                [[thread_index_in_simdgroup]]
+) {
+    const uint col0 = (tgid.x * 4u + (uint)sgid) * 2u;
+    if (col0 >= n_dim || k_dim == 0u) return;
+    const bool has1 = (col0 + 1u) < n_dim;
+    const uint col1 = has1 ? (col0 + 1u) : col0;
+    const uint nblocks32 = k_dim / 32u;
+
+    device const float* x   = (device const float*)((device char*)arena + x_off);
+    device float*       dst = (device float*)((device char*)arena + dst_off);
+    device const uint4* w0  = (device const uint4*)(wbuf + w_off + (ulong)col0 * nblocks32 * 16ul);
+    device const uint4* w1  = (device const uint4*)(wbuf + w_off + (ulong)col1 * nblocks32 * 16ul);
+    device const uint*  hb0 = (device const uint*)(wbuf + w_off + plane1_off) + (ulong)col0 * nblocks32;
+    device const uint*  hb1 = (device const uint*)(wbuf + w_off + plane1_off) + (ulong)col1 * nblocks32;
+    device const half2* dm0 = (device const half2*)(wbuf + w_off + plane2_off) + (ulong)col0 * nblocks32;
+    device const half2* dm1 = (device const half2*)(wbuf + w_off + plane2_off) + (ulong)col1 * nblocks32;
+
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint sb = (uint)slid; sb < nblocks32; sb += 32u) {
+        const uint4 pk0 = w0[sb];
+        const uint4 pk1 = has1 ? w1[sb] : uint4(0);
+        const uint  hi0 = hb0[sb];
+        const uint  hi1 = has1 ? hb1[sb] : 0u;
+        const half2 s0  = dm0[sb];
+        const half2 s1  = has1 ? dm1[sb] : half2(0.0h);
+        device const float* xr = x + (ulong)sb * 32ul;
+        const uint ws0[4] = {pk0.x, pk0.y, pk0.z, pk0.w};
+        const uint ws1[4] = {pk1.x, pk1.y, pk1.z, pk1.w};
+        float d0 = 0.0f, d1 = 0.0f, sx = 0.0f;
+        for (int w = 0; w < 4; ++w) {
+            const float4 x0 = *(device const float4*)(xr + w * 8);
+            const float4 x1 = *(device const float4*)(xr + w * 8 + 4);
+            sx += (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w);
+            const uint q0 = ws0[w];
+            const uint h0 = (hi0 >> (w * 8)) & 0xFFu;
+            const float4 u0a = float4(
+                float((q0 & 0xFu) | ((h0 << 4u) & 0x10u)),
+                float(((q0 >> 4u) & 0xFu) | ((h0 << 3u) & 0x10u)),
+                float(((q0 >> 8u) & 0xFu) | ((h0 << 2u) & 0x10u)),
+                float(((q0 >> 12u) & 0xFu) | ((h0 << 1u) & 0x10u))
+            );
+            const float4 u0b = float4(
+                float(((q0 >> 16u) & 0xFu) | (h0 & 0x10u)),
+                float(((q0 >> 20u) & 0xFu) | ((h0 >> 1u) & 0x10u)),
+                float(((q0 >> 24u) & 0xFu) | ((h0 >> 2u) & 0x10u)),
+                float(((q0 >> 28u) & 0xFu) | ((h0 >> 3u) & 0x10u))
+            );
+            d0 += dot(u0a, x0) + dot(u0b, x1);
+            if (has1) {
+                const uint q1 = ws1[w];
+                const uint h1 = (hi1 >> (w * 8)) & 0xFFu;
+                const float4 u1a = float4(
+                    float((q1 & 0xFu) | ((h1 << 4u) & 0x10u)),
+                    float(((q1 >> 4u) & 0xFu) | ((h1 << 3u) & 0x10u)),
+                    float(((q1 >> 8u) & 0xFu) | ((h1 << 2u) & 0x10u)),
+                    float(((q1 >> 12u) & 0xFu) | ((h1 << 1u) & 0x10u))
+                );
+                const float4 u1b = float4(
+                    float(((q1 >> 16u) & 0xFu) | (h1 & 0x10u)),
+                    float(((q1 >> 20u) & 0xFu) | ((h1 >> 1u) & 0x10u)),
+                    float(((q1 >> 24u) & 0xFu) | ((h1 >> 2u) & 0x10u)),
+                    float(((q1 >> 28u) & 0xFu) | ((h1 >> 3u) & 0x10u))
+                );
+                d1 += dot(u1a, x0) + dot(u1b, x1);
+            }
+        }
+        a0 = fma(float(s0.x), d0, fma(float(s0.y), sx, a0));
+        if (has1) a1 = fma(float(s1.x), d1, fma(float(s1.y), sx, a1));
+    }
+    const float t0 = simd_sum(a0);
+    if (slid == 0u) dst[col0] = t0;
+    if (has1) {
+        const float t1 = simd_sum(a1);
+        if (slid == 0u) dst[col1] = t1;
+    }
+}
+
+// Zero-scratch 1-command BM=8, BN=8, BK=128 K4 MMA for AF5H-repacked Q5_K (2 <= m <= 8).
+kernel void q5k_af5h_mm_f16_m8_k4(
+    device float* arena        [[buffer(0)]],
+    constant ulong& x_off      [[buffer(1)]],
+    constant ulong& w_off      [[buffer(2)]],
+    constant ulong& dst_off    [[buffer(3)]],
+    constant ulong& plane1_off [[buffer(4)]],
+    constant ulong& plane2_off [[buffer(5)]],
+    constant uint& m_dim       [[buffer(6)]],
+    constant uint& k_dim       [[buffer(7)]],
+    constant uint& n_dim       [[buffer(8)]],
+    device const uchar* wbuf   [[buffer(9)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    ushort sgid                [[simdgroup_index_in_threadgroup]],
+    ushort slid                [[thread_index_in_simdgroup]]
+) {
+    if (m_dim == 0u || n_dim == 0u || k_dim == 0u) return;
+    threadgroup half  Ah[4u * 8u * 40u];
+    threadgroup half  Bh[4u * 8u * 40u];
+    threadgroup float Cs[4u * 64u];
+
+    const uint col0 = tgid.x * 8u;
+    const uint tix  = (uint)sgid * 32u + (uint)slid;
+    const uint nblocks32 = k_dim / 32u;
+
+    device const float* x       = (device const float*)((device char*)arena + x_off);
+    device float*       dst     = (device float*)((device char*)arena + dst_off);
+    device const uchar* wp0     = wbuf + w_off;
+    device const uint*  hb_base = (device const uint*)(wbuf + w_off + plane1_off);
+    device const half2* dm_base = (device const half2*)(wbuf + w_off + plane2_off);
+
+    const uint ar     = (uint)slid >> 2u;       // 0..7 row
+    const uint ak     = ((uint)slid & 3u) * 8u; // 0, 8, 16, 24
+    const uint c_in   = (uint)slid >> 2u;       // 0..7 col
+    const uint seg    = (uint)slid & 3u;        // 0..3 (4 bytes = 8 sequential nibbles)
+    const uint col    = col0 + c_in;
+    const bool col_ok = col < n_dim;
+    const uint col_cl = min(col, n_dim - 1u);
+
+    threadgroup half* Ah_sg = Ah + (uint)sgid * 8u * 40u;
+    threadgroup half* Bh_sg = Bh + (uint)sgid * 8u * 40u;
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint b0 = 0u; b0 < nblocks32; b0 += 4u) {
+        const uint b = b0 + (uint)sgid;
+        const uint kbase = b * 32u;
+        if (ar < m_dim) {
+            device const float4* xp = (device const float4*)(x + (ulong)ar * k_dim + kbase + ak);
+            *(threadgroup half4*)(Ah_sg + ar * 40u + ak + 0u) = half4(xp[0]);
+            *(threadgroup half4*)(Ah_sg + ar * 40u + ak + 4u) = half4(xp[1]);
+        } else {
+            *(threadgroup half4*)(Ah_sg + ar * 40u + ak + 0u) = half4(0.0h);
+            *(threadgroup half4*)(Ah_sg + ar * 40u + ak + 4u) = half4(0.0h);
+        }
+        const ulong sb_g = (ulong)col_cl * nblocks32 + (ulong)b;
+        const uint pk = col_ok
+            ? *(device const uint*)(wp0 + sb_g * 16ul + (ulong)seg * 4ul)
+            : 0u;
+        const uint h = col_ok ? ((hb_base[sb_g] >> (seg * 8u)) & 0xFFu) : 0u;
+        const half2 dm = col_ok ? dm_base[sb_g] : half2(0.0h);
+        const half4 u0 = half4(
+            half((pk & 0xFu) | ((h << 4u) & 0x10u)),
+            half(((pk >> 4u) & 0xFu) | ((h << 3u) & 0x10u)),
+            half(((pk >> 8u) & 0xFu) | ((h << 2u) & 0x10u)),
+            half(((pk >> 12u) & 0xFu) | ((h << 1u) & 0x10u))
+        );
+        const half4 u1 = half4(
+            half(((pk >> 16u) & 0xFu) | (h & 0x10u)),
+            half(((pk >> 20u) & 0xFu) | ((h >> 1u) & 0x10u)),
+            half(((pk >> 24u) & 0xFu) | ((h >> 2u) & 0x10u)),
+            half(((pk >> 28u) & 0xFu) | ((h >> 3u) & 0x10u))
         );
         *(threadgroup half4*)(Bh_sg + c_in * 40u + seg * 8u + 0u) = fma(u0, dm.x, dm.y);
         *(threadgroup half4*)(Bh_sg + c_in * 40u + seg * 8u + 4u) = fma(u1, dm.x, dm.y);

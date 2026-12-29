@@ -681,9 +681,18 @@ impl ProcessGroup {
         let prev = ((me + n - 1) % n) as u32;
         let len = data.len();
 
-        // reduce-scatter (f32, in place): rank `me` ends owning the fully-reduced
-        // chunk (me+1)%n. Single tag is safe — `prev` sends its 2(n-1) frames in
-        // exactly the FIFO order this rank consumes them.
+        // 2-rank 1-RTT symmetric exchange for small/medium activations (<= 64 KiB):
+        // halves wire RTT vs reduce-scatter + all-gather while keeping IEEE-754
+        // commutative bit-exactness across both ranks.
+        if n == 2 && len * 4 <= 65_536 {
+            self.send_f32_tagged(next, TAG_ALL_REDUCE, data)?;
+            let incoming = self.recv_f32_tagged(prev, TAG_ALL_REDUCE)?;
+            expect_len(incoming.len(), len)?;
+            for (d, v) in data.iter_mut().zip(incoming) {
+                *d = finalize(op, combine(op, *d, v), 2);
+            }
+            return Ok(());
+        }
         for step in 0..n - 1 {
             let (ss, se) = ring_chunk(len, n, (me + n - step) % n);
             let (rs, re) = ring_chunk(len, n, (me + n - step - 1) % n);
@@ -875,6 +884,24 @@ impl ProcessGroup {
         let me = self.rank() as usize;
         let next = ((me + 1) % n) as u32;
         let prev = ((me + n - 1) % n) as u32;
+
+        // 2-rank 1-RTT symmetric exchange for small/medium activations (<= 64 KiB).
+        if n == 2 && data.len() <= 65_536 {
+            self.transport
+                .send_bytes(next, TAG_ALL_REDUCE, data)?;
+            let incoming = self.recv_coll(prev, TAG_ALL_REDUCE)?;
+            if incoming.len() != data.len() {
+                return Err(CollectiveError::LengthMismatch {
+                    expected: data.len(),
+                    got: incoming.len(),
+                });
+            }
+            reduce_into(data, &incoming, dtype, op);
+            if matches!(op, ReduceKind::Mean) {
+                scale_mean(data, dtype, n);
+            }
+            return Ok(());
+        }
 
         let elems = data.len() / esz;
         let base = elems / n;

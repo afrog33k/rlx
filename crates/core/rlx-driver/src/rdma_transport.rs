@@ -1064,9 +1064,20 @@ impl RdmaInner {
     }
 }
 
+fn poller_spin_budget() -> u32 {
+    static SPINS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SPINS.get_or_init(|| {
+        rlx_ir::env::var("RLX_RDMA_POLL_SPINS")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(2048)
+    })
+}
+
 fn poller_loop(inner: Arc<RdmaInner>, peer: u32, ch: Arc<dyn RdmaChannel>) {
     let mut reassembly: HashMap<u32, ReassemblyEntry> = HashMap::new();
     let mut idle_spins: u32 = 0;
+    let spin_budget = poller_spin_budget();
+    let yield_budget = spin_budget.saturating_mul(2);
 
     while !inner.shutdown.load(Ordering::Relaxed) {
         match ch.poll_recv_slot() {
@@ -1107,9 +1118,9 @@ fn poller_loop(inner: Arc<RdmaInner>, peer: u32, ch: Arc<dyn RdmaChannel>) {
             }
             Ok(None) => {
                 idle_spins = idle_spins.saturating_add(1);
-                if idle_spins < 64 {
+                if idle_spins < spin_budget {
                     std::hint::spin_loop();
-                } else if idle_spins < 256 {
+                } else if idle_spins < yield_budget {
                     thread::yield_now();
                 } else {
                     thread::sleep(Duration::from_micros(50));

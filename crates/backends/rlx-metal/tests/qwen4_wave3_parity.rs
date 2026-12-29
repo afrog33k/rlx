@@ -9589,6 +9589,152 @@ fn wave50_q4k_af4h_repack_m1_and_m8_parity() {
 }
 
 #[test]
+fn wave52_q5k_af5h_repack_m1_and_m8_parity() {
+    let f = DType::F32;
+    for &(m, k, n) in &[(1usize, 2048usize, 4096usize), (4, 2048, 4096), (8, 2048, 4096), (8, 512, 260)] {
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 19 + 3) % 127) as f32 - 63.0) * 0.01)
+            .collect();
+        let w_f32: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 31 + 7) % 113) as f32 - 56.0) * 0.007)
+            .collect();
+        let w_bytes = rlx_gguf::quantize(&w_f32, rlx_gguf::GgmlType::Q5K).expect("q5k");
+
+        let mut g = Graph::new("wave52_q5k_af5h");
+        let x_in = g.input("x", Shape::new(&[m, k], f));
+        let z_in = g.param("z", Shape::new(&[m, k], f));
+        let x_sum = g.add_node(
+            Op::Binary(rlx_ir::op::BinaryOp::Add),
+            vec![x_in, z_in],
+            Shape::new(&[m, k], f),
+        );
+        let w_in = g.param("w", Shape::new(&[w_bytes.len()], DType::U8));
+        let y = g.add_node(
+            Op::DequantMatMul {
+                scheme: QuantScheme::GgufQ5K,
+            },
+            vec![x_sum, w_in],
+            Shape::new(&[m, n], f),
+        );
+        g.set_outputs(vec![y]);
+        let z_zeros = vec![0u8; m * k * 4];
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param_typed("z", &z_zeros, DType::F32);
+        c_cpu.set_param_typed("w", &w_bytes, DType::U8);
+        let cpu = c_cpu.run(&[("x", x.as_slice())]).remove(0);
+
+        let met_af5h = {
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+            let _af5h = rlx_ir::env::scoped("RLX_METAL_Q5K_AF5H", "1");
+            let mut s = Session::new(Device::Metal).compile(g.clone());
+            s.set_param_typed("z", &z_zeros, DType::F32);
+            s.set_param_typed("w", &w_bytes, DType::U8);
+            s.run(&[("x", x.as_slice())]).remove(0)
+        };
+
+        let peak = cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let max_vs_cpu = cpu
+            .iter()
+            .zip(&met_af5h)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&a, &b) in cpu.iter().zip(&met_af5h) {
+            dot += (a as f64) * (b as f64);
+            na += (a as f64) * (a as f64);
+            nb += (b as f64) * (b as f64);
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
+        let tol_cpu = if m == 1 {
+            2e-3 * (1.0 + peak)
+        } else {
+            3e-3 * (1.0 + peak)
+        };
+        eprintln!(
+            "wave52_q5k_af5h m={m} k={k} n={n}: peak={peak:.4} vs_cpu={max_vs_cpu:.6e} (tol={tol_cpu:.6e}) cos={cos:.8}"
+        );
+        assert!(cos > 0.99995, "wave52_q5k_af5h m={m} k={k} n={n} cos={cos}");
+        assert!(
+            max_vs_cpu <= tol_cpu,
+            "wave52_q5k_af5h m={m} k={k} n={n} max_vs_cpu={max_vs_cpu} > tol={tol_cpu}"
+        );
+    }
+
+    // Cold-DRAM ICB speed comparison: AF5H vs default Q5_K (F16_MMA=1) at m=1 and m=8
+    // on both (2048, 4096) and real Qwen4 attn_qkv_gate shape (2048, 12288).
+    for &(k, n, n_unique) in &[(2048usize, 4096usize, 60usize), (2048usize, 12288usize, 20usize)] {
+        let w_f32: Vec<f32> = (0..n * k)
+            .map(|i| (((i * 31 + 7) % 113) as f32 - 56.0) * 0.007)
+            .collect();
+        let w_bytes = rlx_gguf::quantize(&w_f32, rlx_gguf::GgmlType::Q5K).expect("q5k");
+        let q5k_bytes_total = w_bytes.len() * n_unique;
+        for &m in &[1usize, 8usize] {
+            let mut g = Graph::new(format!("wave52_q5k_af5h_bench_m{m}_{n}"));
+            let x_in = g.input("x", Shape::new(&[m, k], f));
+            let z_in = g.param("z", Shape::new(&[m, k], f));
+            let x_sum = g.add_node(
+                Op::Binary(rlx_ir::op::BinaryOp::Add),
+                vec![x_in, z_in],
+                Shape::new(&[m, k], f),
+            );
+            let mut acc = None;
+            for r in 0..n_unique {
+                let w_in = g.param(format!("w{r}"), Shape::new(&[w_bytes.len()], DType::U8));
+                let y = g.add_node(
+                    Op::DequantMatMul {
+                        scheme: QuantScheme::GgufQ5K,
+                    },
+                    vec![x_sum, w_in],
+                    Shape::new(&[m, n], f),
+                );
+                acc = Some(match acc {
+                    None => y,
+                    Some(a) => g.add_node(
+                        Op::Binary(rlx_ir::op::BinaryOp::Add),
+                        vec![a, y],
+                        Shape::new(&[m, n], f),
+                    ),
+                });
+            }
+            g.set_outputs(vec![acc.unwrap()]);
+            let x: Vec<f32> = (0..m * k)
+                .map(|i| (((i * 19 + 3) % 127) as f32 - 63.0) * 0.01)
+                .collect();
+            let z_zeros = vec![0u8; m * k * 4];
+            for (label, af5h_on) in [("default_f16mma", "0"), ("af5h", "1")] {
+                let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+                let _f16 = rlx_ir::env::scoped("RLX_METAL_F16_MMA", "1");
+                let _af5h = rlx_ir::env::scoped("RLX_METAL_Q5K_AF5H", af5h_on);
+                let mut s = Session::new(Device::Metal).compile(g.clone());
+                s.set_param_typed("z", &z_zeros, DType::F32);
+                for r in 0..n_unique {
+                    s.set_param_typed(&format!("w{r}"), &w_bytes, DType::U8);
+                }
+                for _ in 0..3 {
+                    let _ = s.run(&[("x", x.as_slice())]);
+                }
+                let mut ts = Vec::new();
+                for _ in 0..7 {
+                    let t0 = std::time::Instant::now();
+                    let out = s.run(&[("x", x.as_slice())]).remove(0);
+                    std::hint::black_box(&out);
+                    ts.push(t0.elapsed().as_secs_f64());
+                }
+                ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let med_s = ts[ts.len() / 2];
+                let op_ms = med_s * 1e3 / (n_unique as f64);
+                let eff_gb_s = (q5k_bytes_total as f64) / med_s / 1e9;
+                eprintln!(
+                    "wave52_bench n={n} m={m} {label:15}: total_ms={:.2} op_ms={op_ms:.4} eff_q5k_gb_s={eff_gb_s:.1}",
+                    med_s * 1e3
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn wave38b_q4k_q8a_repack_match_cpu() {
     let f = DType::F32;
     for &(m, k, n) in &[(4usize, 2048usize, 4096usize), (8, 2048, 4096), (4, 512, 260)] {
@@ -10028,6 +10174,114 @@ fn wave39_moe_fp16_parity() {
                     .fold(0.0f32, f32::max);
                 eprintln!("wave39_moe m={m} out={idx} icb={icb_flag}: peak={peak:.4} max_abs={max_abs:.6e}");
                 assert!(max_abs <= tol, "m={m} out={idx} icb={icb_flag}: max_abs={max_abs} > {tol}");
+            }
+        }
+    }
+}
+
+#[test]
+fn wave55_moe_out_of_range_expert_skip_parity() {
+    use rlx_ir::{DType, Graph, Op, QuantScheme, Shape};
+    use rlx_runtime::{Device, Session};
+
+    let e = 8usize;
+    let k = 256usize;
+    let n = 64usize;
+    let nb = k / 256;
+
+    let wg: Vec<u8> = {
+        let mut out = vec![0u8; e * n * nb * 136];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = ((i as u32).wrapping_mul(37).wrapping_add(11) & 0xff) as u8;
+        }
+        for blk_idx in 0..(e * n * nb) {
+            let off = blk_idx * 136;
+            let d = half::f16::from_f32(0.004).to_le_bytes();
+            out[off] = d[0];
+            out[off + 1] = d[1];
+        }
+        out
+    };
+    let wd: Vec<u8> = {
+        let mut out = vec![0u8; e * n * nb * 144];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = ((i as u32).wrapping_mul(53).wrapping_add(29) & 0xff) as u8;
+        }
+        for blk_idx in 0..(e * n * nb) {
+            let off = blk_idx * 144;
+            let d = half::f16::from_f32(0.003).to_le_bytes();
+            let dmin = half::f16::from_f32(0.001).to_le_bytes();
+            out[off] = d[0];
+            out[off + 1] = d[1];
+            out[off + 2] = dmin[0];
+            out[off + 3] = dmin[1];
+        }
+        out
+    };
+
+    for m in [1usize, 8usize, 64usize] {
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 19 + 3) % 101) as f32 - 50.0) * 0.015)
+            .collect();
+        // Half in-range, half out-of-range (e == num_experts, junk bucket).
+        let e_idx: Vec<f32> = (0..m)
+            .map(|r| if r % 2 == 0 { (r % e) as f32 } else { e as f32 })
+            .collect();
+
+        let f = DType::F32;
+        let mut g = Graph::new(&format!("wave55_oor_{m}"));
+        let x_in = g.input("x", Shape::new(&[m, k], f));
+        let e_in = g.input("e", Shape::new(&[m], f));
+        let wg_p = g.param("wg", Shape::new(&[wg.len()], DType::U8));
+        let wd_p = g.param("wd", Shape::new(&[wd.len()], DType::U8));
+        let y_iq = g.add_node(
+            Op::DequantGroupedMatMul {
+                scheme: QuantScheme::GgufIQ4XS,
+            },
+            vec![x_in, wg_p, e_in],
+            Shape::new(&[m, n], f),
+        );
+        let y_q4k = g.add_node(
+            Op::DequantGroupedMatMul {
+                scheme: QuantScheme::GgufQ4K,
+            },
+            vec![x_in, wd_p, e_in],
+            Shape::new(&[m, n], f),
+        );
+        g.set_outputs(vec![y_iq, y_q4k]);
+
+        let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+        c_cpu.set_param_typed("wg", &wg, DType::U8);
+        c_cpu.set_param_typed("wd", &wd, DType::U8);
+        let cpu = c_cpu.run(&[("x", &x), ("e", &e_idx)]);
+
+        for &(bm16_flag, icb_flag) in &[("0", "0"), ("0", "1"), ("1", "1")] {
+            let _bm16 = rlx_ir::env::scoped("RLX_METAL_MOE_PREFILL_BM16", bm16_flag);
+            let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+            let mut c_met = Session::new(Device::Metal).compile(g.clone());
+            c_met.set_param_typed("wg", &wg, DType::U8);
+            c_met.set_param_typed("wd", &wd, DType::U8);
+            let met = c_met.run(&[("x", &x), ("e", &e_idx)]);
+            for out_i in 0..2 {
+                assert!(
+                    met[out_i].iter().all(|v| v.is_finite()),
+                    "non-finite value at m={m} out={out_i} bm16={bm16_flag} icb={icb_flag}"
+                );
+                for r in (0..m).step_by(2) {
+                    let row_cpu = &cpu[out_i][r * n..(r + 1) * n];
+                    let row_met = &met[out_i][r * n..(r + 1) * n];
+                    let peak = row_cpu.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                    let tol = 3e-3 * (1.0 + peak);
+                    let max_abs = row_cpu
+                        .iter()
+                        .zip(row_met)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_abs <= tol,
+                        "m={m} r={r} out={out_i} bm16={bm16_flag} icb={icb_flag}: max_abs={max_abs} > {tol}"
+                    );
+                }
             }
         }
     }

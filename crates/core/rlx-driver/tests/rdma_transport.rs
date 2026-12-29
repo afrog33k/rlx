@@ -357,3 +357,147 @@ fn native_verbs_list_devices_smoke() {
         .expect("list_rdma_devices via native librdma/libibverbs should not fail");
     eprintln!("[rdma smoke] discovered devices: {:?}", devs);
 }
+
+#[test]
+fn uc_two_rank_all_reduce_f32_small_and_large() {
+    use rlx_driver::ReduceMode;
+
+    let (transports, _) = build_in_memory_mesh(2, 256 * 1024, 4096, false);
+    let ops = [
+        ReduceKind::Sum,
+        ReduceKind::Mean,
+        ReduceKind::Max,
+        ReduceKind::Min,
+    ];
+    for len in [2048usize, 24_576usize] {
+        let base0: Vec<f32> = (0..len).map(|i| ((i * 7 + 3) % 97) as f32 * 0.125 - 6.0).collect();
+        let base1: Vec<f32> = (0..len).map(|i| ((i * 11 + 5) % 89) as f32 * 0.25 - 9.0).collect();
+
+        for op in ops {
+            let t0 = Arc::clone(&transports[0]);
+            let t1 = Arc::clone(&transports[1]);
+            let b0 = base0.clone();
+            let b1 = base1.clone();
+
+            let h0 = thread::spawn(move || {
+                let g = ProcessGroup::new(t0);
+                let mut ring = b0.clone();
+                g.all_reduce_mode(&mut ring, op, ReduceMode::Ring).unwrap();
+                let mut det = b0;
+                g.all_reduce_mode(&mut det, op, ReduceMode::Deterministic)
+                    .unwrap();
+                (ring, det)
+            });
+            let h1 = thread::spawn(move || {
+                let g = ProcessGroup::new(t1);
+                let mut ring = b1.clone();
+                g.all_reduce_mode(&mut ring, op, ReduceMode::Ring).unwrap();
+                let mut det = b1;
+                g.all_reduce_mode(&mut det, op, ReduceMode::Deterministic)
+                    .unwrap();
+                (ring, det)
+            });
+
+            let (r0, d0) = h0.join().unwrap();
+            let (r1, d1) = h1.join().unwrap();
+
+            for i in 0..len {
+                assert_eq!(
+                    r0[i].to_bits(),
+                    r1[i].to_bits(),
+                    "rank0 vs rank1 not bit-exact at len={len} op={op:?} idx={i}"
+                );
+                assert!(
+                    (r0[i] - d0[i]).abs() <= 1e-5,
+                    "ring vs deterministic mismatch at len={len} op={op:?} idx={i}: {} vs {}",
+                    r0[i],
+                    d0[i]
+                );
+                assert_eq!(d0[i].to_bits(), d1[i].to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn uc_two_rank_all_reduce_typed_f16_bf16_f32() {
+    let (transports, _) = build_in_memory_mesh(2, 256 * 1024, 4096, false);
+    for (dtype, elems, tol) in [
+        (rlx_ir::DType::F16, 2048usize, 1e-2f32),
+        (rlx_ir::DType::F16, 40_000usize, 1e-2f32),
+        (rlx_ir::DType::BF16, 2048usize, 5e-2f32),
+        (rlx_ir::DType::F32, 2048usize, 1e-5f32),
+    ] {
+        for op in [ReduceKind::Sum, ReduceKind::Mean] {
+            let a: Vec<f32> = (0..elems)
+                .map(|i| ((i % 29) as f32 - 14.0) * 0.25)
+                .collect();
+            let b: Vec<f32> = (0..elems)
+                .map(|i| ((i % 31) as f32 - 15.0) * 0.125)
+                .collect();
+            let enc = |vals: &[f32]| -> Vec<u8> {
+                match dtype {
+                    rlx_ir::DType::F16 => vals
+                        .iter()
+                        .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                        .collect(),
+                    rlx_ir::DType::BF16 => vals
+                        .iter()
+                        .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                        .collect(),
+                    rlx_ir::DType::F32 => vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    _ => unreachable!(),
+                }
+            };
+            let dec = |bytes: &[u8]| -> Vec<f32> {
+                match dtype {
+                    rlx_ir::DType::F16 => bytes
+                        .chunks_exact(2)
+                        .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+                        .collect(),
+                    rlx_ir::DType::BF16 => bytes
+                        .chunks_exact(2)
+                        .map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32())
+                        .collect(),
+                    rlx_ir::DType::F32 => bytes
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect(),
+                    _ => unreachable!(),
+                }
+            };
+
+            let t0 = Arc::clone(&transports[0]);
+            let t1 = Arc::clone(&transports[1]);
+            let mut raw0 = enc(&a);
+            let mut raw1 = enc(&b);
+            let h0 = thread::spawn(move || {
+                let g = ProcessGroup::new(t0);
+                g.all_reduce_typed(&mut raw0, dtype, op).unwrap();
+                raw0
+            });
+            let h1 = thread::spawn(move || {
+                let g = ProcessGroup::new(t1);
+                g.all_reduce_typed(&mut raw1, dtype, op).unwrap();
+                raw1
+            });
+            let out0 = h0.join().unwrap();
+            let out1 = h1.join().unwrap();
+            assert_eq!(out0, out1, "typed all_reduce not bit-exact for {dtype:?} {op:?}");
+            let dec0 = dec(&out0);
+            for i in 0..elems {
+                let want = if matches!(op, ReduceKind::Mean) {
+                    (a[i] + b[i]) * 0.5
+                } else {
+                    a[i] + b[i]
+                };
+                assert!(
+                    (dec0[i] - want).abs() <= tol,
+                    "typed mismatch dtype={dtype:?} op={op:?} i={i}: got {} want {}",
+                    dec0[i],
+                    want
+                );
+            }
+        }
+    }
+}
