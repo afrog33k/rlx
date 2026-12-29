@@ -257,6 +257,68 @@ pub fn metal_sgemm_bufs(
     let m_u = m as u32;
     let k_u = k as u32;
     let n_u = n as u32;
+    let f32w_sk = f32w_mma_sk_count(m, k, n);
+    if f32w_sk > 1
+        && (m as u64 * n as u64 * f32w_sk as u64) <= 524_288
+        && std::ptr::eq(a as *const _, c as *const _)
+    {
+        let kk = kernels();
+        if let Ok(scr) = kk.q8_split_scratch() {
+            let a_u = a_off as u64;
+            let b_u = b_off as u64;
+            let c_u = c_off as u64;
+            let sk_pipe = if m <= 8 {
+                &kk.sgemm_f32w_mma_m8_sk_off
+            } else {
+                &kk.sgemm_f32w_mma_m16_sk_off
+            };
+            enc.memory_barrier_buffers();
+            enc.set_compute_pipeline_state(sk_pipe);
+            enc.set_buffer(0, Some(a), 0);
+            enc.set_bytes(1, 8, &a_u as *const _ as *const _);
+            enc.set_bytes(2, 8, &b_u as *const _ as *const _);
+            enc.set_buffer(3, Some(scr), 0);
+            enc.set_bytes(4, 4, &m_u as *const _ as *const _);
+            enc.set_bytes(5, 4, &k_u as *const _ as *const _);
+            enc.set_bytes(6, 4, &n_u as *const _ as *const _);
+            enc.set_buffer(7, Some(b), 0);
+            enc.set_bytes(8, 4, &f32w_sk as *const _ as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize {
+                    width: (n as u64).div_ceil(32),
+                    height: f32w_sk as u64,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            enc.memory_barrier_buffers();
+            enc.set_compute_pipeline_state(&kk.q8_0_sk_reduce);
+            enc.set_buffer(0, Some(c), 0);
+            enc.set_buffer(1, Some(scr), 0);
+            enc.set_bytes(2, 8, &c_u as *const _ as *const _);
+            enc.set_bytes(3, 4, &m_u as *const _ as *const _);
+            enc.set_bytes(4, 4, &n_u as *const _ as *const _);
+            enc.set_bytes(5, 4, &f32w_sk as *const _ as *const _);
+            enc.dispatch_threads(
+                MTLSize {
+                    width: n as u64,
+                    height: m as u64,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 256u64.min(n as u64).max(1),
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            enc.memory_barrier_buffers();
+            return;
+        }
+    }
     if sgemm_m16_coal_ok(m, k, n) && std::ptr::eq(a as *const _, c as *const _) {
         let kk = kernels();
         let a_u = a_off as u64;
@@ -644,6 +706,37 @@ pub fn metal_sgemm_residual_bufs(
     true
 }
 
+fn mma_sk_count_inner(m: usize, k: usize, n: usize) -> u32 {
+    if !(2..=16).contains(&m) || k < 1024 || !k.is_multiple_of(32) || n < 32 {
+        return 1;
+    }
+    let n_tiles = (n as u32).div_ceil(32);
+    if n_tiles >= 256 {
+        return 1;
+    }
+    let want = 256u32.div_ceil(n_tiles).clamp(1, 8);
+    let max_sk_k = ((k as u32 / 32) / 4).max(1);
+    let max_scr = 524_288u32 / ((m * n) as u32).max(1);
+    want.min(max_sk_k).min(max_scr).clamp(1, 8)
+}
+
+pub(crate) fn f16w_mma_sk_count(m: usize, k: usize, n: usize) -> u32 {
+    if rlx_ir::env::var("RLX_METAL_F16W_MMA_SK").as_deref() == Some("0") {
+        return 1;
+    }
+    mma_sk_count_inner(m, k, n)
+}
+
+pub(crate) fn f32w_mma_sk_count(m: usize, k: usize, n: usize) -> u32 {
+    if !crate::backend::encode::ops::m8_mma()
+        || !crate::backend::encode::ops::steel_gemm()
+        || rlx_ir::env::var("RLX_METAL_F32W_MMA_SK").as_deref() == Some("0")
+    {
+        return 1;
+    }
+    mma_sk_count_inner(m, k, n)
+}
+
 /// C = A_f32 @ B_f16 → C_f32. Loads half weights in-kernel (no full-matrix cast).
 pub fn metal_sgemm_f16w_bufs(
     enc: &ComputeCommandEncoderRef,
@@ -753,9 +846,63 @@ pub fn metal_sgemm_f16w_bufs(
     if (2..=16).contains(&m)
         && k.is_multiple_of(32)
         && n >= 32
-        && n.is_multiple_of(32)
         && rlx_ir::env::var("RLX_METAL_F16W_MMA").as_deref() != Some("0")
     {
+        let sk = f16w_mma_sk_count(m, k, n);
+        if sk > 1
+            && (m as u64 * n as u64 * sk as u64) <= 524_288
+            && let Ok(scr) = kk.q8_split_scratch()
+        {
+            enc.memory_barrier_buffers();
+            let sk_pipe = if m <= 8 {
+                &kk.sgemm_f16w_mma_m8_sk
+            } else {
+                &kk.sgemm_f16w_mma_m16_sk
+            };
+            enc.set_compute_pipeline_state(sk_pipe);
+            enc.set_buffer(0, Some(a), a_off as u64);
+            enc.set_buffer(1, Some(b), b_off as u64);
+            enc.set_buffer(2, Some(scr), 0);
+            enc.set_bytes(3, 4, &m_u as *const _ as *const _);
+            enc.set_bytes(4, 4, &k_u as *const _ as *const _);
+            enc.set_bytes(5, 4, &n_u as *const _ as *const _);
+            enc.set_bytes(6, 4, &sk as *const _ as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize {
+                    width: (n as u64).div_ceil(32),
+                    height: sk as u64,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            enc.memory_barrier_buffers();
+            let c_u = c_off as u64;
+            enc.set_compute_pipeline_state(&kk.q8_0_sk_reduce);
+            enc.set_buffer(0, Some(c), 0);
+            enc.set_buffer(1, Some(scr), 0);
+            enc.set_bytes(2, 8, &c_u as *const _ as *const _);
+            enc.set_bytes(3, 4, &m_u as *const _ as *const _);
+            enc.set_bytes(4, 4, &n_u as *const _ as *const _);
+            enc.set_bytes(5, 4, &sk as *const _ as *const _);
+            enc.dispatch_threads(
+                MTLSize {
+                    width: n as u64,
+                    height: m as u64,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: 256u64.min(n as u64).max(1),
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            enc.memory_barrier_buffers();
+            return;
+        }
         let pipe = if m <= 8 {
             &kk.sgemm_f16w_mma_m8
         } else {
@@ -927,6 +1074,40 @@ pub fn metal_sgemm_bf16w_small_bufs(
     k: usize,
     n: usize,
 ) -> bool {
+    if (2..=16).contains(&m)
+        && k.is_multiple_of(32)
+        && n >= 32
+        && n.is_multiple_of(32)
+        && !rlx_ir::env::flag("RLX_METAL_BF16W_DISABLE")
+        && rlx_ir::env::var("RLX_METAL_F16W_MMA").as_deref() != Some("0")
+    {
+        let kk = kernels();
+        let (m_u, k_u, n_u) = (m as u32, k as u32, n as u32);
+        enc.set_compute_pipeline_state(if m <= 8 {
+            &kk.sgemm_bf16w_mma_m8
+        } else {
+            &kk.sgemm_bf16w_mma_m16
+        });
+        enc.set_buffer(0, Some(a), a_off as u64);
+        enc.set_buffer(1, Some(b), b_off as u64);
+        enc.set_buffer(2, Some(c), c_off as u64);
+        enc.set_bytes(3, 4, &m_u as *const _ as *const _);
+        enc.set_bytes(4, 4, &k_u as *const _ as *const _);
+        enc.set_bytes(5, 4, &n_u as *const _ as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: (n as u64).div_ceil(32),
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+        return true;
+    }
     let rows8 = n.is_multiple_of(8) && !rlx_ir::env::flag("RLX_METAL_BF16W_ROWS_DISABLE");
     if m == 0
         || m > if rows8 { 8 } else { 4 }
