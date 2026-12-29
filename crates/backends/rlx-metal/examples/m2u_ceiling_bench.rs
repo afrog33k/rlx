@@ -694,8 +694,316 @@ fn run_stream_hold(secs: f64) -> Value {
     })
 }
 
+fn bench_prefill_moe_suite(m_tok: usize, warmup: usize, iters: usize) -> Vec<Value> {
+    let (top_k, k, inter, out_n, e) = (8usize, 2048usize, 512usize, 2048usize, 256usize);
+    let m_rows = m_tok * top_k;
+    let (e_idx, actual_unique) = make_route_indices(m_tok, top_k, 256);
+
+    let wg = synth_iq4xs_experts(e, inter, k, 37);
+    let wu = synth_iq4xs_experts(e, inter, k, 71);
+    let wd = synth_q4k_experts(e, out_n, inter);
+    let x_gu: Vec<f32> = (0..m_rows * k).map(|i| ((i as f32) * 0.011).sin()).collect();
+    let x_dn: Vec<f32> = (0..m_rows * inter).map(|i| ((i as f32) * 0.017).cos()).collect();
+
+    let f = DType::F32;
+    let mut g_gu = Graph::new("prefill_moe_gu");
+    {
+        let x_in = g_gu.input("x", Shape::new(&[m_rows, k], f));
+        let e_in = g_gu.input("e", Shape::new(&[m_rows], f));
+        let wg_p = g_gu.param("wg", Shape::new(&[wg.len()], DType::U8));
+        let wu_p = g_gu.param("wu", Shape::new(&[wu.len()], DType::U8));
+        let gate = g_gu.add_node(
+            Op::DequantGroupedMatMul {
+                scheme: QuantScheme::GgufIQ4XS,
+            },
+            vec![x_in, wg_p, e_in],
+            Shape::new(&[m_rows, inter], f),
+        );
+        let up = g_gu.add_node(
+            Op::DequantGroupedMatMul {
+                scheme: QuantScheme::GgufIQ4XS,
+            },
+            vec![x_in, wu_p, e_in],
+            Shape::new(&[m_rows, inter], f),
+        );
+        let silu = g_gu.add_node(
+            Op::Activation(Activation::Silu),
+            vec![gate],
+            Shape::new(&[m_rows, inter], f),
+        );
+        let act = g_gu.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![silu, up],
+            Shape::new(&[m_rows, inter], f),
+        );
+        g_gu.set_outputs(vec![act]);
+    }
+
+    let mut g_dn = Graph::new("prefill_moe_dn");
+    {
+        let x_in = g_dn.input("x", Shape::new(&[m_rows, inter], f));
+        let e_in = g_dn.input("e", Shape::new(&[m_rows], f));
+        let wd_p = g_dn.param("wd", Shape::new(&[wd.len()], DType::U8));
+        let down = g_dn.add_node(
+            Op::DequantGroupedMatMul {
+                scheme: QuantScheme::GgufQ4K,
+            },
+            vec![x_in, wd_p, e_in],
+            Shape::new(&[m_rows, out_n], f),
+        );
+        g_dn.set_outputs(vec![down]);
+    }
+
+    let arms: [(&str, Option<(&str, &str, &str, &str)>); 6] = [
+        ("swz64x32", Some(("0", "1", "1", "1"))),
+        ("bm16_bk32", Some(("1", "0", "1", "1"))),
+        ("bm16_bk64", Some(("1", "0", "1", "0"))),
+        ("bm32_bk64", Some(("0", "0", "1", "1"))),
+        ("bm32_steel", Some(("0", "0", "0", "1"))),
+        ("auto_default", None),
+    ];
+
+    let mut ref_gu: Option<Vec<f32>> = None;
+    let mut ref_dn: Option<Vec<f32>> = None;
+    let mut ref_gu_abs_max = 1.0f32;
+    let mut ref_dn_abs_max = 1.0f32;
+    let mut results = Vec::with_capacity(arms.len());
+
+    for &(arm, overrides) in &arms {
+        let _e1 = rlx_ir::env::scoped("RLX_METAL_MOE_GEMM", "1");
+        let _e2 = rlx_ir::env::scoped("RLX_METAL_MOE_STEEL", "1");
+        let _e3 = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+        let (_e4, _e5, _e6, _e7) = match overrides {
+            Some((bm16, swz, bk64, g_bk32)) => (
+                rlx_ir::env::scoped("RLX_METAL_MOE_PREFILL_BM16", bm16),
+                rlx_ir::env::scoped("RLX_METAL_MOE_SWZ", swz),
+                rlx_ir::env::scoped("RLX_METAL_MOE_COALESCED_BK64", bk64),
+                rlx_ir::env::scoped("RLX_METAL_MOE_GROUPED_BK32", g_bk32),
+            ),
+            None => (
+                rlx_ir::env::scoped_remove("RLX_METAL_MOE_PREFILL_BM16"),
+                rlx_ir::env::scoped_remove("RLX_METAL_MOE_SWZ"),
+                rlx_ir::env::scoped_remove("RLX_METAL_MOE_COALESCED_BK64"),
+                rlx_ir::env::scoped_remove("RLX_METAL_MOE_GROUPED_BK32"),
+            ),
+        };
+
+        let (gu_min_ms, gu_med_ms, gu_out) = {
+            let mut sess = Session::new(Device::Metal).compile(g_gu.clone());
+            sess.set_param_typed("wg", &wg, DType::U8);
+            sess.set_param_typed("wu", &wu, DType::U8);
+            let mut last = Vec::new();
+            for _ in 0..warmup {
+                last = sess.run(&[("x", x_gu.as_slice()), ("e", e_idx.as_slice())]).remove(0);
+                std::hint::black_box(&last);
+            }
+            let mut samples = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                last = sess.run(&[("x", x_gu.as_slice()), ("e", e_idx.as_slice())]).remove(0);
+                samples.push(t0.elapsed().as_secs_f64() * 1e3);
+                std::hint::black_box(&last);
+            }
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            (samples[0], samples[samples.len() / 2], last)
+        };
+
+        let (dn_min_ms, dn_med_ms, dn_out) = {
+            let mut sess = Session::new(Device::Metal).compile(g_dn.clone());
+            sess.set_param_typed("wd", &wd, DType::U8);
+            let mut last = Vec::new();
+            for _ in 0..warmup {
+                last = sess.run(&[("x", x_dn.as_slice()), ("e", e_idx.as_slice())]).remove(0);
+                std::hint::black_box(&last);
+            }
+            let mut samples = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                last = sess.run(&[("x", x_dn.as_slice()), ("e", e_idx.as_slice())]).remove(0);
+                samples.push(t0.elapsed().as_secs_f64() * 1e3);
+                std::hint::black_box(&last);
+            }
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            (samples[0], samples[samples.len() / 2], last)
+        };
+
+        let gu_max_diff = match &ref_gu {
+            None => {
+                ref_gu_abs_max = gu_out.iter().map(|v| v.abs()).fold(0.0f32, f32::max).max(1e-6);
+                ref_gu = Some(gu_out);
+                0.0f32
+            }
+            Some(r) => gu_out.iter().zip(r).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max),
+        };
+        let dn_max_diff = match &ref_dn {
+            None => {
+                ref_dn_abs_max = dn_out.iter().map(|v| v.abs()).fold(0.0f32, f32::max).max(1e-6);
+                ref_dn = Some(dn_out);
+                0.0f32
+            }
+            Some(r) => dn_out.iter().zip(r).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max),
+        };
+
+        let total_ms = gu_med_ms + dn_med_ms;
+        let total_min_ms = gu_min_ms + dn_min_ms;
+        results.push(json!({
+            "arm": arm,
+            "m_tok": m_tok,
+            "m_rows": m_rows,
+            "unique_experts": actual_unique,
+            "gate_up_med_ms": (gu_med_ms * 1000.0).round() / 1000.0,
+            "down_med_ms": (dn_med_ms * 1000.0).round() / 1000.0,
+            "total_med_ms": (total_ms * 1000.0).round() / 1000.0,
+            "total_min_ms": (total_min_ms * 1000.0).round() / 1000.0,
+            "proj_40layers_ms": (total_ms * 40.0 * 100.0).round() / 100.0,
+            "gu_max_diff": gu_max_diff,
+            "gu_rel_diff": gu_max_diff / ref_gu_abs_max,
+            "down_max_diff": dn_max_diff,
+            "down_rel_diff": dn_max_diff / ref_dn_abs_max,
+        }));
+    }
+    results
+}
+
+fn bench_prefill_dense_shape(
+    fmt: Fmt,
+    m: usize,
+    k: usize,
+    n: usize,
+    calls: usize,
+    reps: usize,
+    warmup: usize,
+    iters: usize,
+) -> Value {
+    let scheme = fmt.scheme();
+    let ggml = match fmt {
+        Fmt::Gguf(g, _, _) => g,
+        _ => panic!("prefill dense expects GGUF"),
+    };
+    let wb = make_gguf_weights(k, n, ggml);
+    let mut g = Graph::new("prefill_dense_ab");
+    let x_n = g.input("x", Shape::new(&[m, k], DType::F32));
+    let mut acc = None;
+    for r in 0..reps {
+        let wp = g.param(format!("w{r}"), Shape::new(&[wb.len()], DType::U8));
+        let y = g.add_node(Op::DequantMatMul { scheme }, vec![x_n, wp], Shape::new(&[m, n], DType::F32));
+        acc = Some(match acc {
+            None => y,
+            Some(a) => g.add_node(Op::Binary(BinaryOp::Add), vec![a, y], Shape::new(&[m, n], DType::F32)),
+        });
+    }
+    g.set_outputs(vec![acc.unwrap()]);
+    let x_data: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.013).sin()).collect();
+
+    let run_arm = |mps_f16: Option<&str>, min_n: Option<&str>| -> (f64, Vec<f32>) {
+        let _e1 = rlx_ir::env::scoped("RLX_METAL_STEEL_GEMM", "1");
+        let _e2 = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+        let _e3 = match mps_f16 {
+            Some(v) => rlx_ir::env::scoped("RLX_METAL_PREFILL_MPS_F16", v),
+            None => rlx_ir::env::scoped_remove("RLX_METAL_PREFILL_MPS_F16"),
+        };
+        let _e4 = match min_n {
+            Some(v) => rlx_ir::env::scoped("RLX_METAL_PREFILL_MPS_MIN_N", v),
+            None => rlx_ir::env::scoped_remove("RLX_METAL_PREFILL_MPS_MIN_N"),
+        };
+        let mut sess = Session::new(Device::Metal).compile(g.clone());
+        for r in 0..reps {
+            sess.set_param_typed(&format!("w{r}"), &wb, DType::U8);
+        }
+        let mut last = Vec::new();
+        for _ in 0..warmup {
+            last = sess.run(&[("x", x_data.as_slice())]).remove(0);
+            std::hint::black_box(&last);
+        }
+        let mut samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            last = sess.run(&[("x", x_data.as_slice())]).remove(0);
+            samples.push((t0.elapsed().as_secs_f64() * 1e3) / (reps as f64));
+            std::hint::black_box(&last);
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        (samples[samples.len() / 2], last)
+    };
+
+    let (auto_op_ms, out_auto) = run_arm(None, None);
+    let (mps_on_op_ms, out_on) = run_arm(Some("1"), Some("256"));
+    let (mps_off_op_ms, out_off) = run_arm(Some("0"), Some("256"));
+    let max_diff = out_on.iter().zip(&out_off).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let auto_max_diff = out_auto.iter().zip(&out_on).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let auto_calls_ms = auto_op_ms * (calls as f64);
+    let mps_on_calls_ms = mps_on_op_ms * (calls as f64);
+    let mps_off_calls_ms = mps_off_op_ms * (calls as f64);
+    let speedup = if mps_off_op_ms > 0.0 { mps_on_op_ms / mps_off_op_ms } else { 0.0 };
+
+    json!({
+        "format": fmt.name(),
+        "m": m,
+        "k": k,
+        "n": n,
+        "calls": calls,
+        "auto_op_ms": (auto_op_ms * 1000.0).round() / 1000.0,
+        "mps_on_op_ms": (mps_on_op_ms * 1000.0).round() / 1000.0,
+        "mps_off_op_ms": (mps_off_op_ms * 1000.0).round() / 1000.0,
+        "auto_calls_ms": (auto_calls_ms * 100.0).round() / 100.0,
+        "mps_on_calls_ms": (mps_on_calls_ms * 100.0).round() / 100.0,
+        "mps_off_calls_ms": (mps_off_calls_ms * 100.0).round() / 100.0,
+        "speedup_mps_off": (speedup * 1000.0).round() / 1000.0,
+        "max_diff": max_diff,
+        "auto_max_diff": auto_max_diff,
+    })
+}
+
+fn run_prefill_ceiling_bench() -> Value {
+    // Throwaway pre-warm so GPU P-state clocks settle before auto_default runs.
+    let _ = bench_prefill_moe_suite(512, 4, 4);
+    let moe_512 = bench_prefill_moe_suite(512, 6, 15);
+    let moe_1024 = bench_prefill_moe_suite(1024, 6, 15);
+
+    let q5k = Fmt::Gguf(GgmlType::Q5K, QuantScheme::GgufQ5K, "GgufQ5K");
+    let q8 = Fmt::Gguf(GgmlType::Q8_0, QuantScheme::GgufQ8_0, "GgufQ8_0");
+    let dense_shapes = vec![
+        bench_prefill_dense_shape(q5k, 512, 2048, 8192, 30, 4, 4, 11),
+        bench_prefill_dense_shape(q8, 512, 4096, 2048, 40, 4, 4, 11),
+        bench_prefill_dense_shape(q8, 512, 8192, 256, 81, 4, 4, 11),
+        bench_prefill_dense_shape(q5k, 512, 2048, 4096, 30, 4, 4, 11),
+        bench_prefill_dense_shape(q8, 512, 2048, 8192, 10, 4, 4, 11),
+        bench_prefill_dense_shape(q8, 512, 2048, 512, 100, 4, 4, 11),
+    ];
+
+    let sum_auto_ms: f64 = dense_shapes.iter().map(|v| v["auto_calls_ms"].as_f64().unwrap_or(0.0)).sum();
+    let sum_mps_on_ms: f64 = dense_shapes.iter().map(|v| v["mps_on_calls_ms"].as_f64().unwrap_or(0.0)).sum();
+    let sum_mps_off_ms: f64 = dense_shapes.iter().map(|v| v["mps_off_calls_ms"].as_f64().unwrap_or(0.0)).sum();
+    let sum_best_per_shape_ms: f64 = dense_shapes
+        .iter()
+        .map(|v| {
+            let a = v["mps_on_calls_ms"].as_f64().unwrap_or(0.0);
+            let b = v["mps_off_calls_ms"].as_f64().unwrap_or(0.0);
+            a.min(b)
+        })
+        .sum();
+
+    json!({
+        "schema": "t3213.prefill_ceiling_bench.v1",
+        "moe_512": moe_512,
+        "moe_1024": moe_1024,
+        "dense_m512": dense_shapes,
+        "dense_totals": {
+            "total_calls": 291,
+            "sum_auto_ms": (sum_auto_ms * 100.0).round() / 100.0,
+            "sum_mps_on_ms": (sum_mps_on_ms * 100.0).round() / 100.0,
+            "sum_mps_off_ms": (sum_mps_off_ms * 100.0).round() / 100.0,
+            "sum_best_per_shape_ms": (sum_best_per_shape_ms * 100.0).round() / 100.0,
+        },
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--prefill") {
+        println!("{}", serde_json::to_string_pretty(&run_prefill_ceiling_bench()).unwrap());
+        return;
+    }
     if let Some(pos) = args.iter().position(|a| a == "--hold-secs") {
         let secs: f64 = args.get(pos + 1).and_then(|s| s.parse().ok()).unwrap_or(8.0);
         println!("{}", serde_json::to_string_pretty(&run_stream_hold(secs)).unwrap());

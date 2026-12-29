@@ -6232,7 +6232,10 @@ pub(crate) fn fuse_moe_steel(thunks: &mut [Thunk], values: &SlotValues) {
             if let Some(ci) = concat_idx {
                 thunks[ci] = Thunk::Nop;
             }
-            let use_bm16 = crate::backend::encode::ops::moe_prefill_bm16()
+            let use_bm16 = crate::backend::encode::ops::moe_prefill_bm16_for(
+                m as usize,
+                num_experts as usize,
+            )
                 && matches!(
                     w13_scheme,
                     rlx_ir::quant::QuantScheme::GgufIQ4XS | rlx_ir::quant::QuantScheme::GgufQ4K

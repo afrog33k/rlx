@@ -6824,7 +6824,7 @@ pub fn prefill_mps_min_macs() -> u64 {
 pub fn prefill_mps_min_n() -> usize {
     rlx_ir::env::var("RLX_METAL_PREFILL_MPS_MIN_N")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(256)
+        .unwrap_or(512)
 }
 
 /// Shared eligibility predicate for `MPSMatrixMultiplication` F16 prefill matmul
@@ -10064,12 +10064,26 @@ pub fn moe_prefill_bm16() -> bool {
     rlx_ir::env::flag_or("RLX_METAL_MOE_PREFILL_BM16", false)
 }
 
+/// Choose `BM=16` (`true`) vs `BM=32` (`false`) for grouped MoE Steel kernels.
+/// Explicit `RLX_METAL_MOE_PREFILL_BM16` always wins; otherwise `m <= num_experts * 16`
+/// (e.g. `m_tok <= 512` at `e=256, topk=8`) halves zero-padded expert-row waste,
+/// while larger chunks (`m_tok >= 1024`) stay on `BM=32` `swz64x32`.
+pub fn moe_prefill_bm16_for(m: usize, num_experts: usize) -> bool {
+    if let Some(v) = rlx_ir::env::var("RLX_METAL_MOE_PREFILL_BM16") {
+        return matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES");
+    }
+    num_experts > 0 && m <= num_experts.saturating_mul(16)
+}
+
 pub fn moe_coalesced_bk64() -> bool {
     rlx_ir::env::var("RLX_METAL_MOE_COALESCED_BK64").as_deref() != Some("0")
 }
 
+/// Choose `N_tile=32` (`true`) vs `N_tile=64` (`false`) for `BM=16` grouped MoE.
+/// Defaults to `false` (`bm16_bk64`), which beats `bm16_bk32` at warm clocks on both
+/// M4 Max and M2 Ultra; set `RLX_METAL_MOE_GROUPED_BK32=1` to opt into `N_tile=32`.
 pub fn moe_grouped_bk32() -> bool {
-    rlx_ir::env::var("RLX_METAL_MOE_GROUPED_BK32").as_deref() != Some("0")
+    rlx_ir::env::flag_or("RLX_METAL_MOE_GROUPED_BK32", false)
 }
 
 pub fn moe_swz64x32() -> bool {
@@ -10845,8 +10859,10 @@ pub(crate) fn encode_moe_w13_swiglu_steel(
 
 pub(crate) fn moe_gate_up_swiglu_steel_pipe(
     k: &crate::kernels::Kernels,
+    m: usize,
+    num_experts: usize,
 ) -> (&crate::kernels::LazyPipeline, bool, u64) {
-    let use_bm16 = moe_prefill_bm16();
+    let use_bm16 = moe_prefill_bm16_for(m, num_experts);
     let use_swz = !use_bm16 && moe_swz64x32();
     let pipe = if use_bm16 && moe_grouped_bk32() {
         &k.iq4_xs_gate_up_swiglu_grouped_steel_bm16_bk32_f16
@@ -10865,9 +10881,12 @@ pub(crate) fn moe_steel_grouped_pipe(
     k: &crate::kernels::Kernels,
     scheme: rlx_ir::quant::QuantScheme,
     bm16: bool,
+    m: usize,
+    num_experts: usize,
 ) -> (&crate::kernels::LazyPipeline, bool, u64, u64) {
     use rlx_ir::quant::QuantScheme as Q;
-    let use_bm16 = bm16 && matches!(scheme, Q::GgufIQ4XS | Q::GgufQ4K) && moe_prefill_bm16();
+    let use_bm16 =
+        bm16 && matches!(scheme, Q::GgufIQ4XS | Q::GgufQ4K) && moe_prefill_bm16_for(m, num_experts);
     let use_bm16_bk32 = use_bm16 && moe_grouped_bk32();
     let use_swz = !use_bm16 && matches!(scheme, Q::GgufIQ4XS | Q::GgufQ4K) && moe_swz64x32();
     let use_bm32_bk64 = !use_bm16
@@ -10917,7 +10936,7 @@ pub(crate) fn encode_moe_gate_up_swiglu_steel(
         matches!(scheme, rlx_ir::quant::QuantScheme::GgufIQ4XS),
         "encode_moe_gate_up_swiglu_steel supports IQ4_XS only"
     );
-    let (pipe, use_bm16, tile_m) = moe_gate_up_swiglu_steel_pipe(k);
+    let (pipe, use_bm16, tile_m) = moe_gate_up_swiglu_steel_pipe(k, m, num_experts);
     let route = moe_route_buffer().expect("grouped MoE gate+up steel: route buffer");
     let ([_, offsets_at, _, sorted_at], _) = moe_route_layout();
     let tile_at = moe_route_tile32_at();
@@ -10983,7 +11002,7 @@ pub(crate) fn encode_moe_grouped_steel(
     scheme: rlx_ir::quant::QuantScheme,
     scale: Option<(&crate::mtl::Buffer, usize)>,
 ) {
-    let (pipe, use_bm16, tile_m, tile_n) = moe_steel_grouped_pipe(k, scheme, bm16);
+    let (pipe, use_bm16, tile_m, tile_n) = moe_steel_grouped_pipe(k, scheme, bm16, m, num_experts);
     let route = moe_route_buffer().expect("grouped MoE steel: route buffer");
     let ([_, offsets_at, cursors_at, sorted_at], _) = moe_route_layout();
     let tile32_at = moe_route_tile32_at();
