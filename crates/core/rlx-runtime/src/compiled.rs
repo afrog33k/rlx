@@ -1048,6 +1048,11 @@ impl CompiledGraph {
         self.inner.read_gpu_handle(name)
     }
 
+    /// Borrow a unified-memory/host F32 handle or parameter slice without copying.
+    pub fn read_gpu_handle_f32_slice(&self, name: &str) -> Option<&[f32]> {
+        self.inner.read_gpu_handle_f32_slice(name)
+    }
+
     /// Copy the named inputs' device contents aside (wgpu) so
     /// [`Self::restore_inputs`] can put them back. False when unsupported.
     pub fn save_inputs(&mut self, names: &[&str]) -> bool {

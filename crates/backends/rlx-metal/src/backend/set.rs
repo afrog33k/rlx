@@ -33,7 +33,10 @@ impl MetalExecutable {
     fn invalidate_baked_weight_packs(&mut self) {
         self.baked_weight_concats.borrow_mut().clear();
         for (ti, orig_b) in self.bf16_shadow_originals.drain(..) {
-            if let Thunk::Sgemm { b, b_f16, b_bf16, .. } = &mut self.schedule.thunks[ti] {
+            if let Thunk::Sgemm {
+                b, b_f16, b_bf16, ..
+            } = &mut self.schedule.thunks[ti]
+            {
                 *b = orig_b;
                 *b_f16 = false;
                 *b_bf16 = false;
@@ -88,18 +91,52 @@ impl MetalExecutable {
         true
     }
 
+    /// True when `id` is an arena-resident param consumed exclusively as the
+    /// carried state input (slot 5) of `Op::GatedDeltaNet { carry_state: true }`
+    /// nodes. Updating such a mutable state param via `set_param` does not
+    /// touch any static weight pack, BF16/F16 shadow buffer, or buffer set.
+    fn is_in_place_gdn_state_only_param(&self, id: NodeId) -> bool {
+        if self.weight_slots.contains_key(&id) || !self.arena.has_buffer(id) {
+            return false;
+        }
+        let mut used_as_gdn_carry = false;
+        for node in self.graph.nodes() {
+            if !node.inputs.contains(&id) {
+                continue;
+            }
+            match &node.op {
+                Op::GatedDeltaNet {
+                    carry_state: true, ..
+                } if node.inputs.get(5) == Some(&id) && !node.inputs[..5].contains(&id) => {
+                    used_as_gdn_carry = true;
+                }
+                _ => return false,
+            }
+        }
+        used_as_gdn_carry
+    }
+
+    pub fn is_residency_dirty(&self) -> bool {
+        self.residency_dirty
+    }
+
     pub fn set_param(&mut self, name: &str, data: &[f32]) {
-        self.invalidate_baked_weight_packs();
-        if self.write_pack_part(name, data) {
+        if self.pack_parts.contains_key(name) {
+            self.invalidate_baked_weight_packs();
+            self.write_pack_part(name, data);
             return;
         }
-        if let Some(&id) = self.param_ids.get(name) {
-            if let Some(slot) = self.weight_slots.get(&id).copied() {
-                self.write_weight_from_f32(slot, data);
-            } else if self.arena.has_buffer(id) {
-                // Converts to f16 if the param node's dtype is F16.
-                self.arena.write_from_f32(id, data);
-            }
+        let Some(&id) = self.param_ids.get(name) else {
+            return;
+        };
+        if !self.is_in_place_gdn_state_only_param(id) {
+            self.invalidate_baked_weight_packs();
+        }
+        if let Some(slot) = self.weight_slots.get(&id).copied() {
+            self.write_weight_from_f32(slot, data);
+        } else if self.arena.has_buffer(id) {
+            // Converts to f16 if the param node's dtype is F16.
+            self.arena.write_from_f32(id, data);
         }
     }
 

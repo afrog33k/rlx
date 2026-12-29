@@ -21,6 +21,11 @@ fn cpu_read_gpu_handle_falls_back_to_param_ids() {
         cg.read_gpu_handle("state").as_deref(),
         Some(&[10.0, 20.0, 30.0, 40.0][..])
     );
+    assert_eq!(
+        cg.read_gpu_handle_f32_slice("state"),
+        Some(&[10.0, 20.0, 30.0, 40.0][..])
+    );
+    assert!(cg.read_gpu_handle_f32_slice("missing").is_none());
 
     let outs = cg.run(&[("x", &[0.5, 1.5, 2.5, 3.5])]);
     assert_eq!(outs[0], vec![10.5, 21.5, 32.5, 43.5]);

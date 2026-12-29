@@ -666,6 +666,10 @@ pub trait ExecutableGraph: Send {
         None
     }
 
+    fn read_gpu_handle_f32_slice(&self, _name: &str) -> Option<&[f32]> {
+        None
+    }
+
     /// Copy the named inputs' device contents aside so [`Self::restore_inputs`]
     /// can put them back — recurrent state a step updates in place. False
     /// when the backend has no device-side copy (keep a host copy instead).

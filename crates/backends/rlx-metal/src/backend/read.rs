@@ -106,6 +106,80 @@ impl MetalExecutable {
         None
     }
 
+    /// Borrow a unified-memory F32 GPU handle or param slice directly without
+    /// copying into a fresh `Vec<f32>`.
+    pub fn read_gpu_handle_f32_slice(&self, name: &str) -> Option<&[f32]> {
+        self.sync_pending_copies();
+        for cb in &self.pending_cmd_bufs {
+            cb.wait_until_completed();
+        }
+        if let Some(&out_idx) = self.gpu_handle_feeds.get(name)
+            && out_idx < self.graph.outputs.len()
+        {
+            let id = self.graph.outputs[out_idx];
+            if self.arena.dtype(id) == rlx_ir::DType::F32 {
+                let full = self.arena.slice(id);
+                let logical_len = self.output_slots[out_idx].1;
+                return Some(if logical_len == 0 || full.len() <= logical_len {
+                    full
+                } else {
+                    &full[..logical_len]
+                });
+            }
+            return None;
+        }
+        if let Some(&id) = self.input_ids.get(name) {
+            if let Some(&shared_off) = self.shared_input_offsets.get(&id)
+                && let Some(ref sb) = self.shared_input_buffer
+            {
+                let elems = self.graph.node(id).shape.num_elements().unwrap_or(0);
+                return Some(unsafe {
+                    std::slice::from_raw_parts(
+                        (sb.contents() as *const u8).add(shared_off) as *const f32,
+                        elems,
+                    )
+                });
+            }
+            if self.gpu_handle_resident.contains(name) && self.arena.has_buffer(id) {
+                if self.arena.dtype(id) == rlx_ir::DType::F32 {
+                    return Some(self.arena.slice(id));
+                }
+                return None;
+            }
+        }
+        if let Some(v) = self.gpu_handles.get(name) {
+            return Some(v.as_slice());
+        }
+        if let Some(&id) = self.param_ids.get(name) {
+            if let Some(slot) = self.weight_slots.get(&id).copied() {
+                if slot.dtype == rlx_ir::DType::F32 {
+                    let buf = self
+                        .weight_buffer
+                        .as_ref()
+                        .expect("read_weight_as_f32 without weight_buffer");
+                    return Some(unsafe {
+                        std::slice::from_raw_parts(
+                            (buf.contents() as *const u8).add(slot.offset) as *const f32,
+                            slot.nelems,
+                        )
+                    });
+                }
+                return None;
+            }
+            if self.arena.has_buffer(id) && self.arena.dtype(id) == rlx_ir::DType::F32 {
+                let logical_len = self
+                    .graph
+                    .node(id)
+                    .shape
+                    .num_elements()
+                    .unwrap_or(usize::MAX);
+                let full = self.arena.slice(id);
+                return Some(&full[..full.len().min(logical_len)]);
+            }
+        }
+        None
+    }
+
     fn read_weight_as_f32(&self, slot: WeightParamSlot) -> Vec<f32> {
         let buf = self
             .weight_buffer

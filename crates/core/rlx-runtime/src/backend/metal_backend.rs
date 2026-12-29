@@ -251,6 +251,9 @@ impl ExecutableGraph for MetalExecutableWrapper {
     fn read_gpu_handle(&self, name: &str) -> Option<Vec<f32>> {
         self.inner.read_gpu_handle(name)
     }
+    fn read_gpu_handle_f32_slice(&self, name: &str) -> Option<&[f32]> {
+        self.inner.read_gpu_handle_f32_slice(name)
+    }
     fn register_kv_row_feed(&mut self, handle_name: &str, output_index: usize) -> bool {
         self.inner.register_kv_row_feed(handle_name, output_index);
         true
