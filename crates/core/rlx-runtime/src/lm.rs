@@ -1427,6 +1427,13 @@ pub trait LmRunner: Send {
         ))
     }
 
+    /// Whether this runner supports incremental single-token [`Self::decode_logits`].
+    /// Prefill-only disaggregated workers return `false` so servers skip trailing
+    /// decode commits on `max_tokens == 1`.
+    fn supports_decode(&self) -> bool {
+        true
+    }
+
     /// Register a callback fired at multimodal-generation **phase boundaries** —
     /// `"vision"` before the image is encoded and `"prefill"` before the LM
     /// prefill — so callers can surface real progress during the pre-token
