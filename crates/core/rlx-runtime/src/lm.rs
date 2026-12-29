@@ -283,31 +283,47 @@ fn skip_wire_floats(
     Ok(bytes.split_at(payload_len))
 }
 
-fn decode_wire_floats(head: &[u8], count: usize, fmt: SnapshotWireFormat) -> Vec<f32> {
+fn decode_wire_floats_into(
+    head: &[u8],
+    count: usize,
+    fmt: SnapshotWireFormat,
+    mut out: Vec<f32>,
+) -> Vec<f32> {
     if count == 0 {
-        return Vec::new();
+        out.clear();
+        return out;
     }
     match fmt {
         SnapshotWireFormat::F32 => {
             #[cfg(target_endian = "little")]
             {
-                let mut out = vec![0.0f32; count];
+                out.clear();
+                if out.capacity() < count {
+                    out.reserve_exact(count);
+                }
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         head.as_ptr(),
                         out.as_mut_ptr().cast::<u8>(),
                         count * std::mem::size_of::<f32>(),
                     );
+                    out.set_len(count);
                 }
                 out
             }
             #[cfg(not(target_endian = "little"))]
             {
-                rlx_ir::bytes::decode_le_vec::<f32>(head)
+                let decoded = rlx_ir::bytes::decode_le_vec::<f32>(head);
+                out.clear();
+                out.extend_from_slice(&decoded);
+                out
             }
         }
         SnapshotWireFormat::Bf16 => {
-            let mut out = Vec::with_capacity(count);
+            out.clear();
+            if out.capacity() < count {
+                out.reserve_exact(count);
+            }
             for raw in head.chunks_exact(2) {
                 out.push(bf16_bits_to_f32(u16::from_le_bytes([raw[0], raw[1]])));
             }
@@ -317,7 +333,10 @@ fn decode_wire_floats(head: &[u8], count: usize, fmt: SnapshotWireFormat) -> Vec
             let n_blocks = count.div_ceil(SESSION_SNAPSHOT_Q8_BLOCK);
             let scales_bytes_len = n_blocks * std::mem::size_of::<f32>();
             let (scales_raw, q_raw) = head.split_at(scales_bytes_len);
-            let mut out = Vec::with_capacity(count);
+            out.clear();
+            if out.capacity() < count {
+                out.reserve_exact(count);
+            }
             for (bi, q_chunk) in q_raw.chunks(SESSION_SNAPSHOT_Q8_BLOCK).enumerate() {
                 let s_off = bi * 4;
                 let scale = f32::from_le_bytes([
@@ -334,6 +353,41 @@ fn decode_wire_floats(head: &[u8], count: usize, fmt: SnapshotWireFormat) -> Vec
         }
         SnapshotWireFormat::Hybrid => unreachable!("Hybrid must resolve per-tensor before decode"),
     }
+}
+
+fn take_best_fit_buf(recycle: &mut Vec<Vec<f32>>, count: usize) -> Option<Vec<f32>> {
+    if recycle.is_empty() {
+        return None;
+    }
+    let mut best_idx: Option<usize> = None;
+    let mut best_cap = usize::MAX;
+    for (idx, v) in recycle.iter().enumerate() {
+        let cap = v.capacity();
+        if cap == count {
+            return Some(recycle.swap_remove(idx));
+        }
+        if cap > count && cap < best_cap {
+            best_cap = cap;
+            best_idx = Some(idx);
+        }
+    }
+    best_idx.map(|idx| recycle.swap_remove(idx))
+}
+
+fn take_largest_buf(recycle: &mut Vec<Vec<f32>>) -> Vec<f32> {
+    if recycle.is_empty() {
+        return Vec::new();
+    }
+    let mut best_idx = 0usize;
+    let mut best_cap = recycle[0].capacity();
+    for (idx, v) in recycle.iter().enumerate().skip(1) {
+        let cap = v.capacity();
+        if cap > best_cap {
+            best_cap = cap;
+            best_idx = idx;
+        }
+    }
+    recycle.swap_remove(best_idx)
 }
 
 #[inline]
@@ -480,6 +534,20 @@ impl SessionSnapshot {
 
     /// Serialize this snapshot into `RLXQ4SN1` binary wire framing using `fmt`.
     pub fn to_wire_bytes_with_format(&self, fmt: SnapshotWireFormat) -> Vec<u8> {
+        let mut out = Vec::new();
+        let n = self.to_wire_bytes_with_format_into(fmt, &mut out);
+        out.truncate(n);
+        out
+    }
+
+    /// Serialize this snapshot into `out` using `fmt`, retaining `out`'s high-water
+    /// length/capacity (only calling `resize` when `total_bytes > out.len()`).
+    /// Returns the number of wire bytes written (`&out[..returned]`).
+    pub fn to_wire_bytes_with_format_into(
+        &self,
+        fmt: SnapshotWireFormat,
+        out: &mut Vec<u8>,
+    ) -> usize {
         let n_layers = self.kv.layers_k.len();
         assert_eq!(
             self.kv.layers_v.len(),
@@ -519,18 +587,21 @@ impl SessionSnapshot {
             }
         }
 
-        let mut out = vec![0u8; total_bytes];
+        if total_bytes > out.len() {
+            out.resize(total_bytes, 0);
+        }
+        let dst_all = &mut out[..total_bytes];
         let mut pos = 0usize;
-        write_cursor_bytes(&mut out, &mut pos, SESSION_SNAPSHOT_WIRE_MAGIC);
+        write_cursor_bytes(dst_all, &mut pos, SESSION_SNAPSHOT_WIRE_MAGIC);
         let hdr_u32 = [
             SESSION_SNAPSHOT_WIRE_VERSION,
             flags,
             u32::try_from(n_layers).expect("RLXQ4SN1 layer count exceeds u32::MAX"),
             u32::try_from(n_kv_base).expect("RLXQ4SN1 kv_base count exceeds u32::MAX"),
         ];
-        write_cursor_le(&mut out, &mut pos, &hdr_u32);
+        write_cursor_le(dst_all, &mut pos, &hdr_u32);
         let hdr_u64 = [self.kv.past_len as u64, self.tokens.len() as u64];
-        write_cursor_le(&mut out, &mut pos, &hdr_u64);
+        write_cursor_le(dst_all, &mut pos, &hdr_u64);
 
         let n_extra_tensors = self.extra.as_ref().map_or(0, |ex| ex.tensors.len());
         let mut tasks: Vec<(&[f32], usize, usize, SnapshotWireFormat)> =
@@ -538,7 +609,7 @@ impl SessionSnapshot {
 
         for (k, v) in self.kv.layers_k.iter().zip(self.kv.layers_v.iter()) {
             let kv_lens = [k.len() as u64, v.len() as u64];
-            write_cursor_le(&mut out, &mut pos, &kv_lens);
+            write_cursor_le(dst_all, &mut pos, &kv_lens);
             let k_blen = wire_floats_byte_len(k.len(), kv_fmt);
             if k_blen > 0 {
                 tasks.push((k.as_slice(), pos, k_blen, kv_fmt));
@@ -552,8 +623,8 @@ impl SessionSnapshot {
         }
 
         let bases: Vec<u64> = self.kv.layers_kv_base.iter().map(|&x| x as u64).collect();
-        write_cursor_le(&mut out, &mut pos, &bases);
-        write_cursor_le(&mut out, &mut pos, &self.tokens);
+        write_cursor_le(dst_all, &mut pos, &bases);
+        write_cursor_le(dst_all, &mut pos, &self.tokens);
 
         if let Some(ref ex) = self.extra {
             let counts = [
@@ -561,10 +632,10 @@ impl SessionSnapshot {
                 u32::try_from(ex.u32_vecs.len()).expect("RLXQ4SN1 u32_vec count exceeds u32::MAX"),
                 u32::try_from(ex.scalars.len()).expect("RLXQ4SN1 scalar count exceeds u32::MAX"),
             ];
-            write_cursor_le(&mut out, &mut pos, &counts);
+            write_cursor_le(dst_all, &mut pos, &counts);
             for (name, t) in &ex.tensors {
-                write_cursor_str(&mut out, &mut pos, name);
-                write_cursor_le(&mut out, &mut pos, &[t.len() as u64]);
+                write_cursor_str(dst_all, &mut pos, name);
+                write_cursor_le(dst_all, &mut pos, &[t.len() as u64]);
                 let tfmt = fmt.resolve_tensor_format(name.starts_with("dflash.kv."));
                 let blen = wire_floats_byte_len(t.len(), tfmt);
                 if blen > 0 {
@@ -573,21 +644,21 @@ impl SessionSnapshot {
                 }
             }
             for (name, v) in &ex.u32_vecs {
-                write_cursor_str(&mut out, &mut pos, name);
-                write_cursor_le(&mut out, &mut pos, &[v.len() as u64]);
-                write_cursor_le(&mut out, &mut pos, v);
+                write_cursor_str(dst_all, &mut pos, name);
+                write_cursor_le(dst_all, &mut pos, &[v.len() as u64]);
+                write_cursor_le(dst_all, &mut pos, v);
             }
             for (name, val) in &ex.scalars {
-                write_cursor_str(&mut out, &mut pos, name);
-                write_cursor_le(&mut out, &mut pos, &[*val]);
+                write_cursor_str(dst_all, &mut pos, name);
+                write_cursor_le(dst_all, &mut pos, &[*val]);
             }
             match ex.last_logits {
                 Some(ref logits) => {
-                    write_cursor_bytes(&mut out, &mut pos, &[1u8]);
-                    write_cursor_le(&mut out, &mut pos, &[logits.len() as u64]);
-                    write_cursor_le(&mut out, &mut pos, logits);
+                    write_cursor_bytes(dst_all, &mut pos, &[1u8]);
+                    write_cursor_le(dst_all, &mut pos, &[logits.len() as u64]);
+                    write_cursor_le(dst_all, &mut pos, logits);
                 }
-                None => write_cursor_bytes(&mut out, &mut pos, &[0u8]),
+                None => write_cursor_bytes(dst_all, &mut pos, &[0u8]),
             }
         }
         debug_assert_eq!(pos, total_bytes);
@@ -597,14 +668,14 @@ impl SessionSnapshot {
             .min(PARALLEL_WIRE_MAX_THREADS);
         if total_floats < PARALLEL_WIRE_MIN_FLOATS || tasks.len() <= 1 || n_workers <= 1 {
             for (src, start, len, tfmt) in tasks {
-                write_wire_floats_into(&mut out[start..start + len], src, tfmt);
+                write_wire_floats_into(&mut dst_all[start..start + len], src, tfmt);
             }
-            return out;
+            return total_bytes;
         }
 
         // Split disjoint mutable destination slices without unsafe, then balance across workers.
         let mut jobs: Vec<(&[f32], &mut [u8], SnapshotWireFormat)> = Vec::with_capacity(tasks.len());
-        let mut cursor = out.as_mut_slice();
+        let mut cursor = dst_all;
         let mut base = 0usize;
         for (src, start, len, tfmt) in tasks {
             let (_, rest) = cursor.split_at_mut(start - base);
@@ -638,11 +709,22 @@ impl SessionSnapshot {
                 });
             }
         });
-        out
+        total_bytes
     }
 
     /// Deserialize `RLXQ4SN1` binary wire framing (`F32`, `Bf16`, `Q8`, or `Hybrid`) into a [`SessionSnapshot`].
     pub fn from_wire_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        let mut recycle = Vec::new();
+        Self::from_wire_bytes_into(bytes, &mut recycle)
+    }
+
+    /// Deserialize `RLXQ4SN1` binary wire framing into a [`SessionSnapshot`], reusing
+    /// `f32` buffers from `recycle` (exact match, then smallest fitting capacity, then
+    /// largest remaining buffer) to avoid fresh `mmap`/`munmap` allocations.
+    pub fn from_wire_bytes_into(
+        bytes: &[u8],
+        recycle: &mut Vec<Vec<f32>>,
+    ) -> anyhow::Result<Self> {
         if bytes.len() < 40 {
             anyhow::bail!(
                 "RLXQ4SN1 header too short: expected >= 40 bytes, got {}",
@@ -684,6 +766,7 @@ impl SessionSnapshot {
             K(usize),
             V(usize),
             Extra(usize),
+            LastLogits,
         }
         struct DecodeTask<'a> {
             target: DecodeTarget,
@@ -785,8 +868,17 @@ impl SessionSnapshot {
                     let (len, r) = read_u64_le(r)?;
                     let elem_len = usize::try_from(len)
                         .map_err(|_| anyhow::anyhow!("RLXQ4SN1 logits len overflow"))?;
-                    let (vals, r) = read_slice_le::<f32>(r, elem_len)?;
-                    (Some(vals), r)
+                    let (l_src, r) = skip_wire_floats(r, elem_len, SnapshotWireFormat::F32)?;
+                    total_floats += elem_len;
+                    if elem_len > 0 {
+                        decode_tasks.push(DecodeTask {
+                            target: DecodeTarget::LastLogits,
+                            src: l_src,
+                            count: elem_len,
+                            fmt: SnapshotWireFormat::F32,
+                        });
+                    }
+                    (Some(Vec::new()), r)
                 }
                 other => anyhow::bail!("RLXQ4SN1 invalid last_logits tag {other}"),
             };
@@ -806,34 +898,54 @@ impl SessionSnapshot {
             anyhow::bail!("RLXQ4SN1 trailing {} unparsed byte(s)", rest.len());
         }
 
+        // Sort largest-first so best-fit recycling gives big tensors zero-realloc hits first.
+        decode_tasks.sort_by(|a, b| b.count.cmp(&a.count));
+        let mut assigned: Vec<Option<Vec<f32>>> = (0..decode_tasks.len()).map(|_| None).collect();
+        if !recycle.is_empty() {
+            for (i, task) in decode_tasks.iter().enumerate() {
+                assigned[i] = take_best_fit_buf(recycle, task.count);
+            }
+        }
+        let mut tasks_with_bufs: Vec<(DecodeTask<'_>, Vec<f32>)> = decode_tasks
+            .into_iter()
+            .zip(assigned)
+            .map(|(task, buf)| {
+                let b = match buf {
+                    Some(v) => v,
+                    None => take_largest_buf(recycle),
+                };
+                (task, b)
+            })
+            .collect();
+
         let n_workers = std::thread::available_parallelism()
             .map_or(4, |n| n.get())
             .min(PARALLEL_WIRE_MAX_THREADS);
-        if total_floats < PARALLEL_WIRE_MIN_FLOATS || decode_tasks.len() <= 1 || n_workers <= 1 {
-            for task in decode_tasks {
-                let decoded = decode_wire_floats(task.src, task.count, task.fmt);
+        if total_floats < PARALLEL_WIRE_MIN_FLOATS || tasks_with_bufs.len() <= 1 || n_workers <= 1 {
+            for (task, buf) in tasks_with_bufs {
+                let decoded = decode_wire_floats_into(task.src, task.count, task.fmt, buf);
                 match task.target {
                     DecodeTarget::K(li) => layers_k[li] = decoded,
                     DecodeTarget::V(li) => layers_v[li] = decoded,
                     DecodeTarget::Extra(ti) => {
                         extra.as_mut().expect("extra present").tensors[ti].1 = decoded;
                     }
+                    DecodeTarget::LastLogits => {
+                        extra.as_mut().expect("extra present").last_logits = Some(decoded);
+                    }
                 }
             }
         } else {
-            let mut indexed: Vec<(usize, DecodeTask<'_>)> =
-                decode_tasks.into_iter().enumerate().collect();
-            indexed.sort_by(|a, b| b.1.count.cmp(&a.1.count));
-            let mut buckets: Vec<(usize, Vec<(usize, DecodeTask<'_>)>)> =
+            let mut buckets: Vec<(usize, Vec<(DecodeTask<'_>, Vec<f32>)>)> =
                 (0..n_workers).map(|_| (0usize, Vec::new())).collect();
-            for item in indexed {
+            for item in tasks_with_bufs.drain(..) {
                 let best = buckets
                     .iter()
                     .enumerate()
                     .min_by_key(|(_, (w, _))| *w)
                     .map(|(i, _)| i)
                     .unwrap_or(0);
-                buckets[best].0 += item.1.count;
+                buckets[best].0 += item.0.count;
                 buckets[best].1.push(item);
             }
             let decoded_batches: Vec<Vec<(DecodeTarget, Vec<f32>)>> = std::thread::scope(|s| {
@@ -844,10 +956,10 @@ impl SessionSnapshot {
                     }
                     handles.push(s.spawn(move || {
                         let mut out = Vec::with_capacity(wtasks.len());
-                        for (_, task) in wtasks {
+                        for (task, buf) in wtasks {
                             out.push((
                                 task.target,
-                                decode_wire_floats(task.src, task.count, task.fmt),
+                                decode_wire_floats_into(task.src, task.count, task.fmt, buf),
                             ));
                         }
                         out
@@ -865,6 +977,9 @@ impl SessionSnapshot {
                         DecodeTarget::V(li) => layers_v[li] = decoded,
                         DecodeTarget::Extra(ti) => {
                             extra.as_mut().expect("extra present").tensors[ti].1 = decoded;
+                        }
+                        DecodeTarget::LastLogits => {
+                            extra.as_mut().expect("extra present").last_logits = Some(decoded);
                         }
                     }
                 }
@@ -2613,5 +2728,253 @@ mod snapshot_wire_tests {
         assert_eq!(SnapshotWireFormat::parse_str("q8").unwrap(), SnapshotWireFormat::Q8);
         assert_eq!(SnapshotWireFormat::parse_str("hybrid").unwrap(), SnapshotWireFormat::Hybrid);
         assert!(SnapshotWireFormat::parse_str("int4").is_err());
+    }
+
+    fn make_synthetic_snapshot(n_layers: usize, kv_elems: usize, extra_elems: usize) -> SessionSnapshot {
+        let mut layers_k = Vec::with_capacity(n_layers);
+        let mut layers_v = Vec::with_capacity(n_layers);
+        for li in 0..n_layers {
+            let k: Vec<f32> = (0..kv_elems)
+                .map(|i| (((i + li * 13) % 257) as f32 - 128.0) * 0.03125)
+                .collect();
+            let v: Vec<f32> = (0..kv_elems)
+                .map(|i| (((i + li * 29) % 239) as f32 - 119.0) * 0.025)
+                .collect();
+            layers_k.push(k);
+            layers_v.push(v);
+        }
+        let extra_tensors = if extra_elems > 0 {
+            vec![
+                (
+                    "gdn.0.scan".into(),
+                    (0..extra_elems)
+                        .map(|i| ((i % 193) as f32 - 96.0) * 0.0625)
+                        .collect(),
+                ),
+                (
+                    "dflash.kv.0".into(),
+                    (0..extra_elems)
+                        .map(|i| ((i % 181) as f32 - 90.0) * 0.05)
+                        .collect(),
+                ),
+            ]
+        } else {
+            vec![]
+        };
+        let extra = SessionExtraState {
+            tensors: extra_tensors,
+            u32_vecs: vec![("ngram.hist".into(), vec![10, 20, 30, 40])],
+            scalars: vec![("position".into(), 1234)],
+            last_logits: Some(vec![0.1f32, -0.5, 9.75, 2.25]),
+        };
+        SessionSnapshot::with_extra(
+            LayerKvCache {
+                past_len: 1234,
+                layers_k,
+                layers_v,
+                layers_kv_base: vec![0; n_layers],
+            },
+            vec![7; 64],
+            extra,
+        )
+    }
+
+    #[test]
+    fn to_wire_bytes_with_format_into_matches_and_keeps_high_water() {
+        let small = make_synthetic_snapshot(2, 128, 64);
+        let big = make_synthetic_snapshot(2, 40_000, 20_000);
+        let mut buf = Vec::new();
+        let mut high_water_cap = 0usize;
+        let mut high_water_len = 0usize;
+
+        for fmt in [
+            SnapshotWireFormat::F32,
+            SnapshotWireFormat::Bf16,
+            SnapshotWireFormat::Q8,
+            SnapshotWireFormat::Hybrid,
+        ] {
+            for snap in [&small, &big, &small] {
+                let expected = snap.to_wire_bytes_with_format(fmt);
+                let n = snap.to_wire_bytes_with_format_into(fmt, &mut buf);
+                assert_eq!(n, expected.len());
+                assert_eq!(&buf[..n], expected.as_slice());
+                assert!(
+                    buf.capacity() >= high_water_cap,
+                    "buffer capacity dropped: {} < {}",
+                    buf.capacity(),
+                    high_water_cap
+                );
+                assert!(
+                    buf.len() >= high_water_len,
+                    "buffer len dropped: {} < {}",
+                    buf.len(),
+                    high_water_len
+                );
+                high_water_cap = buf.capacity();
+                high_water_len = buf.len();
+            }
+        }
+        // Shrinking back to `small` must leave the high-water buffer intact and un-reallocated.
+        let ptr_before = buf.as_ptr();
+        let cap_before = buf.capacity();
+        let n_small = small.to_wire_bytes_with_format_into(SnapshotWireFormat::F32, &mut buf);
+        assert_eq!(buf.as_ptr(), ptr_before);
+        assert_eq!(buf.capacity(), cap_before);
+        assert_eq!(n_small, small.to_wire_bytes_with_format(SnapshotWireFormat::F32).len());
+        assert_eq!(
+            &buf[..n_small],
+            small.to_wire_bytes_with_format(SnapshotWireFormat::F32).as_slice()
+        );
+    }
+
+    #[test]
+    fn from_wire_bytes_into_reuses_buffers_and_matches_exact_tensors() {
+        // Test both single-threaded and multi-threaded (> 65_536 floats) paths.
+        for snap in [
+            make_synthetic_snapshot(2, 128, 64),
+            make_synthetic_snapshot(2, 40_000, 20_000),
+        ] {
+            let wire = snap.to_wire_bytes_with_format(SnapshotWireFormat::F32);
+            let mut recycle: Vec<Vec<f32>> = Vec::new();
+            let first =
+                SessionSnapshot::from_wire_bytes_into(&wire, &mut recycle).expect("first decode");
+            assert_eq!(first.kv.past_len, snap.kv.past_len);
+            assert_eq!(first.tokens, snap.tokens);
+            for i in 0..snap.kv.layers_k.len() {
+                assert_f32_bits_eq(&first.kv.layers_k[i], &snap.kv.layers_k[i]);
+                assert_f32_bits_eq(&first.kv.layers_v[i], &snap.kv.layers_v[i]);
+            }
+            for (d, o) in first
+                .extra
+                .as_ref()
+                .unwrap()
+                .tensors
+                .iter()
+                .zip(snap.extra.as_ref().unwrap().tensors.iter())
+            {
+                assert_eq!(d.0, o.0);
+                assert_f32_bits_eq(&d.1, &o.1);
+            }
+
+            let mut expected_ptrs: Vec<*const f32> = Vec::new();
+            for v in &first.kv.layers_k {
+                expected_ptrs.push(v.as_ptr());
+            }
+            for v in &first.kv.layers_v {
+                expected_ptrs.push(v.as_ptr());
+            }
+            for (_, v) in &first.extra.as_ref().unwrap().tensors {
+                expected_ptrs.push(v.as_ptr());
+            }
+            if let Some(ref logits) = first.extra.as_ref().unwrap().last_logits {
+                expected_ptrs.push(logits.as_ptr());
+            }
+            expected_ptrs.sort();
+
+            first.recycle_buffers_into(&mut recycle);
+            assert_eq!(recycle.len(), expected_ptrs.len());
+
+            let second =
+                SessionSnapshot::from_wire_bytes_into(&wire, &mut recycle).expect("second decode");
+            assert!(
+                recycle.is_empty(),
+                "expected all recycled buffers to be reused, {} left",
+                recycle.len()
+            );
+            let mut actual_ptrs: Vec<*const f32> = Vec::new();
+            for v in &second.kv.layers_k {
+                actual_ptrs.push(v.as_ptr());
+            }
+            for v in &second.kv.layers_v {
+                actual_ptrs.push(v.as_ptr());
+            }
+            for (_, v) in &second.extra.as_ref().unwrap().tensors {
+                actual_ptrs.push(v.as_ptr());
+            }
+            if let Some(ref logits) = second.extra.as_ref().unwrap().last_logits {
+                actual_ptrs.push(logits.as_ptr());
+            }
+            actual_ptrs.sort();
+            assert_eq!(
+                actual_ptrs, expected_ptrs,
+                "expected zero new allocations when decoding into recycled buffers"
+            );
+
+            for i in 0..snap.kv.layers_k.len() {
+                assert_f32_bits_eq(&second.kv.layers_k[i], &snap.kv.layers_k[i]);
+                assert_f32_bits_eq(&second.kv.layers_v[i], &snap.kv.layers_v[i]);
+            }
+            let dex = second.extra.as_ref().unwrap();
+            let oex = snap.extra.as_ref().unwrap();
+            assert_eq!(dex.u32_vecs, oex.u32_vecs);
+            assert_eq!(dex.scalars, oex.scalars);
+            assert_f32_bits_eq(dex.last_logits.as_ref().unwrap(), oex.last_logits.as_ref().unwrap());
+        }
+    }
+
+    #[test]
+    #[ignore = "timing microbenchmark; run with -- --ignored --nocapture"]
+    fn wire_reuse_microbench_30mib() {
+        // 8 layers * 2 (K,V) * 491_520 floats * 4 bytes = 30.0 MiB (+ tiny extra).
+        let snap = make_synthetic_snapshot(8, 491_520, 0);
+        let wire_len_mib = snap.byte_len() as f64 / (1024.0 * 1024.0);
+        let iters = 10usize;
+
+        // Fresh alloc encode/decode (warm floor = min across iters).
+        let mut fresh_enc_ms = Vec::with_capacity(iters);
+        let mut fresh_dec_ms = Vec::with_capacity(iters);
+        let mut ref_wire = Vec::new();
+        for _ in 0..iters {
+            let t0 = std::time::Instant::now();
+            let w = snap.to_wire_bytes_with_format(SnapshotWireFormat::F32);
+            fresh_enc_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            let t1 = std::time::Instant::now();
+            let d = SessionSnapshot::from_wire_bytes(&w).expect("fresh decode");
+            fresh_dec_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+            std::hint::black_box(&d);
+            ref_wire = w;
+        }
+
+        // Pre-warmed reuse encode/decode.
+        let mut wire_buf = Vec::new();
+        let mut recycle: Vec<Vec<f32>> = Vec::new();
+        let n = snap.to_wire_bytes_with_format_into(SnapshotWireFormat::F32, &mut wire_buf);
+        let warm = SessionSnapshot::from_wire_bytes_into(&wire_buf[..n], &mut recycle)
+            .expect("warm decode");
+        warm.recycle_buffers_into(&mut recycle);
+
+        let mut reuse_enc_ms = Vec::with_capacity(iters);
+        let mut reuse_dec_ms = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = std::time::Instant::now();
+            let n = snap.to_wire_bytes_with_format_into(SnapshotWireFormat::F32, &mut wire_buf);
+            reuse_enc_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            let t1 = std::time::Instant::now();
+            let d = SessionSnapshot::from_wire_bytes_into(&wire_buf[..n], &mut recycle)
+                .expect("reuse decode");
+            reuse_dec_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+            d.recycle_buffers_into(&mut recycle);
+        }
+
+        let stats = |v: &mut Vec<f64>| -> (f64, f64) {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            (v[0], v[v.len() / 2])
+        };
+        let (fe_min, fe_med) = stats(&mut fresh_enc_ms);
+        let (re_min, re_med) = stats(&mut reuse_enc_ms);
+        let (fd_min, fd_med) = stats(&mut fresh_dec_ms);
+        let (rd_min, rd_med) = stats(&mut reuse_dec_ms);
+        eprintln!(
+            "wire_reuse_microbench_30mib: snap={wire_len_mib:.2} MiB wire={} bytes iters={iters}",
+            ref_wire.len()
+        );
+        eprintln!(
+            "  encode fresh: min={fe_min:.2} ms med={fe_med:.2} ms | reuse: min={re_min:.2} ms med={re_med:.2} ms | delta_med={:+.2} ms",
+            re_med - fe_med
+        );
+        eprintln!(
+            "  decode fresh: min={fd_min:.2} ms med={fd_med:.2} ms | reuse: min={rd_min:.2} ms med={rd_med:.2} ms | delta_med={:+.2} ms",
+            rd_med - fd_med
+        );
     }
 }
