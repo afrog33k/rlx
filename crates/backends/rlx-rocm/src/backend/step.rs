@@ -7165,6 +7165,22 @@ impl Step {
                 | Step::Qwen4GdnLazyFused35l { .. }
                 | Step::Qwen4GdnFused3M1 { .. }
                 | Step::Qwen4MoeRouterProj { .. }
+                // Audited 2026-12-29 (Wave 50): all 11 qwen4_fused.cu ops use `elem_off_u32`
+                // (`f32` element offsets -> 16 GiB safe); Qwen4QsaAppendAndSelect and
+                // Qwen4KvQ8Attend pass `u64` / `unsigned long long` byte offsets.
+                | Step::Qwen4HcGroupedRmsNorm { .. }
+                | Step::Qwen4HcLoSilu { .. }
+                | Step::Qwen4HcMixCollapse { .. }
+                | Step::Qwen4MoeCombine { .. }
+                | Step::Qwen4HcCombineRmsNorm { .. }
+                | Step::Qwen4MoeRouter { .. }
+                | Step::Qwen4SigmoidMul { .. }
+                | Step::Qwen4CarriedConv1d { .. }
+                | Step::Qwen4GdnPrep { .. }
+                | Step::Qwen4GdnGatedRmsNorm { .. }
+                | Step::Qwen4PerHeadRmsRope { .. }
+                | Step::Qwen4QsaAppendAndSelect { .. }
+                | Step::Qwen4KvQ8Attend { .. }
                 | Step::LayerNorm { .. }
                 | Step::Matmul { .. }
                 | Step::Narrow { .. }
