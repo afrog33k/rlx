@@ -1139,7 +1139,15 @@ impl ExecutableGraph for CpuExecutable {
     }
 
     fn read_gpu_handle(&self, name: &str) -> Option<Vec<f32>> {
-        self.read_handle(name)
+        if let Some(v) = self.read_handle(name) {
+            return Some(v);
+        }
+        let &id = self.param_ids.get(name)?;
+        if !self.arena.has_buffer(id) {
+            return None;
+        }
+        let n_elems = self.graph.node(id).shape.num_elements().unwrap_or(0);
+        self.read_node_elems(id, 0, n_elems)
     }
 
     fn read_gpu_handle_row(&self, name: &str, row: usize, row_inner: usize) -> Option<Vec<f32>> {

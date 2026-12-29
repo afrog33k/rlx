@@ -92,6 +92,40 @@ impl MetalExecutable {
                 return Some(self.arena.read_as_f32(id));
             }
         }
-        self.gpu_handles.get(name).cloned()
+        if let Some(v) = self.gpu_handles.get(name) {
+            return Some(v.clone());
+        }
+        if let Some(&id) = self.param_ids.get(name) {
+            if let Some(slot) = self.weight_slots.get(&id).copied() {
+                return Some(self.read_weight_as_f32(slot));
+            }
+            if self.arena.has_buffer(id) {
+                return Some(self.arena.read_as_f32(id));
+            }
+        }
+        None
+    }
+
+    fn read_weight_as_f32(&self, slot: WeightParamSlot) -> Vec<f32> {
+        let buf = self
+            .weight_buffer
+            .as_ref()
+            .expect("read_weight_as_f32 without weight_buffer");
+        let len = slot.nelems;
+        unsafe {
+            let base = (buf.contents() as *const u8).add(slot.offset);
+            match slot.dtype {
+                rlx_ir::DType::F32 => std::slice::from_raw_parts(base as *const f32, len).to_vec(),
+                rlx_ir::DType::F16 => std::slice::from_raw_parts(base as *const half::f16, len)
+                    .iter()
+                    .map(|v| v.to_f32())
+                    .collect(),
+                rlx_ir::DType::BF16 => std::slice::from_raw_parts(base as *const half::bf16, len)
+                    .iter()
+                    .map(|v| v.to_f32())
+                    .collect(),
+                _ => std::slice::from_raw_parts(base as *const f32, len).to_vec(),
+            }
+        }
     }
 }
