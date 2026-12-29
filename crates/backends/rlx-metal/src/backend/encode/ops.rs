@@ -10275,7 +10275,7 @@ pub(crate) fn encode_moe_iq4xs_gate_up_swiglu(
     enc.set_buffer(5, Some(su_buf), 0);
     enc.dispatch_thread_groups(
         crate::mtl::MTLSize {
-            width: (n as u64).div_ceil(4),
+            width: (n as u64).div_ceil(8),
             height: m as u64,
             depth: 1,
         },
