@@ -994,7 +994,7 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                             "RLX_METAL_Q4K_GEMM_DISABLE"
                         }) =>
                 {
-                    if *m == 1 { Some(1) } else { Some(2) }
+                    Some(1)
                 }
                 QuantScheme::GgufQ4K
                     if k.is_multiple_of(256)
@@ -2239,30 +2239,13 @@ fn encode_icb_commands(
                 x_f16: false,
                 dst_f16: false,
                 ..
-            } if *m == 1
-                && k.is_multiple_of(256)
-                && *n < 16384
-                && q4k_af4h_slab.is_some()
-        );
-        let q4k_af4h_mm_scr = matches!(
-            t,
-            Thunk::DequantMatMulGguf {
-                m,
-                k,
-                n,
-                scheme: rlx_ir::quant::QuantScheme::GgufQ4K,
-                x_f16: false,
-                dst_f16: false,
-                ..
-            } if (2..=8).contains(m)
+            } if (*m == 1 || (2..=8).contains(m))
                 && k.is_multiple_of(256)
                 && *n < 16384
                 && q4k_af4h_slab.is_some()
         );
         let uses_scr = if q4k_af4h_hit {
             false
-        } else if q4k_af4h_mm_scr {
-            true
         } else {
             match t {
             Thunk::DequantMatMulGguf {
@@ -5334,24 +5317,14 @@ fn encode_thunk_into_icb(
                 if q4k_af4h_mm_ok
                     && let Some((slab_buf, slots)) = q4k_af4h_slab
                     && let Some(&(slot_off, plane1_off)) = slots.get(&(*w_q, *kdim, *n))
-                    && (*m as u64 * *n as u64 * 4u64) <= 524_288
-                    && let Ok(scr) = kk.q8_split_scratch()
                 {
-                    let cb1 = cb_off + CONSTANTS_BYTES_PER_CMD;
                     write_u64_at(8, slot_off);
                     write_u64_at(40, plane1_off);
-                    unsafe {
-                        let p = constants_buf.contents() as *mut u8;
-                        std::ptr::write(p.add(cb1) as *mut u64, *dst as u64);
-                        std::ptr::write(p.add(cb1 + 8) as *mut u32, *m);
-                        std::ptr::write(p.add(cb1 + 12) as *mut u32, *n);
-                        std::ptr::write(p.add(cb1 + 16) as *mut u32, 4u32);
-                    }
-                    cmd.set_compute_pipeline_state(kk.q4k_af4h_mm_f16_m8_sk4.icb());
+                    cmd.set_compute_pipeline_state(kk.q4k_af4h_mm_f16_m8_k4.icb());
                     cmd.set_kernel_buffer(0, Some(&**arena), 0);
                     cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_at(0));
                     cmd.set_kernel_buffer(2, Some(&**constants_buf), cb_at(8));
-                    cmd.set_kernel_buffer(3, Some(scr), 0);
+                    cmd.set_kernel_buffer(3, Some(&**constants_buf), cb_at(16));
                     cmd.set_kernel_buffer(4, Some(&**constants_buf), cb_at(40));
                     cmd.set_kernel_buffer(5, Some(&**constants_buf), cb_at(32));
                     cmd.set_kernel_buffer(6, Some(&**constants_buf), cb_at(24));
@@ -5359,9 +5332,9 @@ fn encode_thunk_into_icb(
                     cmd.set_kernel_buffer(8, Some(&**slab_buf), 0);
                     cmd.concurrent_dispatch_threadgroups(
                         MTLSize {
-                            width: (*n as u64).div_ceil(32),
+                            width: (*n as u64).div_ceil(8),
                             height: 1,
-                            depth: 4,
+                            depth: 1,
                         },
                         MTLSize {
                             width: 128,
@@ -5369,32 +5342,9 @@ fn encode_thunk_into_icb(
                             depth: 1,
                         },
                     );
-                    let c1 = icb.indirect_compute_command_at_index((cmd_idx + 1) as u64);
-                    c1.set_barrier();
-                    c1.set_compute_pipeline_state(kk.q8_0_sk_reduce.icb());
-                    c1.set_kernel_buffer(0, Some(&**arena), 0);
-                    c1.set_kernel_buffer(1, Some(scr), 0);
-                    c1.set_kernel_buffer(2, Some(&**constants_buf), cb1 as u64);
-                    c1.set_kernel_buffer(3, Some(&**constants_buf), (cb1 + 8) as u64);
-                    c1.set_kernel_buffer(4, Some(&**constants_buf), (cb1 + 12) as u64);
-                    c1.set_kernel_buffer(5, Some(&**constants_buf), (cb1 + 16) as u64);
-                    c1.concurrent_dispatch_threads(
-                        MTLSize {
-                            width: *n as u64,
-                            height: *m as u64,
-                            depth: 1,
-                        },
-                        MTLSize {
-                            width: 256u64.min(*n as u64).max(1),
-                            height: 1,
-                            depth: 1,
-                        },
-                    );
                     let slab_static: &'static Buffer =
                         unsafe { &*((&**slab_buf) as *const Buffer) };
-                    let mut res = resources.borrow_mut();
-                    res.push(slab_static);
-                    res.push(scr);
+                    resources.borrow_mut().push(slab_static);
                     return;
                 }
                 let q8a_scheme_ok = match scheme {
@@ -6999,7 +6949,11 @@ fn encode_thunk_into_icb(
         } => {
             let kk = crate::kernels::kernels();
             let (pipe, use_bm16, tile_m) =
-                crate::backend::encode::ops::moe_gate_up_swiglu_steel_pipe(kk);
+                crate::backend::encode::ops::moe_gate_up_swiglu_steel_pipe(
+                    kk,
+                    *m as usize,
+                    *num_experts as usize,
+                );
             let (w_buf, w_gate_raw) = icb_resolve_off(*w_gate, arena, weight_buffer);
             let (_, w_up_raw) = icb_resolve_off(*w_up, arena, weight_buffer);
             let block = scheme.gguf_block_size() as u64;
@@ -7284,7 +7238,13 @@ fn encode_thunk_into_icb(
         } => {
             let kk = crate::kernels::kernels();
             let (pipe, use_bm16, tile_m, tile_n) =
-                crate::backend::encode::ops::moe_steel_grouped_pipe(kk, *scheme, *bm16);
+                crate::backend::encode::ops::moe_steel_grouped_pipe(
+                    kk,
+                    *scheme,
+                    *bm16,
+                    *m as usize,
+                    *num_experts as usize,
+                );
             let (w_buf, w_raw) = icb_resolve_off(*w_q, arena, weight_buffer);
             let (s_buf, s_off) = match scale {
                 Some(off) => icb_resolve_off(*off, arena, weight_buffer),
