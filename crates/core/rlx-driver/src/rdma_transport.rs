@@ -240,6 +240,7 @@ pub struct RdmaWireInfo {
     pub heap_addr: u64,
     pub heap_rkey: u32,
     pub heap_len: u64,
+    pub lid: u16,
 }
 
 impl RdmaWireInfo {
@@ -251,15 +252,15 @@ impl RdmaWireInfo {
             let _ = write!(&mut gid_hex, "{b:02x}");
         }
         format!(
-            "{WIRE_PREFIX} {} {:x} {} {:x} {:x} {:x}\n",
-            self.rank, self.qpn, gid_hex, self.heap_addr, self.heap_rkey, self.heap_len
+            "{WIRE_PREFIX} {} {:x} {} {:x} {:x} {:x} {:x}\n",
+            self.rank, self.qpn, gid_hex, self.heap_addr, self.heap_rkey, self.heap_len, self.lid
         )
     }
 
     /// Parse a line produced by [`Self::encode_line`].
     pub fn decode_line(line: &str) -> Result<Self, String> {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() != 7 || parts[0] != WIRE_PREFIX {
+        if (parts.len() != 7 && parts.len() != 8) || parts[0] != WIRE_PREFIX {
             return Err(format!("invalid RDMA OOB handshake line: {line:?}"));
         }
         let rank = parts[1]
@@ -282,6 +283,12 @@ impl RdmaWireInfo {
             .map_err(|_| format!("invalid heap_rkey in RDMA OOB line: {:?}", parts[5]))?;
         let heap_len = u64::from_str_radix(parts[6], 16)
             .map_err(|_| format!("invalid heap_len in RDMA OOB line: {:?}", parts[6]))?;
+        let lid = if parts.len() == 8 {
+            u16::from_str_radix(parts[7], 16)
+                .map_err(|_| format!("invalid lid in RDMA OOB line: {:?}", parts[7]))?
+        } else {
+            0
+        };
 
         Ok(Self {
             rank,
@@ -290,6 +297,7 @@ impl RdmaWireInfo {
             heap_addr,
             heap_rkey,
             heap_len,
+            lid,
         })
     }
 }
@@ -637,6 +645,8 @@ mod native {
         qpn: u32,
         heap_rkey: u32,
         gid: [u8; 16],
+        lid: u16,
+        _pad: u16,
     }
 
     unsafe extern "C" {
@@ -788,6 +798,7 @@ mod native {
                 heap_addr: ffi_info.heap_addr,
                 heap_rkey: ffi_info.heap_rkey,
                 heap_len: ffi_info.heap_len,
+                lid: ffi_info.lid,
             };
             let ch = Self {
                 ep: EpHandle(ep),
@@ -807,6 +818,8 @@ mod native {
                 qpn: remote.qpn,
                 heap_rkey: remote.heap_rkey,
                 gid: remote.gid,
+                lid: remote.lid,
+                _pad: 0,
             };
             let mut err_buf = [0 as c_char; 512];
             let rc = unsafe {
@@ -1067,7 +1080,8 @@ impl RdmaInner {
 fn poller_spin_budget() -> u32 {
     static SPINS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *SPINS.get_or_init(|| {
-        rlx_ir::env::var("RLX_RDMA_POLL_SPINS")
+        std::env::var("RLX_RDMA_POLL_SPINS")
+            .ok()
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(2048)
     })
@@ -1429,6 +1443,10 @@ impl RdmaTransport {
                 continue;
             }
             let (ch, wire) = NativeRdmaChannel::open(rank, &cfg, heap_ptr, heap_len)?;
+            eprintln!(
+                "[rlx-rdma] rank={rank} open ok peer={p} lid={} qpn=0x{:x}",
+                wire.lid, wire.qpn
+            );
             local_channels[p as usize] = Some(ch);
             local_infos[p as usize] = Some(wire);
         }
@@ -1476,6 +1494,7 @@ impl RdmaTransport {
             remote_infos[p as usize] = Some(peer_info);
             oob_streams[p as usize] = Some(stream);
         }
+        eprintln!("[rlx-rdma] rank={rank} oob exchanged");
 
         let mut channels: Vec<Option<Arc<dyn RdmaChannel>>> = Vec::with_capacity(world as usize);
         for p in 0..world {
@@ -1492,6 +1511,7 @@ impl RdmaTransport {
             ch.connect(remote, cfg.qp_type)?;
             channels.push(Some(Arc::new(ch)));
         }
+        eprintln!("[rlx-rdma] rank={rank} qp connected + rx armed");
 
         // Sync over OOB TCP after every QP has transitioned to RTS and pre-posted
         // RX slots so UC first-send never races a peer entering RTR.
@@ -1504,6 +1524,7 @@ impl RdmaTransport {
             stream.read_exact(&mut ack)?;
             let _ = stream.shutdown(Shutdown::Both);
         }
+        eprintln!("[rlx-rdma] rank={rank} ready barrier ok");
 
         let heap = Arc::new(RwLock::new(heap_vec));
         Self::from_channels(rank, world, heap, channels).map_err(|e| io::Error::other(e.to_string()))

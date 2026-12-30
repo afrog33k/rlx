@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define RLX_RDMA_OK 0
 #define RLX_RDMA_RECV_EMPTY 0
@@ -34,6 +35,8 @@ struct rlx_rdma_info {
     uint32_t qpn;
     uint32_t heap_rkey;
     uint8_t gid[16];
+    uint16_t lid;
+    uint16_t _pad;
 };
 
 struct rlx_rdma_ep {
@@ -97,11 +100,33 @@ static int post_recv_slot(struct rlx_rdma_ep *ep, uint32_t slot_idx) {
 
 static int wait_send_cq(struct rlx_rdma_ep *ep) {
     struct ibv_wc wc;
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
     for (;;) {
         int n = ibv_poll_cq(ep->send_cq, 1, &wc);
-        if (n < 0) return RLX_RDMA_ERR_IO;
-        if (n == 0) continue;
-        if (wc.status != IBV_WC_SUCCESS) return RLX_RDMA_ERR_IO;
+        if (n < 0) {
+            fprintf(stderr, "[rlx-rdma-shim] send ibv_poll_cq failed rc=%d\n", n);
+            return RLX_RDMA_ERR_IO;
+        }
+        if (n == 0) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            long elapsed_s = (long)(now.tv_sec - start.tv_sec);
+            if (elapsed_s >= 15L) {
+                fprintf(stderr, "[rlx-rdma-shim] wait_send_cq timed out after 15s\n");
+                return RLX_RDMA_ERR_IO;
+            }
+            continue;
+        }
+        if (wc.status != IBV_WC_SUCCESS) {
+            fprintf(
+                stderr,
+                "[rlx-rdma-shim] send CQE error status=%d vendor_err=0x%x opcode=%d\n",
+                (int)wc.status,
+                (unsigned)wc.vendor_err,
+                (int)wc.opcode
+            );
+            return RLX_RDMA_ERR_IO;
+        }
         return RLX_RDMA_OK;
     }
 }
@@ -251,9 +276,9 @@ struct rlx_rdma_ep *rlx_rdma_open(
     }
 
     size_t slab_raw = (size_t)(2u * num_slots) * (size_t)slot_bytes + (size_t)ep->staging_bytes;
-    ep->slab_bytes = (slab_raw + 4095u) & ~(size_t)4095u;
+    ep->slab_bytes = (slab_raw + 16383u) & ~(size_t)16383u;
     void *slab_mem = NULL;
-    if (posix_memalign(&slab_mem, 4096, ep->slab_bytes) != 0 || !slab_mem) {
+    if (posix_memalign(&slab_mem, 16384, ep->slab_bytes) != 0 || !slab_mem) {
         set_err(err_buf, err_cap, "posix_memalign slab failed");
         rlx_rdma_close(ep);
         return NULL;
@@ -304,17 +329,16 @@ struct rlx_rdma_ep *rlx_rdma_open(
         return NULL;
     }
 
-    for (uint32_t i = 0; i < num_slots; i++) {
-        if (post_recv_slot(ep, i) != RLX_RDMA_OK) {
-            set_err(err_buf, err_cap, "initial ibv_post_recv failed");
-            rlx_rdma_close(ep);
-            return NULL;
-        }
-    }
+    struct ibv_port_attr pa;
+    memset(&pa, 0, sizeof(pa));
+    int have_port_attr = (ibv_query_port(ep->ctx, 1, &pa) == 0);
 
     memset(out_info, 0, sizeof(*out_info));
     out_info->qpn = ep->qp->qp_num;
     memcpy(out_info->gid, my_gid.raw, 16);
+    if (have_port_attr) {
+        out_info->lid = pa.lid;
+    }
     if (ep->heap_mr) {
         out_info->heap_addr = (uint64_t)(uintptr_t)heap_ptr;
         out_info->heap_rkey = ep->heap_mr->rkey;
@@ -341,8 +365,9 @@ int rlx_rdma_connect(
     qa.path_mtu = ep->path_mtu;
     qa.dest_qp_num = remote->qpn;
     qa.rq_psn = 7;
-    qa.max_dest_rd_atomic = 1;
-    qa.min_rnr_timer = 1;
+    qa.max_dest_rd_atomic = (ep->qp_type == (int)IBV_QPT_RC) ? 1 : 0;
+    qa.min_rnr_timer = (ep->qp_type == (int)IBV_QPT_RC) ? 12 : 0;
+    qa.ah_attr.dlid = remote->lid;
     qa.ah_attr.port_num = 1;
     qa.ah_attr.is_global = 1;
     qa.ah_attr.grh.sgid_index = (uint8_t)ep->gid_index;
@@ -382,6 +407,13 @@ int rlx_rdma_connect(
     } else if (ibv_modify_qp(ep->qp, &qa, full_rts) != 0) {
         if (ibv_modify_qp(ep->qp, &qa, min_rts) != 0) {
             set_err(err_buf, err_cap, "ibv_modify_qp(RTS) failed");
+            return RLX_RDMA_ERR_IO;
+        }
+    }
+
+    for (uint32_t i = 0; i < ep->num_slots; i++) {
+        if (post_recv_slot(ep, i) != RLX_RDMA_OK) {
+            set_err(err_buf, err_cap, "post_recv after RTS failed");
             return RLX_RDMA_ERR_IO;
         }
     }
@@ -436,7 +468,16 @@ int rlx_rdma_poll_recv(
     int n = ibv_poll_cq(ep->recv_cq, 1, &wc);
     if (n < 0) return RLX_RDMA_ERR_IO;
     if (n == 0) return RLX_RDMA_RECV_EMPTY;
-    if (wc.status != IBV_WC_SUCCESS) return RLX_RDMA_ERR_IO;
+    if (wc.status != IBV_WC_SUCCESS) {
+        fprintf(
+            stderr,
+            "[rlx-rdma-shim] recv CQE error status=%d vendor_err=0x%x byte_len=%u\n",
+            (int)wc.status,
+            (unsigned)wc.vendor_err,
+            (unsigned)wc.byte_len
+        );
+        return RLX_RDMA_ERR_IO;
+    }
     if (wc.wr_id < WR_RX_BASE) return RLX_RDMA_ERR_IO;
 
     uint32_t slot = (uint32_t)(wc.wr_id - WR_RX_BASE);

@@ -84,10 +84,12 @@ fn wire_info_oob_roundtrip_and_bad_line_rejection() {
         heap_addr: 0x7fff_1234_5678,
         heap_rkey: 0xdead_beef,
         heap_len: 4 * 1024 * 1024,
+        lid: 4,
     };
     let line = info.encode_line();
     let parsed = RdmaWireInfo::decode_line(&line).expect("decode wire info");
     assert_eq!(parsed, info);
+    assert_eq!(parsed.lid, 4);
 
     assert!(RdmaWireInfo::decode_line("BADPREFIX 0 1 00").is_err());
     assert!(RdmaWireInfo::decode_line("RLXRDMA1 0 1 invalidgid 0 0 0").is_err());
