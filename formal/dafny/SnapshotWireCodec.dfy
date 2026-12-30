@@ -197,6 +197,9 @@ module SnapshotWireCodec {
     var trunc := enc[..prefixLen];
     if |trunc| >= 32 && trunc[0..8] == MAGIC {
       assert trunc[8..28] == enc[8..28];
+      assert trunc[8..12] == enc[8..12];
+      assert trunc[20..24] == enc[20..24];
+      assert trunc[24..28] == enc[24..28];
       assert enc[8..12] == EncodeU32(VERSION_U32);
       assert enc[20..24] == EncodeU32(|s.tokens|);
       assert enc[24..28] == EncodeU32(|s.payload|);
