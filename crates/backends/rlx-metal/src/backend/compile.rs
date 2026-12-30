@@ -1474,10 +1474,12 @@ impl MetalExecutable {
         });
         let (shared_event, exec_queue) = if has_collective {
             let dev_ref = metal_device().expect("Metal device required");
-            (
-                dev_ref.device.new_shared_event(),
-                Some(dev_ref.device.new_command_queue()),
-            )
+            let q = if !icb_segments.is_empty() {
+                Some(dev_ref.device.new_command_queue())
+            } else {
+                None
+            };
+            (dev_ref.device.new_shared_event(), q)
         } else {
             (None, None)
         };

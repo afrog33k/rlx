@@ -674,8 +674,11 @@ impl MetalExecutable {
         let mut coll_exec_us: f64 = 0.0;
         let use_shared_event = self.shared_event.is_some()
             && rlx_ir::env::flag_or("RLX_METAL_SHARED_EVENT_SYNC", true);
+        let use_shared_event_lookahead = use_shared_event
+            && !self.icb_segments.is_empty()
+            && rlx_ir::env::flag_or("RLX_METAL_SHARED_EVENT_LOOKAHEAD", true);
         let mut unwind_guard = SharedEventUnwindGuard {
-            ev: if use_shared_event {
+            ev: if use_shared_event_lookahead {
                 self.shared_event.as_ref()
             } else {
                 None
@@ -6717,12 +6720,13 @@ impl MetalExecutable {
                                 );
                             }
                         }
-                    } else if use_shared_event && kernel.name().starts_with("collective.") {
-                        // Depth-1 lookahead on `exec_queue`: encode signal `sig`
-                        // on layer L's `cmd_buf` and commit BEFORE draining
-                        // layer L-1's collective, so layer L sits queued on IOGPU
-                        // waiting on `prev.wait_val` while host runs layer L-1's
-                        // RDMA AllReduce and immediately encodes layer L+1.
+                    } else if use_shared_event_lookahead && kernel.name().starts_with("collective.") {
+                        // Depth-1 lookahead on `exec_queue` (ICB decode only):
+                        // encode signal `sig` on layer L's `cmd_buf` and commit
+                        // BEFORE draining layer L-1's collective, so layer L
+                        // sits queued on IOGPU waiting on `prev.wait_val` while
+                        // host runs layer L-1's RDMA AllReduce and immediately
+                        // encodes layer L+1.
                         end_msl!();
                         trace_sync!(Some(idx));
                         let base = self.shared_event_val.get();
@@ -6748,6 +6752,84 @@ impl MetalExecutable {
                         cmd_buf = queue.new_command_buffer().to_owned();
                         cmd_buf.encode_wait_for_event(ev, wait_v);
                         unwind_guard.max_wait = wait_v;
+                    } else if use_shared_event && kernel.name().starts_with("collective.") {
+                        // Signal-only MTLSharedEvent userspace spin (prefill or
+                        // lookahead disabled): avoids multi-second event-wait
+                        // watchdogs on cold prefill while still skipping Mach
+                        // IPC wakeup overhead.
+                        end_msl!();
+                        trace_sync!(Some(idx));
+                        let sig = self.shared_event_val.get() + 1;
+                        self.shared_event_val.set(sig);
+                        let ev = self.shared_event.as_ref().unwrap();
+                        cmd_buf.encode_signal_event(ev, sig);
+                        cmd_buf.commit();
+                        crate::device::touch_queue_activity();
+                        drain_pending_collective(
+                            &mut pending_collective,
+                            &mut coll_n,
+                            &mut coll_spin_us,
+                            &mut coll_exec_us,
+                        );
+                        let t_spin0 = if trace {
+                            Some(std::time::Instant::now())
+                        } else {
+                            None
+                        };
+                        let t0 = std::time::Instant::now();
+                        let mut spins: u32 = 0;
+                        while ev.signaled_value() < sig {
+                            std::hint::spin_loop();
+                            spins = spins.wrapping_add(1);
+                            if (spins & 4095) == 0 {
+                                if cmd_buf.status()
+                                    == crate::mtl::MTLCommandBufferStatus::Error
+                                {
+                                    check_cmd_buf_status(&cmd_buf, "shared_event collective");
+                                }
+                                if t0.elapsed() > std::time::Duration::from_secs(30) {
+                                    panic!(
+                                        "rlx-metal: shared_event collective timed out after 30s at thunk {idx} (sig={sig}, current={})",
+                                        ev.signaled_value()
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(ts) = t_spin0 {
+                            coll_spin_us += ts.elapsed().as_secs_f64() * 1e6;
+                        }
+                        let arena_ptr = self.arena.buffer.contents() as *mut u8;
+                        let in_views: Vec<(&[u8], &rlx_ir::Shape)> = inputs
+                            .iter()
+                            .map(|(off, len, shape)| {
+                                let n_bytes = (*len as usize) * shape.dtype().size_bytes();
+                                let data: &[u8] = unsafe {
+                                    std::slice::from_raw_parts(arena_ptr.add(*off), n_bytes)
+                                };
+                                (data, shape)
+                            })
+                            .collect();
+                        let (out_off, out_len, out_shape) = output;
+                        let out_bytes = (*out_len as usize) * out_shape.dtype().size_bytes();
+                        let out_data: &mut [u8] = unsafe {
+                            std::slice::from_raw_parts_mut(arena_ptr.add(*out_off), out_bytes)
+                        };
+                        let t_ex0 = if trace {
+                            Some(std::time::Instant::now())
+                        } else {
+                            None
+                        };
+                        if let Err(e) = kernel.execute(&in_views, (out_data, out_shape), attrs) {
+                            panic!(
+                                "rlx-metal: Op::Custom('{}') kernel failed: {e}",
+                                kernel.name()
+                            );
+                        }
+                        if let Some(te) = t_ex0 {
+                            coll_exec_us += te.elapsed().as_secs_f64() * 1e6;
+                        }
+                        coll_n += 1;
+                        cmd_buf = queue.new_command_buffer().to_owned();
                     } else {
                         // Op::Custom is a sync point. Encoder is now
                         // owned (refcounted) rather than borrowed from
