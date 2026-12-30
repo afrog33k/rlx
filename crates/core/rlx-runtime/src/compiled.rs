@@ -1005,6 +1005,29 @@ impl CompiledGraph {
         ok
     }
 
+    /// Expose disjoint unified-memory `&mut [u8]` slices for the named handles
+    /// across any element dtype so the caller can write/decode directly in place,
+    /// then mark them resident.
+    pub fn write_gpu_handles_bytes_in_place(
+        &mut self,
+        items: &[(&str, usize)],
+        mark_resident_only: &[&str],
+        write_all: &mut dyn FnMut(&mut [&mut [u8]]),
+    ) -> bool {
+        let ok = self
+            .inner
+            .write_gpu_handles_bytes_in_place(items, mark_resident_only, write_all);
+        if ok {
+            for &(name, _) in items {
+                self.mark_bound_with_carried_feed(name);
+            }
+            for &name in mark_resident_only {
+                self.mark_bound_with_carried_feed(name);
+            }
+        }
+        ok
+    }
+
     /// Export a resident GPU input handle's underlying device memory so a
     /// sibling executable compiled inside [`crate::with_shared_gpu_handles`]
     /// can read and write it directly without duplicating the allocation.

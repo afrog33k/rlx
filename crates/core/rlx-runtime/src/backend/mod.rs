@@ -650,6 +650,18 @@ pub trait ExecutableGraph: Send {
         false
     }
 
+    /// Expose disjoint unified-memory `&mut [u8]` slices for the named handles
+    /// across any element dtype so the caller can write/decode directly in place,
+    /// then mark them resident.
+    fn write_gpu_handles_bytes_in_place(
+        &mut self,
+        _items: &[(&str, usize)],
+        _mark_resident_only: &[&str],
+        _write_all: &mut dyn FnMut(&mut [&mut [u8]]),
+    ) -> bool {
+        false
+    }
+
     fn has_gpu_handle(&self, _name: &str) -> bool {
         false
     }

@@ -151,6 +151,15 @@ impl ExecutableGraph for MetalExecutableWrapper {
         self.inner
             .write_gpu_handles_f32_in_place(items, mark_resident_only, write_all)
     }
+    fn write_gpu_handles_bytes_in_place(
+        &mut self,
+        items: &[(&str, usize)],
+        mark_resident_only: &[&str],
+        write_all: &mut dyn FnMut(&mut [&mut [u8]]),
+    ) -> bool {
+        self.inner
+            .write_gpu_handles_bytes_in_place(items, mark_resident_only, write_all)
+    }
     fn prepare_resident_gpu_handle(&mut self, name: &str) -> bool {
         self.inner.prepare_resident_gpu_handle(name)
     }

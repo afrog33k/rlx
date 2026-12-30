@@ -476,6 +476,67 @@ impl MetalExecutable {
         true
     }
 
+    /// Expose disjoint unified-memory `&mut [u8]` handle slices directly to
+    /// `write_all` (zero intermediate buffers) across any element dtype, then
+    /// mark all written and `mark_resident_only` handles resident.
+    pub fn write_gpu_handles_bytes_in_place(
+        &mut self,
+        items: &[(&str, usize)],
+        mark_resident_only: &[&str],
+        write_all: &mut dyn FnMut(&mut [&mut [u8]]),
+    ) -> bool {
+        self.sync_pending_copies();
+        let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(items.len());
+        let mut slice_specs: Vec<(*mut u8, usize)> = Vec::with_capacity(items.len());
+
+        for &(name, byte_len) in items {
+            let Some((buf_id, dst_ptr, byte_off, dt, cap)) =
+                self.resolve_resident_handle_slot(name)
+            else {
+                return false;
+            };
+            let cap_bytes = cap.saturating_mul(dt.size_bytes());
+            if byte_len > cap_bytes {
+                return false;
+            }
+            if byte_len > 0 {
+                ranges.push((buf_id, byte_off, byte_off + byte_len));
+            }
+            slice_specs.push((dst_ptr, byte_len));
+        }
+        if !Self::check_disjoint_byte_ranges(&mut ranges) {
+            return false;
+        }
+        for &name in mark_resident_only {
+            if self.resolve_resident_handle_slot(name).is_none() {
+                return false;
+            }
+        }
+
+        let mut slices: Vec<&mut [u8]> = slice_specs
+            .into_iter()
+            .map(|(ptr, len)| {
+                if len == 0 {
+                    &mut []
+                } else {
+                    // SAFETY: disjoint non-overlapping unified-memory ranges verified above.
+                    unsafe { std::slice::from_raw_parts_mut(ptr, len) }
+                }
+            })
+            .collect();
+        write_all(&mut slices);
+
+        for &(name, _) in items {
+            self.gpu_handle_resident.insert(name.to_string());
+            self.gpu_handles.insert(name.to_string(), Vec::new());
+        }
+        for &name in mark_resident_only {
+            self.gpu_handle_resident.insert(name.to_string());
+            self.gpu_handles.insert(name.to_string(), Vec::new());
+        }
+        true
+    }
+
     /// ZERO-COPY optimizer step for GPU-resident training. For each trainable
     /// weight — a resident arena `Input` bound via [`Self::bind_gpu_handle`] — whose
     /// gradient sits at output slot `1 + i` (backward outputs are
