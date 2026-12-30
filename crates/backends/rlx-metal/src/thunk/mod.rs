@@ -4616,6 +4616,24 @@ pub(crate) fn hazard_io(
             vec![ByteRange::new(*data, b)],
         ));
     }
+    if let Thunk::GatherAxis {
+        table,
+        idx,
+        dst,
+        outer,
+        axis_dim,
+        num_idx,
+        trailing,
+    } = t
+    {
+        let tb = (*outer as usize) * (*axis_dim as usize) * (*trailing as usize) * 4;
+        let ib = (*num_idx as usize) * 4;
+        let db = (*outer as usize) * (*num_idx as usize) * (*trailing as usize) * 4;
+        return Some((
+            vec![ByteRange::new(*table, tb), ByteRange::new(*idx, ib)],
+            vec![ByteRange::new(*dst, db)],
+        ));
+    }
     let (reads, writes) = mlp_io(t)?;
     let at = |o: &usize| ByteRange::new(*o, 0);
     Some((

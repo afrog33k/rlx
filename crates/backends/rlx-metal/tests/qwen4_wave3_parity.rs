@@ -10365,3 +10365,195 @@ fn wave55_moe_out_of_range_expert_skip_parity() {
         }
     }
 }
+
+#[test]
+fn wave56_icb_activation_inplace_and_gather_axis_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let dev = metal_device().expect("Metal device");
+    let arena = dev.device.new_buffer(
+        64 * 1024,
+        rlx_metal::mtl::MTLResourceOptions::StorageModeShared,
+    );
+
+    // 1. Verify all four thunks compile into ONE single ICB segment (not split!).
+    let (outer, axis_dim, num_idx, trailing) = (2u32, 5u32, 3u32, 7u32);
+    let table_len = (outer * axis_dim * trailing) as usize;
+    let idx_len = num_idx as usize;
+    let dst_len = (outer * num_idx * trailing) as usize;
+    let act_len = 37usize; // intentionally non-multiple-of-32/4 to exercise tail guards
+    let table_off = 0usize;
+    let idx_off = 4096usize;
+    let dst_off = 8192usize;
+    let sig_off = 12288usize;
+    let sp_off = 16384usize;
+    let ga_off = 20480usize;
+
+    let table_vals: Vec<f32> = (0..table_len).map(|i| (i as f32) * 0.25 - 4.0).collect();
+    let idx_vals: Vec<f32> = vec![4.0, 1.0, 3.0];
+    let x_vals: Vec<f32> = (0..act_len).map(|i| (i as f32 - 18.0) * 0.17).collect();
+
+    let thunks = vec![
+        Thunk::GatherAxis {
+            table: table_off,
+            idx: idx_off,
+            dst: dst_off,
+            outer,
+            axis_dim,
+            num_idx,
+            trailing,
+        },
+        Thunk::ActivationInPlace {
+            data: sig_off,
+            len: act_len as u32,
+            act: Activation::Sigmoid,
+            dt: rlx_metal::thunk::HalfFlag::F32,
+        },
+        Thunk::ActivationInPlace {
+            data: sp_off,
+            len: act_len as u32,
+            act: Activation::Softplus,
+            dt: rlx_metal::thunk::HalfFlag::F32,
+        },
+        Thunk::ActivationInPlace {
+            data: ga_off,
+            len: act_len as u32,
+            act: Activation::GeluApprox,
+            dt: rlx_metal::thunk::HalfFlag::F32,
+        },
+    ];
+
+    let _icb_on = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+    let segs = icb::compile_segments(&thunks, &arena, Some(&arena), &dev.device);
+    assert_eq!(
+        segs.len(),
+        1,
+        "expected Sigmoid + Softplus + GeluApprox + GatherAxis in 1 ICB segment, got {}",
+        segs.len()
+    );
+    assert_eq!(segs[0].segment.command_count, 4);
+
+    // Execute the compiled ICB segment on Metal and check against CPU ref.
+    let write_f32 = |off: usize, vals: &[f32]| unsafe {
+        let p = (arena.contents() as *mut u8).add(off) as *mut f32;
+        std::ptr::copy_nonoverlapping(vals.as_ptr(), p, vals.len());
+    };
+    let read_f32 = |off: usize, n: usize| -> Vec<f32> {
+        let mut out = vec![0.0f32; n];
+        unsafe {
+            let p = (arena.contents() as *const u8).add(off) as *const f32;
+            std::ptr::copy_nonoverlapping(p, out.as_mut_ptr(), n);
+        }
+        out
+    };
+
+    write_f32(table_off, &table_vals);
+    write_f32(idx_off, &idx_vals);
+    write_f32(dst_off, &vec![-999.0f32; dst_len]);
+    write_f32(sig_off, &x_vals);
+    write_f32(sp_off, &x_vals);
+    write_f32(ga_off, &x_vals);
+
+    let queue = dev.device.new_command_queue();
+    let cb = queue.new_command_buffer();
+    let enc = cb.new_compute_command_encoder();
+    segs[0].segment.execute_on(enc, &arena, Some(&arena));
+    enc.end_encoding();
+    cb.commit();
+    cb.wait_until_completed();
+
+    // CPU reference for GatherAxis.
+    let mut ref_dst = vec![0.0f32; dst_len];
+    for o in 0..outer as usize {
+        for k in 0..idx_len {
+            let row = idx_vals[k] as usize;
+            for t in 0..trailing as usize {
+                ref_dst[(o * idx_len + k) * trailing as usize + t] =
+                    table_vals[(o * axis_dim as usize + row) * trailing as usize + t];
+            }
+        }
+    }
+    let got_dst = read_f32(dst_off, dst_len);
+    let max_gather = ref_dst
+        .iter()
+        .zip(&got_dst)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(max_gather, 0.0, "GatherAxis ICB mismatch: {max_gather}");
+
+    // CPU reference for Sigmoid, Softplus, GeluApprox.
+    let got_sig = read_f32(sig_off, act_len);
+    let got_sp = read_f32(sp_off, act_len);
+    let got_ga = read_f32(ga_off, act_len);
+    let (mut max_sig, mut max_sp, mut max_ga) = (0.0f32, 0.0f32, 0.0f32);
+    for (i, &x) in x_vals.iter().enumerate() {
+        let ref_sig = 1.0f32 / (1.0f32 + (-x).exp());
+        let ref_sp = (1.0f32 + x.exp()).ln();
+        let c = (2.0f32 / std::f32::consts::PI).sqrt();
+        let ref_ga = 0.5f32 * x * (1.0f32 + (c * (x + 0.044715f32 * x * x * x)).tanh());
+        max_sig = max_sig.max((got_sig[i] - ref_sig).abs());
+        max_sp = max_sp.max((got_sp[i] - ref_sp).abs());
+        max_ga = max_ga.max((got_ga[i] - ref_ga).abs());
+    }
+    eprintln!("wave56_icb: max_gather={max_gather:.3e} max_sig={max_sig:.3e} max_sp={max_sp:.3e} max_ga={max_ga:.3e}");
+    assert!(max_sig < 1e-5, "Sigmoid ICB mismatch: {max_sig}");
+    assert!(max_sp < 1e-5, "Softplus ICB mismatch: {max_sp}");
+    assert!(max_ga < 1e-5, "GeluApprox ICB mismatch: {max_ga}");
+
+    // Also verify end-to-end Graph parity (ICB=1 vs ICB=0) for Gather(axis=1) + Sigmoid + Softplus + GeluApprox.
+    // Use a multiple-of-4 length here because the direct out-of-place `gelu_approx_out` path asserts vec4 len.
+    let g_act_len = 36usize;
+    let gx_vals: Vec<f32> = (0..g_act_len).map(|i| (i as f32 - 18.0) * 0.17).collect();
+    let mut g = Graph::new("wave56_icb_graph");
+    let tbl_in = g.input(
+        "tbl",
+        Shape::new(&[outer as usize, axis_dim as usize, trailing as usize], DType::F32),
+    );
+    let idx_in = g.input("idx", Shape::new(&[idx_len], DType::F32));
+    let x_in = g.input("x", Shape::new(&[g_act_len], DType::F32));
+    let gathered = g.add_node(
+        Op::Gather { axis: 1 },
+        vec![tbl_in, idx_in],
+        Shape::new(&[outer as usize, idx_len, trailing as usize], DType::F32),
+    );
+    let s = g.add_node(
+        Op::Activation(Activation::Sigmoid),
+        vec![x_in],
+        Shape::new(&[g_act_len], DType::F32),
+    );
+    let sp = g.add_node(
+        Op::Activation(Activation::Softplus),
+        vec![s],
+        Shape::new(&[g_act_len], DType::F32),
+    );
+    let ga = g.add_node(
+        Op::Activation(Activation::GeluApprox),
+        vec![sp],
+        Shape::new(&[g_act_len], DType::F32),
+    );
+    g.set_outputs(vec![gathered, ga]);
+
+    let run_with = |icb_flag: &str| {
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+        let mut sess = Session::new(Device::Metal).compile(g.clone());
+        sess.run(&[("tbl", &table_vals), ("idx", &idx_vals), ("x", &gx_vals)])
+    };
+    let out_direct = run_with("0");
+    let out_icb = run_with("1");
+    for k in 0..2 {
+        let d = out_direct[k]
+            .iter()
+            .zip(&out_icb[k])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(d < 1e-5, "graph out[{k}] icb vs direct diff={d}");
+    }
+}

@@ -565,6 +565,7 @@ fn thunk_kind(t: &Thunk) -> &'static str {
         Thunk::SoftmaxCrossEntropyDense { .. } => "SoftmaxCrossEntropy",
         Thunk::Reduce { .. } => "Reduce",
         Thunk::Gather { .. } => "Gather",
+        Thunk::GatherAxis { .. } => "GatherAxis",
         Thunk::Narrow { .. } => "Narrow",
         Thunk::Transpose { .. } => "Transpose",
         Thunk::Concat { .. } => "Concat",
@@ -654,16 +655,22 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
             && off_ok(bias)
             && off_ok(dst))
         .then_some(if src == dst { 1 } else { 2 }),
-        // gelu/silu/tanh have ICB pipelines in `IcbKernels`.
-        Thunk::ActivationInPlace { data, dt, act, .. } => (f32_dt(dt)
-            && matches!(
-                act,
-                rlx_ir::op::Activation::Gelu
-                    | rlx_ir::op::Activation::Silu
-                    | rlx_ir::op::Activation::Tanh
-            )
-            && off_ok(data))
-        .then_some(1),
+        // All f32 in-place activations with an ICB pipeline (gelu/gelu_approx use
+        // the arena-base ABI so they work above 4 GiB; the rest use offset-pointer ABI).
+        Thunk::ActivationInPlace { data, dt, act, len } => {
+            let kernels = crate::kernels::kernels();
+            let has_pipe = crate::backend::encode::ops::activation_inplace_f32(kernels, *act)
+                .is_some()
+                || kernels.scalar_acts.contains_key(act);
+            (f32_dt(dt)
+                && *len > 0
+                && has_pipe
+                && (matches!(
+                    act,
+                    rlx_ir::op::Activation::Gelu | rlx_ir::op::Activation::GeluApprox
+                ) || off_ok(data)))
+            .then_some(1)
+        }
         Thunk::FusedSwiGLU {
             src,
             dst,
@@ -1543,6 +1550,21 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
             && ((crate::thunk::is_weight_off(*table)
                 && crate::thunk::raw_off(*table) < (1usize << 32))
                 || off_ok(table))
+            && off_ok(idx)
+            && off_ok(dst))
+        .then_some(1),
+        Thunk::GatherAxis {
+            table,
+            idx,
+            dst,
+            outer,
+            num_idx,
+            trailing,
+            ..
+        } => (*outer > 0
+            && *num_idx > 0
+            && *trailing > 0
+            && off_ok(table)
             && off_ok(idx)
             && off_ok(dst))
         .then_some(1),
@@ -4371,23 +4393,28 @@ fn encode_thunk_into_icb(
                 Activation::Gelu => &k.gelu_inplace,
                 Activation::Silu => &k.silu_inplace,
                 Activation::Tanh => &k.tanh_inplace,
-                _ => return,
+                other => {
+                    let kernels = crate::kernels::kernels();
+                    if let Some(lp) =
+                        crate::backend::encode::ops::activation_inplace_f32(kernels, *other)
+                            .or_else(|| kernels.scalar_acts.get(other).map(|(p, _)| p))
+                    {
+                        lp.icb()
+                    } else {
+                        return;
+                    }
+                }
             };
             if trace {
                 eprintln!("  [act] set pipeline");
             }
             cmd.set_compute_pipeline_state(pipeline);
-            // Two ABIs live under this arm. `gelu_inplace` is *generated*
-            // (`kernels::gelu_inplace_f32_msl`) and takes the arena base plus a
-            // `ulong` byte offset, with `len` at buffer(2). `silu_inplace` is
-            // hand-written and still takes a `device float*` already offset to
-            // the data, with `len` at buffer(1). Binding the second layout for
-            // both — which this encoder did — leaves gelu's buffer(2) unbound,
-            // so `len` read as 0 and every thread hit `if (gid >= len) return`:
-            // the activation silently did not happen and the value flowed
-            // through un-transformed.
+            // `gelu_inplace`/`gelu_approx_inplace` take the arena base plus a
+            // `ulong` byte offset, with `len` at buffer(2). Every other f32
+            // in-place kernel takes a `device float*` already offset to `data`,
+            // with `len` at buffer(1).
             match act {
-                Activation::Gelu => {
+                Activation::Gelu | Activation::GeluApprox => {
                     if trace {
                         eprintln!("  [act] gelu: arena-base ABI");
                     }
@@ -4399,7 +4426,7 @@ fn encode_thunk_into_icb(
                 }
                 _ => {
                     if trace {
-                        eprintln!("  [act] silu: offset-pointer ABI");
+                        eprintln!("  [act] offset-pointer ABI");
                     }
                     write_u32s(&[*len]);
                     cmd.set_kernel_buffer(0, Some(&**arena), *data as u64);
@@ -4409,7 +4436,7 @@ fn encode_thunk_into_icb(
             if trace {
                 eprintln!("  [act] dispatch");
             }
-            let tg_w = pipeline.thread_execution_width().min(*len as u64);
+            let tg_w = pipeline.thread_execution_width().min(*len as u64).max(1);
             cmd.concurrent_dispatch_threads(
                 MTLSize {
                     width: *len as u64,
@@ -8892,6 +8919,41 @@ fn encode_thunk_into_icb(
                 depth: 1,
             };
             cmd.concurrent_dispatch_threads(grid, tg);
+        }
+        // `gather_axis`: table/idx/dst pointers + [outer, axis_dim, num_idx, trailing].
+        Thunk::GatherAxis {
+            table,
+            idx,
+            dst,
+            outer,
+            axis_dim,
+            num_idx,
+            trailing,
+        } => {
+            write_u32s(&[*outer, *axis_dim, *num_idx, *trailing]);
+            let pipe = crate::kernels::kernels().gather_axis.icb();
+            cmd.set_compute_pipeline_state(pipe);
+            cmd.set_kernel_buffer(0, Some(&**arena), *table as u64);
+            cmd.set_kernel_buffer(1, Some(&**arena), *idx as u64);
+            cmd.set_kernel_buffer(2, Some(&**arena), *dst as u64);
+            cmd.set_kernel_buffer(3, Some(&**constants_buf), cb_arg(0));
+            cmd.set_kernel_buffer(4, Some(&**constants_buf), cb_arg(1));
+            cmd.set_kernel_buffer(5, Some(&**constants_buf), cb_arg(2));
+            cmd.set_kernel_buffer(6, Some(&**constants_buf), cb_arg(3));
+            let tg_x = 32u64.min(*trailing as u64).max(1);
+            let tg_y = (32 / tg_x).clamp(1, *num_idx as u64).max(1);
+            cmd.concurrent_dispatch_threadgroups(
+                MTLSize {
+                    width: (*trailing as u64).div_ceil(tg_x),
+                    height: (*num_idx as u64).div_ceil(tg_y),
+                    depth: *outer as u64,
+                },
+                MTLSize {
+                    width: tg_x,
+                    height: tg_y,
+                    depth: 1,
+                },
+            );
         }
         // Last-axis concat in one dispatch (`concat_lastax_multi`, segment table
         // in the constants slice) or, for a single mid-axis input, a vector
