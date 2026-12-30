@@ -461,6 +461,57 @@ int rlx_rdma_send_slot(struct rlx_rdma_ep *ep, const void *data, uint32_t len) {
     return wait_send_cq(ep);
 }
 
+static int drain_send_cq(
+    struct rlx_rdma_ep *ep,
+    uint32_t *in_flight,
+    uint32_t target_max_in_flight
+) {
+    struct ibv_wc wcs[16];
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    while (*in_flight > target_max_in_flight) {
+        int n = ibv_poll_cq(ep->send_cq, 16, wcs);
+        if (n < 0) {
+            fprintf(stderr, "[rlx-rdma-shim] send ibv_poll_cq failed rc=%d\n", n);
+            return RLX_RDMA_ERR_IO;
+        }
+        if (n == 0) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            long elapsed_s = (long)(now.tv_sec - start.tv_sec);
+            if (elapsed_s >= 15L) {
+                fprintf(
+                    stderr,
+                    "[rlx-rdma-shim] drain_send_cq timed out after 15s (in_flight=%u)\n",
+                    *in_flight
+                );
+                return RLX_RDMA_ERR_IO;
+            }
+            continue;
+        }
+        int err = 0;
+        for (int k = 0; k < n; k++) {
+            if (*in_flight > 0u) {
+                (*in_flight)--;
+            }
+            if (wcs[k].status != IBV_WC_SUCCESS && !err) {
+                fprintf(
+                    stderr,
+                    "[rlx-rdma-shim] send CQE error status=%d vendor_err=0x%x opcode=%d\n",
+                    (int)wcs[k].status,
+                    (unsigned)wcs[k].vendor_err,
+                    (int)wcs[k].opcode
+                );
+                err = 1;
+            }
+        }
+        if (err) {
+            return RLX_RDMA_ERR_IO;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &start);
+    }
+    return RLX_RDMA_OK;
+}
+
 int rlx_rdma_send_frames(
     struct rlx_rdma_ep *ep,
     const void *const *ptrs,
@@ -478,27 +529,21 @@ int rlx_rdma_send_frames(
     }
 
     uint32_t cap = (ep->max_send_wr < ep->num_slots) ? ep->max_send_wr : ep->num_slots;
-    uint32_t batch = cap / 2u;
-    if (batch > 8u) batch = 8u;
-    if (batch == 0u) batch = 1u;
+    uint32_t window = cap / 2u;
+    if (window > 16u) window = 16u;
+    if (window == 0u) window = 1u;
 
-    uint32_t pending_signaled = 0u;
+    uint32_t in_flight = 0u;
     for (uint32_t i = 0u; i < count; i++) {
         uint32_t len = lens[i];
         const void *data = ptrs[i];
         if ((!data && len > 0u) || len > ep->slot_bytes) {
-            while (pending_signaled > 0u) {
-                (void)wait_send_cq(ep);
-                pending_signaled--;
-            }
+            (void)drain_send_cq(ep, &in_flight, 0u);
             return RLX_RDMA_ERR_INVAL;
         }
         uint32_t wire_len = (len < 64u) ? 64u : ((len + 3u) & ~3u);
         if (wire_len > ep->slot_bytes) {
-            while (pending_signaled > 0u) {
-                (void)wait_send_cq(ep);
-                pending_signaled--;
-            }
+            (void)drain_send_cq(ep, &in_flight, 0u);
             return RLX_RDMA_ERR_INVAL;
         }
 
@@ -524,44 +569,31 @@ int rlx_rdma_send_frames(
         wr.sg_list = &sge;
         wr.num_sge = 1;
         wr.opcode = IBV_WR_SEND;
-        int signaled = (((i + 1u) % batch) == 0u) || ((i + 1u) == count);
-        wr.send_flags = signaled ? IBV_SEND_SIGNALED : 0;
+        /* Signal every WR so Apple librdma maintains 1:1 send CQ accounting. */
+        wr.send_flags = IBV_SEND_SIGNALED;
 
         if (ibv_post_send(ep->qp, &wr, &bad) != 0) {
-            while (pending_signaled > 0u) {
-                (void)wait_send_cq(ep);
-                pending_signaled--;
-            }
+            fprintf(
+                stderr,
+                "[rlx-rdma-shim] send_frames ibv_post_send failed idx=%u in_flight=%u errno=%d\n",
+                i,
+                in_flight,
+                errno
+            );
+            (void)drain_send_cq(ep, &in_flight, 0u);
             return RLX_RDMA_ERR_IO;
         }
-        if (signaled) {
-            pending_signaled++;
-            if (pending_signaled >= 2u) {
-                int rc = wait_send_cq(ep);
-                pending_signaled--;
-                if (rc != RLX_RDMA_OK) {
-                    while (pending_signaled > 0u) {
-                        (void)wait_send_cq(ep);
-                        pending_signaled--;
-                    }
-                    return rc;
-                }
+        in_flight++;
+        if (in_flight >= window) {
+            int rc = drain_send_cq(ep, &in_flight, window - 1u);
+            if (rc != RLX_RDMA_OK) {
+                (void)drain_send_cq(ep, &in_flight, 0u);
+                return rc;
             }
         }
     }
 
-    while (pending_signaled > 0u) {
-        int rc = wait_send_cq(ep);
-        pending_signaled--;
-        if (rc != RLX_RDMA_OK) {
-            while (pending_signaled > 0u) {
-                (void)wait_send_cq(ep);
-                pending_signaled--;
-            }
-            return rc;
-        }
-    }
-    return RLX_RDMA_OK;
+    return drain_send_cq(ep, &in_flight, 0u);
 }
 
 int rlx_rdma_poll_recv(
