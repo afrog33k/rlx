@@ -4398,15 +4398,17 @@ pub(crate) fn hazard_io(
         save_checkpoints,
     } = t
     {
-        if crate::backend::encode::ops::gdn_prefers_chunk32(
-            *batch,
-            *seq,
-            *heads,
-            *state_size,
-            *gate_per_channel,
-            *save_checkpoints,
-        ) {
-            // Chunk32 path writes the shared process-wide `gdn_chunk_scratch` buffer.
+        if !*carry_state
+            || crate::backend::encode::ops::gdn_prefers_chunk32(
+                *batch,
+                *seq,
+                *heads,
+                *state_size,
+                *gate_per_channel,
+                *save_checkpoints,
+            )
+        {
+            // `!carry_state` and chunk32 write shared process/graph scratch (or offset 0).
             return None;
         }
         let eb = if *f16 { 2usize } else { 4usize };
@@ -4424,18 +4426,18 @@ pub(crate) fn hazard_io(
         } else {
             bshn
         };
-        let mut reads = vec![
+        let reads = vec![
             ByteRange::new(*q, bshn * eb),
             ByteRange::new(*k, bshn * eb),
             ByteRange::new(*v, bshn * eb),
             ByteRange::new(*g, g_bytes),
             ByteRange::new(*beta, bsh * eb),
+            ByteRange::new(*state, st_bytes),
         ];
-        let mut writes = vec![ByteRange::new(*dst, dst_elems * eb)];
-        if *carry_state {
-            reads.push(ByteRange::new(*state, st_bytes));
-            writes.push(ByteRange::new(*state, st_bytes));
-        }
+        let writes = vec![
+            ByteRange::new(*dst, dst_elems * eb),
+            ByteRange::new(*state, st_bytes),
+        ];
         return Some((reads, writes));
     }
     if let Thunk::Qwen4GdnLazyFused3 { args } = t {
@@ -8693,12 +8695,40 @@ mod fuse_narrow_cluster_tests {
         assert!(hazard_io(&hc_mix_m1).is_some());
         assert!(hazard_io(&gdn_a).is_some());
 
-        let disjoint = [col_a, col_b, gdn_a, gdn_b];
+        let disjoint = [col_a, col_b, gdn_a, gdn_b.clone()];
         let bars = concurrent_barrier_set(&disjoint, 0, disjoint.len());
         assert!(
             bars.is_empty(),
             "expected 0 barriers on disjoint Qwen4HcCollapse + GatedDeltaNet thunks, got {:?}",
             bars
+        );
+
+        let gdn_no_carry = Thunk::GatedDeltaNet {
+            q: 200000,
+            k: 204096,
+            v: 208192,
+            g: 212288,
+            beta: 212544,
+            state: 0,
+            dst: 220000,
+            batch: 1,
+            seq: 1,
+            heads: 1,
+            state_size: 32,
+            f16: false,
+            gate_per_channel: false,
+            carry_state: false,
+            save_checkpoints: false,
+        };
+        assert!(
+            hazard_io(&gdn_no_carry).is_none(),
+            "GatedDeltaNet without carry_state writes shared scratch and must stay opaque"
+        );
+        let opq_bars = concurrent_barrier_set(&[gdn_no_carry, gdn_b], 0, 2);
+        assert!(
+            opq_bars.contains(&1),
+            "disjoint follower after !carry_state GDN must barrier, got {:?}",
+            opq_bars
         );
     }
 
