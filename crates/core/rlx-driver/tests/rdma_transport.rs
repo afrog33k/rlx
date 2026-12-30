@@ -298,11 +298,15 @@ fn rdma_config_validation_and_node_transport_variant() {
     let mut cfg = RdmaConfig::default();
     assert!(cfg.validate().is_ok());
     assert_eq!(cfg.qp_type, RdmaQpType::Rc);
+    assert!(cfg.num_slots >= 256);
+    assert!(cfg.q_depth >= 256);
 
     cfg.mtu = 1500;
     assert!(cfg.validate().is_err());
     cfg.mtu = 1024;
-    cfg.slot_bytes = 16;
+    cfg.slot_bytes = 63;
+    assert!(cfg.validate().is_err());
+    cfg.slot_bytes = 4097;
     assert!(cfg.validate().is_err());
     cfg.slot_bytes = 4096;
     cfg.q_depth = 0;

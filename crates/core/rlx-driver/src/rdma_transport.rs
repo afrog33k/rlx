@@ -138,9 +138,9 @@ impl Default for RdmaConfig {
             gid_index: 0,
             qp_type: RdmaQpType::Rc,
             mtu: 1024,
-            q_depth: 64,
+            q_depth: 256,
             slot_bytes: DEFAULT_SLOT_BYTES,
-            num_slots: 64,
+            num_slots: 256,
         }
     }
 }
@@ -154,9 +154,9 @@ impl RdmaConfig {
                 self.mtu
             ));
         }
-        if self.slot_bytes <= SLOT_HEADER_LEN {
+        if self.slot_bytes < 64 || self.slot_bytes % 4 != 0 || self.slot_bytes <= SLOT_HEADER_LEN {
             return Err(format!(
-                "RDMA slot_bytes ({}) must exceed header length ({SLOT_HEADER_LEN})",
+                "RDMA slot_bytes ({}) must be >= 64, 4-byte aligned, and exceed header length ({SLOT_HEADER_LEN})",
                 self.slot_bytes
             ));
         }
@@ -1241,6 +1241,13 @@ fn poller_loop(inner: Arc<RdmaInner>, peer: u32, ch: Arc<dyn RdmaChannel>) {
                 }
             }
             Err(_) => {
+                inner.shutdown.store(true, Ordering::SeqCst);
+                let _ = inner.inbox.lock();
+                inner.inbox_cv.notify_all();
+                let _ = inner.put_acks.lock();
+                inner.put_acks_cv.notify_all();
+                let _ = inner.get_resps.lock();
+                inner.get_resps_cv.notify_all();
                 break;
             }
         }

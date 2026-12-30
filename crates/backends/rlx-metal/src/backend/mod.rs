@@ -732,7 +732,7 @@ impl MetalExecutable {
     pub(crate) fn release_residency_set(&mut self) {
         if let Some(set) = self.residency_set.take() {
             if let Some(md) = metal_device() {
-                md.queue.remove_residency_set(&set);
+                self.queue(md).remove_residency_set(&set);
             }
             set.end_residency();
         }
@@ -803,7 +803,7 @@ impl MetalExecutable {
         }
         set.commit();
         set.request_residency();
-        md.queue.add_residency_set(&set);
+        self.queue(md).add_residency_set(&set);
         if rlx_ir::env::flag("RLX_METAL_TRACE") {
             eprintln!(
                 "[metal-residency] thunks={} allocs={} bytes={:.1}MiB",
@@ -1412,6 +1412,8 @@ impl MetalExecutable {
             total_bytes = total_bytes.saturating_add(copy_bytes as u64);
             pairs.push((src_id, dst_id, name, copy_bytes));
         }
+        self.sync_pending_copies();
+        src.sync_pending_copies();
         if total_bytes >= 65_536
             && let Some(dev) = crate::device::metal_device()
         {
@@ -1455,8 +1457,6 @@ impl MetalExecutable {
                 }
             }
         } else {
-            self.sync_pending_copies();
-            src.sync_pending_copies();
             for &(src_id, dst_id, _, copy_bytes) in &pairs {
                 self.arena
                     .copy_node_bytes_prefix_from(dst_id, &src.arena, src_id, copy_bytes);
