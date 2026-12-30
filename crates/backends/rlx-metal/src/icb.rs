@@ -7391,7 +7391,7 @@ fn encode_thunk_into_icb(
             c1.set_kernel_buffer(5, Some(&**su_buf), 0);
             c1.concurrent_dispatch_threadgroups(
                 MTLSize {
-                    width: (*n as u64).div_ceil(16),
+                    width: (*n as u64).div_ceil(4),
                     height: *m as u64,
                     depth: 1,
                 },
