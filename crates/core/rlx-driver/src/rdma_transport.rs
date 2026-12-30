@@ -1434,8 +1434,10 @@ impl RdmaTransport {
         }
 
         // TCP OOB exchange matching NetTransport's deadlock-free ordering:
-        // lower rank accepts, higher rank dials.
+        // lower rank accepts, higher rank dials. Keep streams open across
+        // QP transitions so we can barrier on READY after every QP is in RTS.
         let mut remote_infos: Vec<Option<RdmaWireInfo>> = (0..world).map(|_| None).collect();
+        let mut oob_streams: Vec<Option<TcpStream>> = (0..world).map(|_| None).collect();
         for p in (rank + 1)..world {
             let mut stream = connect_oob_retry(peers[p as usize])?;
             stream.set_nodelay(true).ok();
@@ -1453,7 +1455,7 @@ impl RdmaTransport {
                 ));
             }
             remote_infos[p as usize] = Some(peer_info);
-            let _ = stream.shutdown(Shutdown::Both);
+            oob_streams[p as usize] = Some(stream);
         }
 
         let mut expect: std::collections::BTreeSet<u32> = (0..rank).collect();
@@ -1472,7 +1474,7 @@ impl RdmaTransport {
             stream.write_all(line.as_bytes())?;
             stream.flush()?;
             remote_infos[p as usize] = Some(peer_info);
-            let _ = stream.shutdown(Shutdown::Both);
+            oob_streams[p as usize] = Some(stream);
         }
 
         let mut channels: Vec<Option<Arc<dyn RdmaChannel>>> = Vec::with_capacity(world as usize);
@@ -1491,6 +1493,18 @@ impl RdmaTransport {
             channels.push(Some(Arc::new(ch)));
         }
 
+        // Sync over OOB TCP after every QP has transitioned to RTS and pre-posted
+        // RX slots so UC first-send never races a peer entering RTR.
+        for stream in oob_streams.iter_mut().flatten() {
+            stream.write_all(b"R")?;
+            stream.flush()?;
+        }
+        for mut stream in oob_streams.into_iter().flatten() {
+            let mut ack = [0u8; 1];
+            stream.read_exact(&mut ack)?;
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+
         let heap = Arc::new(RwLock::new(heap_vec));
         Self::from_channels(rank, world, heap, channels).map_err(|e| io::Error::other(e.to_string()))
     }
@@ -1498,7 +1512,7 @@ impl RdmaTransport {
 
 #[cfg(feature = "rdma")]
 fn connect_oob_retry(addr: SocketAddr) -> io::Result<TcpStream> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut last: Option<io::Error> = None;
     loop {
         match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {

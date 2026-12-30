@@ -261,8 +261,9 @@ struct rlx_rdma_ep *rlx_rdma_open(
     memset(slab_mem, 0, ep->slab_bytes);
     ep->slab_ptr = (uint8_t *)slab_mem;
 
-    unsigned int mr_access =
-        IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
+    unsigned int mr_access = (ep->qp_type == (int)IBV_QPT_UC)
+        ? (unsigned int)IBV_ACCESS_LOCAL_WRITE
+        : (unsigned int)(IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ);
     ep->slab_mr = ibv_reg_mr(ep->pd, ep->slab_ptr, ep->slab_bytes, mr_access);
     if (!ep->slab_mr) {
         set_err(err_buf, err_cap, "ibv_reg_mr(slab) failed");
@@ -351,7 +352,12 @@ int rlx_rdma_connect(
     int full_rtr = IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
                    IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER;
     int min_rtr = IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN;
-    if (ibv_modify_qp(ep->qp, &qa, full_rtr) != 0) {
+    if (ep->qp_type == (int)IBV_QPT_UC) {
+        if (ibv_modify_qp(ep->qp, &qa, min_rtr) != 0) {
+            set_err(err_buf, err_cap, "ibv_modify_qp(RTR UC) failed");
+            return RLX_RDMA_ERR_IO;
+        }
+    } else if (ibv_modify_qp(ep->qp, &qa, full_rtr) != 0) {
         if (ibv_modify_qp(ep->qp, &qa, min_rtr) != 0) {
             set_err(err_buf, err_cap, "ibv_modify_qp(RTR) failed");
             return RLX_RDMA_ERR_IO;
@@ -368,8 +374,13 @@ int rlx_rdma_connect(
     int full_rts = IBV_QP_STATE | IBV_QP_SQ_PSN | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
                    IBV_QP_RNR_RETRY | (ep->qp_type == (int)IBV_QPT_RC ? IBV_QP_MAX_QP_RD_ATOMIC : 0);
     int min_rts = IBV_QP_STATE | IBV_QP_SQ_PSN;
-    if (ibv_modify_qp(ep->qp, &qa, full_rts) != 0) {
-        if (ep->qp_type == (int)IBV_QPT_RC || ibv_modify_qp(ep->qp, &qa, min_rts) != 0) {
+    if (ep->qp_type == (int)IBV_QPT_UC) {
+        if (ibv_modify_qp(ep->qp, &qa, min_rts) != 0) {
+            set_err(err_buf, err_cap, "ibv_modify_qp(RTS UC) failed");
+            return RLX_RDMA_ERR_IO;
+        }
+    } else if (ibv_modify_qp(ep->qp, &qa, full_rts) != 0) {
+        if (ibv_modify_qp(ep->qp, &qa, min_rts) != 0) {
             set_err(err_buf, err_cap, "ibv_modify_qp(RTS) failed");
             return RLX_RDMA_ERR_IO;
         }
