@@ -156,6 +156,7 @@ struct Qwen4KvQ8AttendArgs {
 
 constant uint Q4M_GDN_MAX_N = 128u;
 constant uint Q4M_GDN_CHUNK = 16u;
+constant uint Q4M_GDN_CHUNK_M8 = 8u;
 
 inline float q4m_read_f16(device const uchar* p, uint off) {
     ushort bits = ushort(p[off]) | (ushort(p[off + 1u]) << 8u);
@@ -639,28 +640,30 @@ kernel void qwen4_gdn_lazy_fused3(
 // 3-into-1 deferred GDN ring-tape kernel: Conv1dRing + GDN prep + LazyGDN (s <= 16, k == 4, state == 128).
 // Threadgroup memory: 3 * 16 * 128 * 4 + 3 * 16 * 4 = 24,768 bytes <= 32 KB (Apple8-safe).
 // Grid: (nv * tiles_per_head, 1, 1) with tiles_per_head in {1, 2, 4}, threads: (256, 1, 1).
-kernel void qwen4_gdn_lazy_ring_fused3(
-    device float* arena                         [[buffer(0)]],
-    constant Qwen4GdnLazyRingFused3Args& args   [[buffer(1)]],
-    uint3 tgpig                                 [[threadgroup_position_in_grid]],
-    uint3 tpg                                   [[threadgroups_per_grid]],
-    ushort sgid                                 [[simdgroup_index_in_threadgroup]],
-    ushort lane                                 [[thread_index_in_simdgroup]]
+// Half-TG-memory (12,384 B <= 32 KB -> 2 TGs/core on Apple8) deferred GDN ring-tape kernel for seq <= 8.
+// Identical ABI/logic to `qwen4_gdn_lazy_ring_fused3`.
+static inline void qwen4_gdn_lazy_ring_fused3_body(
+    device float* arena,
+    constant Qwen4GdnLazyRingFused3Args& args,
+    threadgroup float* k_sh,
+    threadgroup float* q_sh,
+    threadgroup float* v_sh,
+    threadgroup float* g_exp_sh,
+    threadgroup float* beta_sh,
+    threadgroup float* pad_sh,
+    uint max_chunk,
+    uint3 tgpig,
+    uint3 tpg,
+    ushort sgid,
+    ushort lane
 ) {
-    threadgroup float k_sh[Q4M_GDN_CHUNK * Q4M_GDN_MAX_N];
-    threadgroup float q_sh[Q4M_GDN_CHUNK * Q4M_GDN_MAX_N];
-    threadgroup float v_sh[Q4M_GDN_CHUNK * Q4M_GDN_MAX_N];
-    threadgroup float g_exp_sh[Q4M_GDN_CHUNK];
-    threadgroup float beta_sh[Q4M_GDN_CHUNK];
-    threadgroup float pad_sh[Q4M_GDN_CHUNK];
-
     const uint seq = args.seq;
     const uint nk = args.nk;
     const uint heads = args.nv;
     const uint conv_ring_slots = args.conv_ring_slots;
     const uint ring_slots = args.ring_slots;
     const uint n = Q4M_GDN_MAX_N;
-    if (seq == 0u || seq > Q4M_GDN_CHUNK || heads == 0u || nk == 0u || (heads % nk) != 0u) return;
+    if (seq == 0u || seq > max_chunk || heads == 0u || nk == 0u || (heads % nk) != 0u) return;
     if (conv_ring_slots == 0u || ring_slots == 0u) return;
 
     uint tiles_per_head = tpg.x / heads;
@@ -682,7 +685,6 @@ kernel void qwen4_gdn_lazy_ring_fused3(
     const uint hs_n = heads * n;
     const ulong slot_stride = 2ul * ulong(hs_n) + ulong(heads);
 
-    // Phase 1: 8-simdgroup role-split Conv1dRing (k=4) + SiLU + L2-norm + prep.
     uint r_slots[3];
     #pragma unroll
     for (uint rel = 1u; rel <= 3u; ++rel) {
@@ -815,7 +817,6 @@ kernel void qwen4_gdn_lazy_ring_fused3(
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Phase 2: replay deferred ring updates, flush state when due, step seq tokens, append new deltas to ring.
     const ulong state_base = args.state_off + ulong(hi) * n * n;
     device float* state_rw = arena + state_base;
     device float* out_dst = arena + args.dst_off;
@@ -1074,6 +1075,44 @@ kernel void qwen4_gdn_lazy_ring_fused3(
             }
         }
     }
+}
+
+kernel void qwen4_gdn_lazy_ring_fused3(
+    device float* arena                         [[buffer(0)]],
+    constant Qwen4GdnLazyRingFused3Args& args   [[buffer(1)]],
+    uint3 tgpig                                 [[threadgroup_position_in_grid]],
+    uint3 tpg                                   [[threadgroups_per_grid]],
+    ushort sgid                                 [[simdgroup_index_in_threadgroup]],
+    ushort lane                                 [[thread_index_in_simdgroup]]
+) {
+    threadgroup float k_sh[Q4M_GDN_CHUNK * Q4M_GDN_MAX_N];
+    threadgroup float q_sh[Q4M_GDN_CHUNK * Q4M_GDN_MAX_N];
+    threadgroup float v_sh[Q4M_GDN_CHUNK * Q4M_GDN_MAX_N];
+    threadgroup float g_exp_sh[Q4M_GDN_CHUNK];
+    threadgroup float beta_sh[Q4M_GDN_CHUNK];
+    threadgroup float pad_sh[Q4M_GDN_CHUNK];
+    qwen4_gdn_lazy_ring_fused3_body(
+        arena, args, k_sh, q_sh, v_sh, g_exp_sh, beta_sh, pad_sh,
+        Q4M_GDN_CHUNK, tgpig, tpg, sgid, lane);
+}
+
+kernel void qwen4_gdn_lazy_ring_fused3_m8(
+    device float* arena                         [[buffer(0)]],
+    constant Qwen4GdnLazyRingFused3Args& args   [[buffer(1)]],
+    uint3 tgpig                                 [[threadgroup_position_in_grid]],
+    uint3 tpg                                   [[threadgroups_per_grid]],
+    ushort sgid                                 [[simdgroup_index_in_threadgroup]],
+    ushort lane                                 [[thread_index_in_simdgroup]]
+) {
+    threadgroup float k_sh[Q4M_GDN_CHUNK_M8 * Q4M_GDN_MAX_N];
+    threadgroup float q_sh[Q4M_GDN_CHUNK_M8 * Q4M_GDN_MAX_N];
+    threadgroup float v_sh[Q4M_GDN_CHUNK_M8 * Q4M_GDN_MAX_N];
+    threadgroup float g_exp_sh[Q4M_GDN_CHUNK_M8];
+    threadgroup float beta_sh[Q4M_GDN_CHUNK_M8];
+    threadgroup float pad_sh[Q4M_GDN_CHUNK_M8];
+    qwen4_gdn_lazy_ring_fused3_body(
+        arena, args, k_sh, q_sh, v_sh, g_exp_sh, beta_sh, pad_sh,
+        Q4M_GDN_CHUNK_M8, tgpig, tpg, sgid, lane);
 }
 
 // HC collapse (Q8_0, k == 256, 1 <= m <= 8).
@@ -1428,6 +1467,47 @@ kernel void qwen4_hc_mix_q8_0_m8(
     const uint grp = tid & 3u;
     const uint blk_base = tid >> 2u;
     device const uchar* w_row = wb + w_byte_off + ulong(col) * 8704ul; // 256 Q8_0 blocks * 34 B
+
+    const uint m_u = args.m;
+    if (m_u <= 8u) {
+        float acc8[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint step = 0u; step < 8u; ++step) {
+            const uint blk = step * 32u + blk_base;
+            device const uchar* bp = w_row + ulong(blk) * 34ul;
+            const float d_scale = q4m_read_f16(bp, 0u);
+            const packed_char4 q0 = *(device const packed_char4*)(bp + 2u + grp * 8u);
+            const packed_char4 q1 = *(device const packed_char4*)(bp + 6u + grp * 8u);
+            const float4 w0 = float4(float(q0.x), float(q0.y), float(q0.z), float(q0.w));
+            const float4 w1 = float4(float(q1.x), float(q1.y), float(q1.z), float(q1.w));
+
+            const ulong e_off = ulong(blk) * 32ul + ulong(grp) * 8ul;
+            for (uint r = 0u; r < m_u; ++r) {
+                device const float* xp = arena + args.norm_out_off + ulong(r) * 8192ul + e_off;
+                const float4 x0 = *(device const float4*)(xp);
+                const float4 x1 = *(device const float4*)(xp + 4u);
+                acc8[r] = fma(d_scale, dot(x0, w0) + dot(x1, w1), acc8[r]);
+            }
+        }
+
+        threadgroup float red8[4][8];
+        for (uint r = 0u; r < m_u; ++r) {
+            const float s = simd_sum(acc8[r]);
+            if (ln == 0u) {
+                red8[sg][r] = s;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0u && ln < m_u) {
+            float total = (red8[0][ln] + red8[1][ln]) + (red8[2][ln] + red8[3][ln]);
+            if (j < args.n0 && args.silu_scale0 != 0.0f) {
+                const float v = total * args.silu_scale0;
+                total = v / (1.0f + exp(-v));
+            }
+            arena[out_off + ulong(ln) * out_stride + col] = total;
+        }
+        return;
+    }
 
     float acc[16] = {
         0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,

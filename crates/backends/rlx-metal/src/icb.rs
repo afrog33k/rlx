@@ -92,6 +92,7 @@ pub struct IcbKernels {
     pub q8_0_mm_gate_up_swiglu_m8: ComputePipelineState,
     pub qwen4_gdn_lazy_fused3: ComputePipelineState,
     pub qwen4_gdn_lazy_ring_fused3: ComputePipelineState,
+    pub qwen4_gdn_lazy_ring_fused3_m8: ComputePipelineState,
     pub qwen4_gdn_gated_rms_norm: ComputePipelineState,
     pub qwen4_hc_collapse_q8_0: ComputePipelineState,
     pub qwen4_hc_collapse_q8_0_mma: ComputePipelineState,
@@ -158,6 +159,7 @@ impl IcbKernels {
             q8_0_mm_gate_up_swiglu_m8: make("q8_0_mm_gate_up_swiglu_m8"),
             qwen4_gdn_lazy_fused3: make("qwen4_gdn_lazy_fused3"),
             qwen4_gdn_lazy_ring_fused3: make("qwen4_gdn_lazy_ring_fused3"),
+            qwen4_gdn_lazy_ring_fused3_m8: make("qwen4_gdn_lazy_ring_fused3_m8"),
             qwen4_gdn_gated_rms_norm: make("qwen4_gdn_gated_rms_norm"),
             qwen4_hc_collapse_q8_0: make("qwen4_hc_collapse_q8_0"),
             qwen4_hc_collapse_q8_0_mma: make("qwen4_hc_collapse_q8_0_mma"),
@@ -5091,7 +5093,11 @@ fn encode_thunk_into_icb(
                     *args,
                 );
             }
-            cmd.set_compute_pipeline_state(&k.qwen4_gdn_lazy_ring_fused3);
+            cmd.set_compute_pipeline_state(if args.seq <= 8 {
+                &k.qwen4_gdn_lazy_ring_fused3_m8
+            } else {
+                &k.qwen4_gdn_lazy_ring_fused3
+            });
             cmd.set_kernel_buffer(0, Some(&**arena), 0);
             cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
             let tiles_per_head = crate::backend::encode::ops::gdn_fused3_tiles_per_head(args.seq);
@@ -7385,7 +7391,7 @@ fn encode_thunk_into_icb(
             c1.set_kernel_buffer(5, Some(&**su_buf), 0);
             c1.concurrent_dispatch_threadgroups(
                 MTLSize {
-                    width: (*n as u64).div_ceil(4),
+                    width: (*n as u64).div_ceil(16),
                     height: *m as u64,
                     depth: 1,
                 },

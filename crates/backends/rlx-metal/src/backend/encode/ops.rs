@@ -10304,7 +10304,7 @@ pub(crate) fn encode_moe_iq4xs_gate_up_swiglu(
     enc.set_buffer(5, Some(su_buf), 0);
     enc.dispatch_thread_groups(
         crate::mtl::MTLSize {
-            width: (n as u64).div_ceil(4),
+            width: (n as u64).div_ceil(16),
             height: m as u64,
             depth: 1,
         },
@@ -11568,7 +11568,11 @@ pub(crate) fn encode_qwen4_gdn_lazy_ring_fused3(
     arena: &crate::mtl::Buffer,
     args: &crate::qwen4_prep::Qwen4GdnLazyRingFused3Args,
 ) {
-    enc.set_compute_pipeline_state(&k.qwen4_gdn_lazy_ring_fused3);
+    enc.set_compute_pipeline_state(if args.seq <= 8 {
+        &k.qwen4_gdn_lazy_ring_fused3_m8
+    } else {
+        &k.qwen4_gdn_lazy_ring_fused3
+    });
     enc.set_buffer(0, Some(arena), 0);
     enc.set_bytes(
         1,
