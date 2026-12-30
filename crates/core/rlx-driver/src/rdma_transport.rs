@@ -1242,12 +1242,18 @@ fn poller_loop(inner: Arc<RdmaInner>, peer: u32, ch: Arc<dyn RdmaChannel>) {
             }
             Err(_) => {
                 inner.shutdown.store(true, Ordering::SeqCst);
-                let _ = inner.inbox.lock();
-                inner.inbox_cv.notify_all();
-                let _ = inner.put_acks.lock();
-                inner.put_acks_cv.notify_all();
-                let _ = inner.get_resps.lock();
-                inner.get_resps_cv.notify_all();
+                {
+                    let _g = inner.inbox.lock();
+                    inner.inbox_cv.notify_all();
+                }
+                {
+                    let _g = inner.put_acks.lock();
+                    inner.put_acks_cv.notify_all();
+                }
+                {
+                    let _g = inner.get_resps.lock();
+                    inner.get_resps_cv.notify_all();
+                }
                 break;
             }
         }
