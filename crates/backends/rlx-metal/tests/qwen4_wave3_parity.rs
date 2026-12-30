@@ -10557,3 +10557,289 @@ fn wave56_icb_activation_inplace_and_gather_axis_parity() {
         assert!(d < 1e-5, "graph out[{k}] icb vs direct diff={d}");
     }
 }
+
+#[test]
+fn wave57_hazard_io_and_hc_mix_m1_split_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    // 1. Verify RLX_METAL_HC_MIX_M1_SPLIT=1 matches CPU and SPLIT=0 on m=1 (ICB=0 and ICB=1).
+    let (m, hc, d, n0, n1) = (1usize, 4usize, 2048usize, 256usize, 4usize);
+    let wf0: Vec<f32> = (0..n0 * hc * d)
+        .map(|i| (((i * 19 + 3) % 97) as f32 - 48.0) * 0.005)
+        .collect();
+    let wf1: Vec<f32> = (0..n1 * hc * d)
+        .map(|i| (((i * 31 + 7) % 89) as f32 - 44.0) * 0.006)
+        .collect();
+    let w0_bytes = rlx_gguf::quantize(&wf0, rlx_gguf::GgmlType::Q8_0).expect("q8 w0");
+    let w1_bytes = rlx_gguf::quantize(&wf1, rlx_gguf::GgmlType::Q8_0).expect("q8 w1");
+    let gamma_vals: Vec<f32> = (0..hc * d)
+        .map(|i| 0.8 + 0.4 * ((i as f32) * 0.003).sin())
+        .collect();
+    let ones_vals = vec![1.0f32; d];
+    let zeros_vals = vec![0.0f32; d];
+    let res_vals: Vec<f32> = (0..m * hc * d)
+        .map(|i| ((i as f32) * 0.007).sin() * 0.5)
+        .collect();
+    let y_vals: Vec<f32> = (0..m * d)
+        .map(|i| ((i as f32) * 0.013).cos() * 0.4)
+        .collect();
+    let inj_vals: Vec<f32> = (0..m * hc)
+        .map(|i| ((i as f32) * 0.37 - 1.5).sin() * 1.2)
+        .collect();
+
+    let mut g = Graph::new("wave57_hc_mix_m1_split");
+    let res = g.input("res", Shape::new(&[1, m, hc, d], DType::F32));
+    let y = g.input("y", Shape::new(&[1, m, d], DType::F32));
+    let inj_raw = g.input("inj_raw", Shape::new(&[m, hc], DType::F32));
+    let gamma = g.param("gamma", Shape::new(&[hc * d], DType::F32));
+    let ones = g.param("ones", Shape::new(&[d], DType::F32));
+    let zeros = g.param("zeros", Shape::new(&[d], DType::F32));
+    let w0 = g.param("w0", Shape::new(&[w0_bytes.len()], DType::U8));
+    let w1 = g.param("w1", Shape::new(&[w1_bytes.len()], DType::U8));
+    let inv_hc = g.add_node(
+        Op::Constant {
+            data: 0.25f32.to_le_bytes().to_vec(),
+        },
+        vec![],
+        Shape::new(&[1], DType::F32),
+    );
+    let two = g.add_node(
+        Op::Constant {
+            data: 2.0f32.to_le_bytes().to_vec(),
+        },
+        vec![],
+        Shape::new(&[1], DType::F32),
+    );
+    let inj_s = g.add_node(
+        Op::Binary(BinaryOp::Mul),
+        vec![inj_raw, inv_hc],
+        Shape::new(&[m, hc], DType::F32),
+    );
+    let inj_sig = g.add_node(
+        Op::Activation(Activation::Sigmoid),
+        vec![inj_s],
+        Shape::new(&[m, hc], DType::F32),
+    );
+    let inj = g.add_node(
+        Op::Binary(BinaryOp::Mul),
+        vec![inj_sig, two],
+        Shape::new(&[m, hc], DType::F32),
+    );
+    let w4 = g.add_node(
+        Op::Reshape {
+            new_shape: vec![1, m as i64, hc as i64, 1],
+        },
+        vec![inj],
+        Shape::new(&[1, m, hc, 1], DType::F32),
+    );
+    let y4 = g.add_node(
+        Op::Reshape {
+            new_shape: vec![1, m as i64, 1, d as i64],
+        },
+        vec![y],
+        Shape::new(&[1, m, 1, d], DType::F32),
+    );
+    let placed = g.add_node(
+        Op::Binary(BinaryOp::Mul),
+        vec![y4, w4],
+        Shape::new(&[1, m, hc, d], DType::F32),
+    );
+    let comb = g.add_node(
+        Op::Binary(BinaryOp::Add),
+        vec![res, placed],
+        Shape::new(&[1, m, hc, d], DType::F32),
+    );
+    let flat = g.add_node(
+        Op::Reshape {
+            new_shape: vec![m as i64, hc as i64, d as i64],
+        },
+        vec![comb],
+        Shape::new(&[m, hc, d], DType::F32),
+    );
+    let normed = g.add_node(
+        Op::RmsNorm {
+            axis: -1,
+            eps: 1e-6,
+        },
+        vec![flat, ones, zeros],
+        Shape::new(&[m, hc, d], DType::F32),
+    );
+    let g2 = g.add_node(
+        Op::Reshape {
+            new_shape: vec![hc as i64, d as i64],
+        },
+        vec![gamma],
+        Shape::new(&[hc, d], DType::F32),
+    );
+    let scaled = g.add_node(
+        Op::Binary(BinaryOp::Mul),
+        vec![normed, g2],
+        Shape::new(&[m, hc, d], DType::F32),
+    );
+    let norm_out = g.add_node(
+        Op::Reshape {
+            new_shape: vec![m as i64, (hc * d) as i64],
+        },
+        vec![scaled],
+        Shape::new(&[m, hc * d], DType::F32),
+    );
+    let out0_raw = g.add_node(
+        Op::DequantMatMul {
+            scheme: QuantScheme::GgufQ8_0,
+        },
+        vec![norm_out, w0],
+        Shape::new(&[m, n0], DType::F32),
+    );
+    let out0_s = g.add_node(
+        Op::Binary(BinaryOp::Mul),
+        vec![out0_raw, inv_hc],
+        Shape::new(&[m, n0], DType::F32),
+    );
+    let out0 = g.add_node(
+        Op::Activation(Activation::Silu),
+        vec![out0_s],
+        Shape::new(&[m, n0], DType::F32),
+    );
+    let out1 = g.add_node(
+        Op::DequantMatMul {
+            scheme: QuantScheme::GgufQ8_0,
+        },
+        vec![norm_out, w1],
+        Shape::new(&[m, n1], DType::F32),
+    );
+    g.set_outputs(vec![comb, norm_out, out0, out1]);
+
+    let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+    c_cpu.set_param("gamma", &gamma_vals);
+    c_cpu.set_param("ones", &ones_vals);
+    c_cpu.set_param("zeros", &zeros_vals);
+    c_cpu.set_param_typed("w0", &w0_bytes, DType::U8);
+    c_cpu.set_param_typed("w1", &w1_bytes, DType::U8);
+    let cpu = c_cpu.run(&[("res", &res_vals), ("y", &y_vals), ("inj_raw", &inj_vals)]);
+
+    let run_met = |split_flag: &str, icb_flag: &str| {
+        let _sp = rlx_ir::env::scoped("RLX_METAL_HC_MIX_M1_SPLIT", split_flag);
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+        let mut c_met = Session::new(Device::Metal).compile(g.clone());
+        c_met.set_param("gamma", &gamma_vals);
+        c_met.set_param("ones", &ones_vals);
+        c_met.set_param("zeros", &zeros_vals);
+        c_met.set_param_typed("w0", &w0_bytes, DType::U8);
+        c_met.set_param_typed("w1", &w1_bytes, DType::U8);
+        c_met.run(&[("res", &res_vals), ("y", &y_vals), ("inj_raw", &inj_vals)])
+    };
+    let fused_ref = run_met("0", "1");
+    for icb_flag in ["0", "1"] {
+        let split_out = run_met("1", icb_flag);
+        for i in 0..cpu.len() {
+            let peak = cpu[i].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let max_cpu = cpu[i]
+                .iter()
+                .zip(&split_out[i])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_fused = fused_ref[i]
+                .iter()
+                .zip(&split_out[i])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!("wave57 split m=1 icb={icb_flag} out[{i}] peak={peak:.4} vs_cpu={max_cpu:.3e} vs_fused={max_fused:.3e}");
+            assert!(
+                max_cpu <= 1e-3 * (1.0 + peak),
+                "split m=1 icb={icb_flag} out[{i}] vs_cpu={max_cpu} > tol"
+            );
+            // The legacy fused m=1 kernel stores normalized activations in `half` TG mem (`xn_sh`),
+            // so `split` (F32 exact, ~1e-6 vs CPU) differs from `fused` by up to `1e-2 * (1 + peak)`.
+            assert!(
+                max_fused <= 1e-2 * (1.0 + peak),
+                "split m=1 icb={icb_flag} out[{i}] vs_fused={max_fused} > tol"
+            );
+        }
+    }
+
+    // 2. Verify ICB command count == 3 (1 ActivationInPlace + 2 cmds for split m=1)
+    let dev = metal_device().expect("Metal device");
+    let arena = dev.device.new_buffer(
+        256 * 1024,
+        rlx_metal::mtl::MTLResourceOptions::StorageModeShared,
+    );
+    let act = Thunk::ActivationInPlace {
+        data: 0,
+        len: 256,
+        act: Activation::Silu,
+        dt: rlx_metal::thunk::HalfFlag::F32,
+    };
+    let hc_mix = Thunk::Qwen4HcCombineRmsNormMix {
+        args: rlx_metal::qwen4_prep::Qwen4HcCombineMixArgs {
+            res_off: 1024,
+            y_off: 10240,
+            inject_off: 12288,
+            gamma_off: 12544,
+            combine_out_off: 20736,
+            norm_out_off: 28928,
+            w0_byte_off: 0,
+            w1_byte_off: 0,
+            out0_off: 37120,
+            out1_off: 37376,
+            n0: 256,
+            n1: 4,
+            hc: 4,
+            d: 2048,
+            inv_hc: 0.25,
+            eps: 1e-6,
+            silu_scale0: 0.25,
+            m: 1,
+        },
+        w0_q: icb_weight_tag_dummy(),
+        w1_q: icb_weight_tag_dummy(),
+    };
+    {
+        let _sp = rlx_ir::env::scoped("RLX_METAL_HC_MIX_M1_SPLIT", "1");
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+        let segs = icb::compile_segments(&[act.clone(), hc_mix.clone()], &arena, Some(&arena), &dev.device);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].segment.command_count, 3);
+    }
+
+    // 3. Verify non-opaque hazard_io for Qwen4HcCollapse, Qwen4HcCombineRmsNormMix (m=1), GatedDeltaNet (seq=1)
+    let col_a = Thunk::Qwen4HcCollapse {
+        x: 0,
+        w_q: icb_weight_tag_dummy(),
+        xn: 4096,
+        out: 40960,
+        m: 1,
+        k: 256,
+        d: 2048,
+        hc: 4,
+        scheme_id: 20,
+    };
+    let gdn_a = Thunk::GatedDeltaNet {
+        q: 131072,
+        k: 135168,
+        v: 139264,
+        g: 143360,
+        beta: 143616,
+        state: 144000,
+        dst: 150000,
+        batch: 1,
+        seq: 1,
+        heads: 1,
+        state_size: 32,
+        f16: false,
+        gate_per_channel: false,
+        carry_state: true,
+        save_checkpoints: false,
+    };
+    let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+    let _sp = rlx_ir::env::scoped("RLX_METAL_HC_MIX_M1_SPLIT", "1");
+    let segs = icb::compile_segments(&[col_a, hc_mix, gdn_a], &arena, Some(&arena), &dev.device);
+    assert_eq!(segs.len(), 1, "expected all 3 ops in 1 ICB segment");
+}

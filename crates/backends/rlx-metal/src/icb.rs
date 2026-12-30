@@ -103,6 +103,7 @@ pub struct IcbKernels {
     pub qwen4_hc_combine_rms_norm_mix_q8_0: ComputePipelineState,
     pub qwen4_hc_combine_rms_norm_m8: ComputePipelineState,
     pub qwen4_hc_mix_q8_0_m8: ComputePipelineState,
+    pub qwen4_hc_mix_q8_0_m1: ComputePipelineState,
     pub qwen4_hc_mix_q8_0_m8_mma_sk: ComputePipelineState,
     pub qwen4_hc_mix_q8_0_m16_mma_sk: ComputePipelineState,
     pub qwen4_hc_mix_q8_0_m8_reduce: ComputePipelineState,
@@ -168,6 +169,7 @@ impl IcbKernels {
             qwen4_hc_combine_rms_norm_mix_q8_0: make("qwen4_hc_combine_rms_norm_mix_q8_0"),
             qwen4_hc_combine_rms_norm_m8: make("qwen4_hc_combine_rms_norm_m8"),
             qwen4_hc_mix_q8_0_m8: make("qwen4_hc_mix_q8_0_m8"),
+            qwen4_hc_mix_q8_0_m1: make("qwen4_hc_mix_q8_0_m1"),
             qwen4_hc_mix_q8_0_m8_mma_sk: make("qwen4_hc_mix_q8_0_m8_mma_sk"),
             qwen4_hc_mix_q8_0_m16_mma_sk: make("qwen4_hc_mix_q8_0_m16_mma_sk"),
             qwen4_hc_mix_q8_0_m8_reduce: make("qwen4_hc_mix_q8_0_m8_reduce"),
@@ -917,13 +919,22 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
             && args.n0 > 0
             && args.n0 + args.n1 <= 512
             && if args.m == 1 {
-                crate::qwen4_prep::Qwen4MetalKernelKind::HcCombineRmsNormMixQ8_0.is_apple8_safe()
+                if crate::backend::encode::ops::hc_mix_m1_split() {
+                    crate::qwen4_prep::Qwen4MetalKernelKind::HcCombineRmsNormM8.is_apple8_safe()
+                        && crate::qwen4_prep::Qwen4MetalKernelKind::HcMixQ8_0M8.is_apple8_safe()
+                } else {
+                    crate::qwen4_prep::Qwen4MetalKernelKind::HcCombineRmsNormMixQ8_0.is_apple8_safe()
+                }
             } else {
                 crate::qwen4_prep::Qwen4MetalKernelKind::HcCombineRmsNormM8.is_apple8_safe()
                     && crate::qwen4_prep::Qwen4MetalKernelKind::HcMixQ8_0M8.is_apple8_safe()
             })
         .then_some(if args.m == 1 {
-            1
+            if crate::backend::encode::ops::hc_mix_m1_split() {
+                2
+            } else {
+                1
+            }
         } else if crate::backend::encode::ops::hc_mix_m8_mma()
             && args.n0 + args.n1 > 0
             && crate::kernels::kernels().q8_split_scratch().is_ok()
@@ -5280,7 +5291,7 @@ fn encode_thunk_into_icb(
                 );
             }
             let total_n = (args.n0 + args.n1) as u64;
-            if args.m <= 1 {
+            if args.m <= 1 && !crate::backend::encode::ops::hc_mix_m1_split() {
                 cmd.set_compute_pipeline_state(&k.qwen4_hc_combine_rms_norm_mix_q8_0);
                 cmd.set_kernel_buffer(0, Some(&**arena), 0);
                 cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
@@ -5289,6 +5300,41 @@ fn encode_thunk_into_icb(
                 cmd.concurrent_dispatch_threadgroups(
                     MTLSize {
                         width: total_n.div_ceil(4),
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 128,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            } else if args.m <= 1 {
+                cmd.set_compute_pipeline_state(&k.qwen4_hc_combine_rms_norm_m8);
+                cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+                cmd.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: args.hc as u64,
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 256,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+                let c1 = icb.indirect_compute_command_at_index((cmd_idx + 1) as u64);
+                c1.set_barrier();
+                c1.set_compute_pipeline_state(&k.qwen4_hc_mix_q8_0_m1);
+                c1.set_kernel_buffer(0, Some(&**arena), 0);
+                c1.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+                c1.set_kernel_buffer(2, Some(&**w0_buf), 0);
+                c1.set_kernel_buffer(3, Some(&**w1_buf), 0);
+                c1.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: total_n,
                         height: 1,
                         depth: 1,
                     },

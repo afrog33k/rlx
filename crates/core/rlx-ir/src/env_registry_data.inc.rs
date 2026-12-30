@@ -7940,6 +7940,15 @@
         layer: EnvLayer::Backend("metal"),
     },
     EnvVarEntry {
+        name: "RLX_METAL_HC_MIX_M1_SPLIT",
+        group: "metal",
+        summary: "Split m=1 Qwen4 HC combine+RMSNorm+mix into rms_norm_m8 + coalesced high-occupancy qwen4_hc_mix_q8_0_m1",
+        kind: EnvKind::BoolOr { default: false },
+        stability: EnvStability::Bisect,
+        aliases: &[],
+        layer: EnvLayer::Backend("metal"),
+    },
+    EnvVarEntry {
         name: "RLX_MOE_SPEC_BUDGET",
         group: "metal",
         summary: "Opt-in MoE-Spec per-layer expert budget B during m>1 verify (0=exact, e.g. 16 or 24)",

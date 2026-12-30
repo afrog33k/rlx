@@ -11928,6 +11928,10 @@ pub(crate) fn hc_mix_m8_mma() -> bool {
     rlx_ir::env::var("RLX_METAL_HC_MIX_MMA").as_deref() != Some("0")
 }
 
+pub(crate) fn hc_mix_m1_split() -> bool {
+    rlx_ir::env::flag("RLX_METAL_HC_MIX_M1_SPLIT")
+}
+
 pub(crate) fn encode_qwen4_hc_combine_rms_norm_mix(
     enc: &crate::mtl::ComputeCommandEncoderRef,
     k: &crate::kernels::Kernels,
@@ -11937,7 +11941,7 @@ pub(crate) fn encode_qwen4_hc_combine_rms_norm_mix(
     args: &crate::qwen4_prep::Qwen4HcCombineMixArgs,
 ) {
     let total_n = (args.n0 + args.n1) as u64;
-    if args.m <= 1 {
+    if args.m <= 1 && !hc_mix_m1_split() {
         enc.set_compute_pipeline_state(&k.qwen4_hc_combine_rms_norm_mix_q8_0);
         enc.set_buffer(0, Some(arena), 0);
         enc.set_bytes(
@@ -11959,6 +11963,50 @@ pub(crate) fn encode_qwen4_hc_combine_rms_norm_mix(
                 depth: 1,
             },
         );
+    } else if args.m <= 1 {
+        enc.set_compute_pipeline_state(&k.qwen4_hc_combine_rms_norm_m8);
+        enc.set_buffer(0, Some(arena), 0);
+        enc.set_bytes(
+            1,
+            std::mem::size_of::<crate::qwen4_prep::Qwen4HcCombineMixArgs>() as u64,
+            args as *const _ as *const _,
+        );
+        enc.dispatch_thread_groups(
+            crate::mtl::MTLSize {
+                width: args.hc as u64,
+                height: 1,
+                depth: 1,
+            },
+            crate::mtl::MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+        if total_n > 0 {
+            enc.memory_barrier_buffers();
+            enc.set_compute_pipeline_state(&k.qwen4_hc_mix_q8_0_m1);
+            enc.set_buffer(0, Some(arena), 0);
+            enc.set_bytes(
+                1,
+                std::mem::size_of::<crate::qwen4_prep::Qwen4HcCombineMixArgs>() as u64,
+                args as *const _ as *const _,
+            );
+            enc.set_buffer(2, Some(wbuf0), 0);
+            enc.set_buffer(3, Some(wbuf1), 0);
+            enc.dispatch_thread_groups(
+                crate::mtl::MTLSize {
+                    width: total_n,
+                    height: 1,
+                    depth: 1,
+                },
+                crate::mtl::MTLSize {
+                    width: 128,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        }
     } else {
         enc.set_compute_pipeline_state(&k.qwen4_hc_combine_rms_norm_m8);
         enc.set_buffer(0, Some(arena), 0);

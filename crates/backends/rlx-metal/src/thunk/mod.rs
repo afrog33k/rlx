@@ -4324,6 +4324,120 @@ pub(crate) fn hazard_io(
             vec![ByteRange::new(*dst, *m as usize * *n as usize * eb)],
         ));
     }
+    if let Thunk::Qwen4HcCollapse {
+        x,
+        w_q,
+        xn,
+        out,
+        m,
+        k,
+        d,
+        hc,
+        ..
+    } = t
+    {
+        let mut reads = vec![
+            ByteRange::new(*x, (*m as usize) * (*k as usize) * 4),
+            ByteRange::new(*xn, (*m as usize) * (*hc as usize) * (*d as usize) * 4),
+        ];
+        if !is_weight_off(*w_q) && !is_shared_input_off(*w_q) {
+            reads.push(ByteRange::new(*w_q, 0));
+        }
+        return Some((
+            reads,
+            vec![ByteRange::new(*out, (*m as usize) * (*d as usize) * 4)],
+        ));
+    }
+    if let Thunk::Qwen4HcCombineRmsNormMix { args, w0_q, w1_q } = t {
+        if args.m > 1 && crate::backend::encode::ops::hc_mix_m8_mma() {
+            // MMA split-K path writes the shared process-wide `q8_split_scratch` buffer.
+            return None;
+        }
+        let m = args.m as usize;
+        let hc = args.hc as usize;
+        let d = args.d as usize;
+        let n0 = args.n0 as usize;
+        let n1 = args.n1 as usize;
+        let mut reads = vec![
+            ByteRange::new(args.res_off as usize * 4, m * hc * d * 4),
+            ByteRange::new(args.y_off as usize * 4, m * d * 4),
+            ByteRange::new(args.inject_off as usize * 4, m * hc * 4),
+            ByteRange::new(args.gamma_off as usize * 4, hc * d * 4),
+        ];
+        if !is_weight_off(*w0_q) && !is_shared_input_off(*w0_q) {
+            reads.push(ByteRange::new(*w0_q, 0));
+        }
+        if n1 > 0 && !is_weight_off(*w1_q) && !is_shared_input_off(*w1_q) {
+            reads.push(ByteRange::new(*w1_q, 0));
+        }
+        let mut writes = vec![
+            ByteRange::new(args.combine_out_off as usize * 4, m * hc * d * 4),
+            ByteRange::new(args.norm_out_off as usize * 4, m * hc * d * 4),
+            ByteRange::new(args.out0_off as usize * 4, m * n0 * 4),
+        ];
+        if n1 > 0 {
+            writes.push(ByteRange::new(args.out1_off as usize * 4, m * n1 * 4));
+        }
+        return Some((reads, writes));
+    }
+    if let Thunk::GatedDeltaNet {
+        q,
+        k,
+        v,
+        g,
+        beta,
+        state,
+        dst,
+        batch,
+        seq,
+        heads,
+        state_size,
+        f16,
+        gate_per_channel,
+        carry_state,
+        save_checkpoints,
+    } = t
+    {
+        if crate::backend::encode::ops::gdn_prefers_chunk32(
+            *batch,
+            *seq,
+            *heads,
+            *state_size,
+            *gate_per_channel,
+            *save_checkpoints,
+        ) {
+            // Chunk32 path writes the shared process-wide `gdn_chunk_scratch` buffer.
+            return None;
+        }
+        let eb = if *f16 { 2usize } else { 4usize };
+        let bsh = (*batch as usize) * (*seq as usize) * (*heads as usize);
+        let bshn = bsh * (*state_size as usize);
+        let g_bytes = if *gate_per_channel {
+            bshn * eb
+        } else {
+            bsh * eb
+        };
+        let st_bytes =
+            (*batch as usize) * (*heads as usize) * (*state_size as usize) * (*state_size as usize) * eb;
+        let dst_elems = if *save_checkpoints {
+            bshn + bshn * (*state_size as usize)
+        } else {
+            bshn
+        };
+        let mut reads = vec![
+            ByteRange::new(*q, bshn * eb),
+            ByteRange::new(*k, bshn * eb),
+            ByteRange::new(*v, bshn * eb),
+            ByteRange::new(*g, g_bytes),
+            ByteRange::new(*beta, bsh * eb),
+        ];
+        let mut writes = vec![ByteRange::new(*dst, dst_elems * eb)];
+        if *carry_state {
+            reads.push(ByteRange::new(*state, st_bytes));
+            writes.push(ByteRange::new(*state, st_bytes));
+        }
+        return Some((reads, writes));
+    }
     if let Thunk::Qwen4GdnLazyFused3 { args } = t {
         let n_state = crate::qwen4_prep::QWEN4_GDN_STATE_SIZE;
         let conv_dim = (2 * args.nk as usize + args.nv as usize) * n_state;
@@ -8489,6 +8603,102 @@ mod fuse_narrow_cluster_tests {
         assert!(
             !set.contains(&1),
             "an independent dispatch must share the wave"
+        );
+    }
+
+    #[test]
+    fn wave57_qwen4_hc_and_gdn_hazard_io() {
+        let w_tag = WEIGHT_BUF_TAG;
+        let col_a = Thunk::Qwen4HcCollapse {
+            x: 0,
+            w_q: w_tag,
+            xn: 4096,
+            out: 40960,
+            m: 1,
+            k: 256,
+            d: 2048,
+            hc: 4,
+            scheme_id: 20,
+        };
+        let col_b = Thunk::Qwen4HcCollapse {
+            x: 65536,
+            w_q: w_tag,
+            xn: 69632,
+            out: 106496,
+            m: 1,
+            k: 256,
+            d: 2048,
+            hc: 4,
+            scheme_id: 20,
+        };
+        let hc_mix_m1 = Thunk::Qwen4HcCombineRmsNormMix {
+            args: crate::qwen4_prep::Qwen4HcCombineMixArgs {
+                res_off: 1024,
+                y_off: 10240,
+                inject_off: 12288,
+                gamma_off: 12544,
+                combine_out_off: 20736,
+                norm_out_off: 28928,
+                w0_byte_off: 0,
+                w1_byte_off: 0,
+                out0_off: 37120,
+                out1_off: 37376,
+                n0: 256,
+                n1: 4,
+                hc: 4,
+                d: 2048,
+                inv_hc: 0.25,
+                eps: 1e-6,
+                silu_scale0: 0.25,
+                m: 1,
+            },
+            w0_q: w_tag,
+            w1_q: w_tag,
+        };
+        let gdn_a = Thunk::GatedDeltaNet {
+            q: 131072,
+            k: 135168,
+            v: 139264,
+            g: 143360,
+            beta: 143616,
+            state: 144000,
+            dst: 150000,
+            batch: 1,
+            seq: 1,
+            heads: 1,
+            state_size: 32,
+            f16: false,
+            gate_per_channel: false,
+            carry_state: true,
+            save_checkpoints: false,
+        };
+        let gdn_b = Thunk::GatedDeltaNet {
+            q: 163840,
+            k: 167936,
+            v: 172032,
+            g: 176128,
+            beta: 176384,
+            state: 177000,
+            dst: 183000,
+            batch: 1,
+            seq: 1,
+            heads: 1,
+            state_size: 32,
+            f16: false,
+            gate_per_channel: false,
+            carry_state: true,
+            save_checkpoints: false,
+        };
+        assert!(hazard_io(&col_a).is_some());
+        assert!(hazard_io(&hc_mix_m1).is_some());
+        assert!(hazard_io(&gdn_a).is_some());
+
+        let disjoint = [col_a, col_b, gdn_a, gdn_b];
+        let bars = concurrent_barrier_set(&disjoint, 0, disjoint.len());
+        assert!(
+            bars.is_empty(),
+            "expected 0 barriers on disjoint Qwen4HcCollapse + GatedDeltaNet thunks, got {:?}",
+            bars
         );
     }
 
