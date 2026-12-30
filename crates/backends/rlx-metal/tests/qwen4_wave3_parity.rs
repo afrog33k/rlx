@@ -9735,6 +9735,85 @@ fn wave52_q5k_af5h_repack_m1_and_m8_parity() {
 }
 
 #[test]
+fn wave52b_hc_combine_rms_norm_mix_q8_bench() {
+    let _guard = lock_env();
+    let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "1");
+    let (hc, d, n0, n1) = (4usize, 2048usize, 4usize, 256usize);
+    let width = hc * d;
+    let n_layers = 79usize; // matches real Qwen4 decode (79 calls/token)
+
+    let res: Vec<f32> = (0..width).map(|i| ((i as f32) * 0.013).sin() * 0.5).collect();
+    let y: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.019).cos() * 0.4).collect();
+    let inj_raw: Vec<f32> = (0..hc).map(|i| -0.6 + (i as f32) * 0.4).collect();
+    let gamma: Vec<f32> = (0..width).map(|i| 0.8 + ((i % 37) as f32) * 0.01).collect();
+    let w0_row: Vec<f32> = (0..n0 * width).map(|i| ((i as f32) * 0.007).sin() * 0.2).collect();
+    let w1_row: Vec<f32> = (0..n1 * width).map(|i| ((i as f32) * 0.011).cos() * 0.2).collect();
+    let w0_packed = rlx_gguf::quantize(&w0_row, rlx_gguf::GgmlType::Q8_0).expect("q8 w0");
+    let w1_packed = rlx_gguf::quantize(&w1_row, rlx_gguf::GgmlType::Q8_0).expect("q8 w1");
+
+    let mut g = Graph::new("wave52b_hc_combine_bench");
+    let res_in = g.input("res", Shape::new(&[1, 1, hc, d], DType::F32));
+    let y_in = g.input("y", Shape::new(&[1, 1, d], DType::F32));
+    let inj_in = g.input("inj", Shape::new(&[1, hc], DType::F32));
+    let gamma_p = g.param("gamma", Shape::new(&[width], DType::F32));
+    let mut outs = Vec::new();
+    let mut cur_res = res_in;
+    for l in 0..n_layers {
+        let w0_p = g.param(format!("w0_{l}"), Shape::new(&[w0_packed.len()], DType::U8));
+        let w1_p = g.param(format!("w1_{l}"), Shape::new(&[w1_packed.len()], DType::U8));
+        let mut attrs = Vec::with_capacity(32);
+        attrs.extend_from_slice(&(n0 as u32).to_le_bytes());
+        attrs.extend_from_slice(&(n1 as u32).to_le_bytes());
+        attrs.extend_from_slice(&(hc as u32).to_le_bytes());
+        attrs.extend_from_slice(&(d as u32).to_le_bytes());
+        attrs.extend_from_slice(&(1.0f32 / hc as f32).to_le_bytes());
+        attrs.extend_from_slice(&1e-6f32.to_le_bytes());
+        attrs.extend_from_slice(&0.0f32.to_le_bytes());
+        attrs.extend_from_slice(&1u32.to_le_bytes()); // m
+        let comb_out = g.add_node(
+            Op::Custom {
+                name: "rlx.metal.qwen4_hc_combine_rms_norm_mix".into(),
+                num_inputs: 6,
+                attrs: attrs.clone(),
+            },
+            vec![cur_res, y_in, inj_in, gamma_p, w0_p, w1_p],
+            Shape::new(&[1, 1, hc, d], DType::F32),
+        );
+        cur_res = comb_out;
+        if l + 1 == n_layers {
+            outs.push(comb_out);
+        }
+    }
+    g.set_outputs(outs);
+    let gamma_bytes: Vec<u8> = gamma.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut s = Session::new(Device::Metal).compile(g);
+    s.set_param_typed("gamma", &gamma_bytes, DType::F32);
+    for l in 0..n_layers {
+        s.set_param_typed(&format!("w0_{l}"), &w0_packed, DType::U8);
+        s.set_param_typed(&format!("w1_{l}"), &w1_packed, DType::U8);
+    }
+    for _ in 0..3 {
+        let _ = s.run(&[("res", res.as_slice()), ("y", y.as_slice()), ("inj", inj_raw.as_slice())]);
+    }
+    let mut ts = Vec::new();
+    for _ in 0..7 {
+        let t0 = std::time::Instant::now();
+        let out = s.run(&[("res", res.as_slice()), ("y", y.as_slice()), ("inj", inj_raw.as_slice())]).remove(0);
+        std::hint::black_box(&out);
+        ts.push(t0.elapsed().as_secs_f64());
+    }
+    ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let med_s = ts[ts.len() / 2];
+    let bytes = ((w0_packed.len() + w1_packed.len()) * n_layers) as f64;
+    eprintln!(
+        "wave52b_hc_combine_bench 79x cold Q8_0 (n0=4,n1=256): total_ms={:.3} us_per_call={:.2} eff_gb_s={:.1}",
+        med_s * 1e3,
+        med_s * 1e6 / n_layers as f64,
+        bytes / med_s / 1e9,
+    );
+}
+
+#[test]
 fn wave38b_q4k_q8a_repack_match_cpu() {
     let f = DType::F32;
     for &(m, k, n) in &[(4usize, 2048usize, 4096usize), (8, 2048, 4096), (4, 512, 260)] {

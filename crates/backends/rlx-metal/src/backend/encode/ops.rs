@@ -6503,6 +6503,13 @@ pub(crate) fn q4k_af4h_enabled() -> bool {
     rlx_ir::env::flag_or("RLX_METAL_Q4K_AF4H", false)
 }
 
+/// `RLX_METAL_Q5K_AF5H=1` (opt-in, default OFF while certifying): GPU-repack dense
+/// `Q5_K` matrices (`k % 256 == 0, n < 16384`) into `AF5H` (6.0 bpw SoA: sequential
+/// `uint4` low nibbles + 1-bit `uint` high-bit mask + `half2(d*sc, -dmin*m)`).
+pub(crate) fn q5k_af5h_enabled() -> bool {
+    rlx_ir::env::flag_or("RLX_METAL_Q5K_AF5H", false)
+}
+
 /// `RLX_METAL_HEAD1B=1` (default ON, opt-out `=0`): fuse large-vocab `GgufQ6K` LM head
 /// (`n >= 65536`, `m <= 8`) + `TopK { k: 1 }` into a 2-bit FWHT shortlist + exact FP32 `Q6_K` rescore.
 pub(crate) fn head1b_enabled() -> bool {
@@ -11937,12 +11944,12 @@ pub(crate) fn encode_qwen4_hc_combine_rms_norm_mix(
         enc.set_buffer(3, Some(wbuf1), 0);
         enc.dispatch_thread_groups(
             crate::mtl::MTLSize {
-                width: total_n.div_ceil(2),
+                width: total_n.div_ceil(4),
                 height: 1,
                 depth: 1,
             },
             crate::mtl::MTLSize {
-                width: 256,
+                width: 128,
                 height: 1,
                 depth: 1,
             },

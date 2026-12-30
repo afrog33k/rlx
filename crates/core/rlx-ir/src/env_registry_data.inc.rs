@@ -7850,6 +7850,15 @@
         layer: EnvLayer::Backend("metal"),
     },
     EnvVarEntry {
+        name: "RLX_METAL_Q5K_AF5H",
+        group: "metal",
+        summary: "GPU-repack dense Q5_K weights into 6.0 bpw AF5H SoA (uint4 low nibbles + uint high-bit mask + half2 scales) for fast m=1 and m=2..8 ICB execution",
+        kind: EnvKind::BoolOr { default: false },
+        stability: EnvStability::Bisect,
+        aliases: &[],
+        layer: EnvLayer::Backend("metal"),
+    },
+    EnvVarEntry {
         name: "RLX_METAL_Q5K_Q8A",
         group: "metal",
         summary: "GPU-repack dense Q5_K/Q4_K weights into 9.0 bpw Q8A for m=2..8 ICB MMA",

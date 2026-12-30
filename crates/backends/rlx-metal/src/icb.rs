@@ -257,6 +257,7 @@ pub struct IcbSegment {
     pub q5k_q8a_repacks: Vec<Q8ColRepack>,
     pub q4k_q8a_repacks: Vec<Q8ColRepack>,
     pub q4k_af4h_repacks: Vec<Q4kAf4hRepack>,
+    pub q5k_af5h_repacks: Vec<Q5kAf5hRepack>,
     pub head1b_builds: Vec<Q8ColRepack>,
     pub f32w_f16_repacks: Vec<F32wF16Repack>,
     /// True until [`Self::flush_down_transposes`] has run for the weights now
@@ -287,6 +288,17 @@ pub struct Q4kAf4hRepack {
     pub dst: std::sync::Arc<Buffer>,
     pub dst_off: u64,
     pub plane1_off: u64,
+    pub k_dim: u32,
+    pub n_dim: u32,
+}
+
+pub struct Q5kAf5hRepack {
+    pub src_off: usize,
+    pub src_is_weight: bool,
+    pub dst: std::sync::Arc<Buffer>,
+    pub dst_off: u64,
+    pub plane1_off: u64,
+    pub plane2_off: u64,
     pub k_dim: u32,
     pub n_dim: u32,
 }
@@ -407,6 +419,7 @@ impl IcbSegment {
                 && self.q5k_q8a_repacks.is_empty()
                 && self.q4k_q8a_repacks.is_empty()
                 && self.q4k_af4h_repacks.is_empty()
+                && self.q5k_af5h_repacks.is_empty()
                 && self.head1b_builds.is_empty()
                 && self.f32w_f16_repacks.is_empty())
         {
@@ -444,6 +457,13 @@ impl IcbSegment {
                 }
             }
             for r in &self.q4k_af4h_repacks {
+                let d: &crate::mtl::BufferRef = &r.dst;
+                let dp = d as *const crate::mtl::BufferRef;
+                if !seen_ptrs.contains(&dp) {
+                    seen_ptrs.push(dp);
+                }
+            }
+            for r in &self.q5k_af5h_repacks {
                 let d: &crate::mtl::BufferRef = &r.dst;
                 let dp = d as *const crate::mtl::BufferRef;
                 if !seen_ptrs.contains(&dp) {
@@ -502,6 +522,16 @@ impl IcbSegment {
                     arena,
                     weight_buffer,
                     &self.q4k_af4h_repacks,
+                );
+            }
+            if !self.q5k_af5h_repacks.is_empty() {
+                let kk = crate::kernels::kernels();
+                encode_q5k_af5h_repacks(
+                    &kk.q5k_repack_af5h,
+                    enc,
+                    arena,
+                    weight_buffer,
+                    &self.q5k_af5h_repacks,
                 );
             }
             if !self.head1b_builds.is_empty() {
@@ -1019,6 +1049,19 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                     } else {
                         Some(1)
                     }
+                }
+                QuantScheme::GgufQ5K
+                    if k.is_multiple_of(256)
+                        && *n < 16384
+                        && crate::backend::encode::ops::q5k_af5h_enabled()
+                        && (*m == 1 || (2..=8).contains(m))
+                        && !rlx_ir::env::flag(if *m == 1 {
+                            "RLX_METAL_Q5K_FUSED_DISABLE"
+                        } else {
+                            "RLX_METAL_Q5K_GEMM_DISABLE"
+                        }) =>
+                {
+                    Some(1)
                 }
                 QuantScheme::GgufQ5K
                     if k.is_multiple_of(256)
@@ -2081,6 +2124,10 @@ fn encode_icb_commands(
         std::sync::Arc<Buffer>,
         std::collections::HashMap<(usize, u32, u32), (u64, u64)>,
     )>,
+    q5k_af5h_slab: Option<&(
+        std::sync::Arc<Buffer>,
+        std::collections::HashMap<(usize, u32, u32), (u64, u64, u64)>,
+    )>,
     head1b_slab: Option<&(
         std::sync::Arc<Buffer>,
         std::collections::HashMap<(usize, u32, u32), u64>,
@@ -2217,6 +2264,7 @@ fn encode_icb_commands(
             q8_col_slab,
             q5k_q8a_slab,
             q4k_af4h_slab,
+            q5k_af5h_slab,
             head1b_slab,
             f32w_f16_slab,
             t,
@@ -2244,7 +2292,22 @@ fn encode_icb_commands(
                 && *n < 16384
                 && q4k_af4h_slab.is_some()
         );
-        let uses_scr = if q4k_af4h_hit {
+        let q5k_af5h_hit = matches!(
+            t,
+            Thunk::DequantMatMulGguf {
+                m,
+                k,
+                n,
+                scheme: rlx_ir::quant::QuantScheme::GgufQ5K,
+                x_f16: false,
+                dst_f16: false,
+                ..
+            } if (*m == 1 || (2..=8).contains(m))
+                && k.is_multiple_of(256)
+                && *n < 16384
+                && q5k_af5h_slab.is_some()
+        );
+        let uses_scr = if q4k_af4h_hit || q5k_af5h_hit {
             false
         } else {
             match t {
@@ -2477,6 +2540,14 @@ fn build_segment_with_alt(
         }
         None => (None, Vec::new()),
     };
+    let q5k_af5h_built = build_icb_q5k_af5h_slab(icb_thunks, has_weight, dev);
+    let (q5k_af5h_slab, q5k_af5h_repacks) = match q5k_af5h_built {
+        Some((slab, slots, repacks)) => {
+            owned.borrow_mut().push(std::sync::Arc::clone(&slab));
+            (Some((slab, slots)), repacks)
+        }
+        None => (None, Vec::new()),
+    };
     let head1b_built = build_icb_head1b_slab(icb_thunks, has_weight, dev);
     let (head1b_slab, head1b_builds) = match head1b_built {
         Some((slab, slots, builds)) => {
@@ -2507,6 +2578,7 @@ fn build_segment_with_alt(
         q8_col_slab.as_ref(),
         q5k_q8a_slab.as_ref(),
         q4k_af4h_slab.as_ref(),
+        q5k_af5h_slab.as_ref(),
         head1b_slab.as_ref(),
         f32w_f16_slab.as_ref(),
         &extra,
@@ -2559,6 +2631,7 @@ fn build_segment_with_alt(
                 q8_col_slab.as_ref(),
                 q5k_q8a_slab.as_ref(),
                 q4k_af4h_slab.as_ref(),
+                q5k_af5h_slab.as_ref(),
                 head1b_slab.as_ref(),
                 f32w_f16_slab.as_ref(),
                 &extra,
@@ -2618,6 +2691,7 @@ fn build_segment_with_alt(
         q5k_q8a_repacks,
         q4k_q8a_repacks,
         q4k_af4h_repacks,
+        q5k_af5h_repacks,
         head1b_builds,
         f32w_f16_repacks,
         down_t_dirty: std::cell::Cell::new(true),
@@ -3167,6 +3241,131 @@ fn encode_q4k_af4h_repacks(
         enc.set_bytes(4, 8, &plane1_off as *const u64 as *const _);
         enc.set_bytes(5, 4, &nb as *const u32 as *const _);
         enc.set_bytes(6, 4, &j.n_dim as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize {
+                width: j.n_dim as u64,
+                height: nb as u64,
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+}
+
+fn build_icb_q5k_af5h_slab(
+    thunks: &[(&Thunk, usize)],
+    has_weight: bool,
+    dev: &crate::mtl::Device,
+) -> Option<(
+    std::sync::Arc<Buffer>,
+    std::collections::HashMap<(usize, u32, u32), (u64, u64, u64)>,
+    Vec<Q5kAf5hRepack>,
+)> {
+    if crate::runtime_config().dequant_gpu_disable
+        || !crate::backend::encode::ops::q5k_af5h_enabled()
+    {
+        return None;
+    }
+    let m1_disabled = rlx_ir::env::flag("RLX_METAL_Q5K_FUSED_DISABLE");
+    let mm_disabled = rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE");
+    let mut specs: std::collections::HashMap<(usize, u32, u32), (u64, u64, u64)> =
+        std::collections::HashMap::new();
+    let mut total: u64 = 0;
+    for &(t, _) in thunks {
+        let Thunk::DequantMatMulGguf {
+            w_q,
+            m,
+            k,
+            n,
+            scheme,
+            x_f16,
+            dst_f16,
+            ..
+        } = t
+        else {
+            continue;
+        };
+        if !matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ5K)
+            || *x_f16
+            || *dst_f16
+            || !k.is_multiple_of(256)
+            || *n == 0
+            || *n >= 16384
+            || (!has_weight && crate::thunk::is_weight_off(*w_q))
+        {
+            continue;
+        }
+        let m_ok = (*m == 1 && !m1_disabled) || ((2..=8).contains(m) && !mm_disabled);
+        if !m_ok {
+            continue;
+        }
+        let key = (*w_q, *k, *n);
+        if specs.contains_key(&key) {
+            continue;
+        }
+        let nblocks32 = (*k as u64) / 32;
+        let plane0_bytes = (*n as u64) * (*k as u64 / 2);
+        let plane1_off = (plane0_bytes + 255) & !255;
+        let plane1_bytes = (*n as u64) * nblocks32 * 4;
+        let plane2_off = (plane1_off + plane1_bytes + 255) & !255;
+        let plane2_bytes = (*n as u64) * nblocks32 * 4;
+        let slot_bytes = (plane2_off + plane2_bytes + 255) & !255;
+        specs.insert(key, (total, plane1_off, plane2_off));
+        total += slot_bytes;
+    }
+    if specs.is_empty() || total == 0 {
+        return None;
+    }
+    let buf = std::sync::Arc::new(dev.new_buffer(total, MTLResourceOptions::StorageModePrivate));
+    let mut slots = std::collections::HashMap::with_capacity(specs.len());
+    let mut repacks = Vec::with_capacity(specs.len());
+    for (&(w_q, k_dim, n_dim), &(dst_off, plane1_off, plane2_off)) in &specs {
+        slots.insert((w_q, k_dim, n_dim), (dst_off, plane1_off, plane2_off));
+        repacks.push(Q5kAf5hRepack {
+            src_off: crate::thunk::raw_off(w_q),
+            src_is_weight: crate::thunk::is_weight_off(w_q),
+            dst: std::sync::Arc::clone(&buf),
+            dst_off,
+            plane1_off,
+            plane2_off,
+            k_dim,
+            n_dim,
+        });
+    }
+    Some((buf, slots, repacks))
+}
+
+fn encode_q5k_af5h_repacks(
+    pipe: &crate::kernels::LazyPipeline,
+    enc: &crate::mtl::ComputeCommandEncoderRef,
+    arena: &Buffer,
+    weight_buffer: Option<&Buffer>,
+    jobs: &[Q5kAf5hRepack],
+) {
+    enc.set_compute_pipeline_state(pipe);
+    for j in jobs {
+        let src_buf: &Buffer = if j.src_is_weight {
+            weight_buffer.expect("q5k_af5h_repack weight_buffer")
+        } else {
+            arena
+        };
+        let src_off = j.src_off as u64;
+        let dst_off = j.dst_off;
+        let plane1_off = j.plane1_off;
+        let plane2_off = j.plane2_off;
+        let nb = j.k_dim / 256;
+        enc.set_buffer(0, Some(src_buf), 0);
+        enc.set_buffer(1, Some(&*j.dst), 0);
+        enc.set_bytes(2, 8, &src_off as *const u64 as *const _);
+        enc.set_bytes(3, 8, &dst_off as *const u64 as *const _);
+        enc.set_bytes(4, 8, &plane1_off as *const u64 as *const _);
+        enc.set_bytes(5, 8, &plane2_off as *const u64 as *const _);
+        enc.set_bytes(6, 4, &nb as *const u32 as *const _);
+        enc.set_bytes(7, 4, &j.n_dim as *const u32 as *const _);
         enc.dispatch_thread_groups(
             MTLSize {
                 width: j.n_dim as u64,
@@ -4005,6 +4204,10 @@ fn encode_thunk_into_icb(
     q4k_af4h_slab: Option<&(
         std::sync::Arc<Buffer>,
         std::collections::HashMap<(usize, u32, u32), (u64, u64)>,
+    )>,
+    q5k_af5h_slab: Option<&(
+        std::sync::Arc<Buffer>,
+        std::collections::HashMap<(usize, u32, u32), (u64, u64, u64)>,
     )>,
     head1b_slab: Option<&(
         std::sync::Arc<Buffer>,
@@ -4948,12 +5151,12 @@ fn encode_thunk_into_icb(
                 cmd.set_kernel_buffer(3, Some(&**w1_buf), 0);
                 cmd.concurrent_dispatch_threadgroups(
                     MTLSize {
-                        width: total_n.div_ceil(2),
+                        width: total_n.div_ceil(4),
                         height: 1,
                         depth: 1,
                     },
                     MTLSize {
-                        width: 256,
+                        width: 128,
                         height: 1,
                         depth: 1,
                     },
@@ -5330,6 +5533,47 @@ fn encode_thunk_into_icb(
                     cmd.set_kernel_buffer(6, Some(&**constants_buf), cb_at(24));
                     cmd.set_kernel_buffer(7, Some(&**constants_buf), cb_at(28));
                     cmd.set_kernel_buffer(8, Some(&**slab_buf), 0);
+                    cmd.concurrent_dispatch_threadgroups(
+                        MTLSize {
+                            width: (*n as u64).div_ceil(8),
+                            height: 1,
+                            depth: 1,
+                        },
+                        MTLSize {
+                            width: 128,
+                            height: 1,
+                            depth: 1,
+                        },
+                    );
+                    let slab_static: &'static Buffer =
+                        unsafe { &*((&**slab_buf) as *const Buffer) };
+                    resources.borrow_mut().push(slab_static);
+                    return;
+                }
+                let q5k_af5h_mm_ok = matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ5K)
+                    && (2..=8).contains(m)
+                    && *n < 16384
+                    && kdim.is_multiple_of(256)
+                    && !rlx_ir::env::flag("RLX_METAL_Q5K_GEMM_DISABLE")
+                    && crate::backend::encode::ops::q5k_af5h_enabled();
+                if q5k_af5h_mm_ok
+                    && let Some((slab_buf, slots)) = q5k_af5h_slab
+                    && let Some(&(slot_off, plane1_off, plane2_off)) = slots.get(&(*w_q, *kdim, *n))
+                {
+                    write_u64_at(8, slot_off);
+                    write_u64_at(40, plane1_off);
+                    write_u64_at(48, plane2_off);
+                    cmd.set_compute_pipeline_state(kk.q5k_af5h_mm_f16_m8_k4.icb());
+                    cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                    cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_at(0));
+                    cmd.set_kernel_buffer(2, Some(&**constants_buf), cb_at(8));
+                    cmd.set_kernel_buffer(3, Some(&**constants_buf), cb_at(16));
+                    cmd.set_kernel_buffer(4, Some(&**constants_buf), cb_at(40));
+                    cmd.set_kernel_buffer(5, Some(&**constants_buf), cb_at(48));
+                    cmd.set_kernel_buffer(6, Some(&**constants_buf), cb_at(32));
+                    cmd.set_kernel_buffer(7, Some(&**constants_buf), cb_at(24));
+                    cmd.set_kernel_buffer(8, Some(&**constants_buf), cb_at(28));
+                    cmd.set_kernel_buffer(9, Some(&**slab_buf), 0);
                     cmd.concurrent_dispatch_threadgroups(
                         MTLSize {
                             width: (*n as u64).div_ceil(8),
@@ -6069,6 +6313,43 @@ fn encode_thunk_into_icb(
                 cmd.set_kernel_buffer(5, Some(&**constants_buf), cb_at(24));
                 cmd.set_kernel_buffer(6, Some(&**constants_buf), cb_at(28));
                 cmd.set_kernel_buffer(7, Some(&**slab_buf), 0);
+                cmd.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: (*n as u64).div_ceil(8),
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 128,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+                let slab_static: &'static Buffer = unsafe { &*((&**slab_buf) as *const Buffer) };
+                resources.borrow_mut().push(slab_static);
+                return;
+            }
+            if matches!(scheme, rlx_ir::quant::QuantScheme::GgufQ5K)
+                && *n < 16384
+                && kdim.is_multiple_of(256)
+                && !rlx_ir::env::flag("RLX_METAL_Q5K_FUSED_DISABLE")
+                && crate::backend::encode::ops::q5k_af5h_enabled()
+                && let Some((slab_buf, slots)) = q5k_af5h_slab
+                && let Some(&(slot_off, plane1_off, plane2_off)) = slots.get(&(*w_q, *kdim, *n))
+            {
+                write_u64_at(8, slot_off);
+                write_u64_at(40, plane1_off);
+                write_u64_at(48, plane2_off);
+                cmd.set_compute_pipeline_state(kk.q5k_af5h_mv_m1.icb());
+                cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_at(0));
+                cmd.set_kernel_buffer(2, Some(&**constants_buf), cb_at(8));
+                cmd.set_kernel_buffer(3, Some(&**constants_buf), cb_at(16));
+                cmd.set_kernel_buffer(4, Some(&**constants_buf), cb_at(40));
+                cmd.set_kernel_buffer(5, Some(&**constants_buf), cb_at(48));
+                cmd.set_kernel_buffer(6, Some(&**constants_buf), cb_at(24));
+                cmd.set_kernel_buffer(7, Some(&**constants_buf), cb_at(28));
+                cmd.set_kernel_buffer(8, Some(&**slab_buf), 0);
                 cmd.concurrent_dispatch_threadgroups(
                     MTLSize {
                         width: (*n as u64).div_ceil(8),

@@ -1233,124 +1233,104 @@ kernel void qwen4_hc_collapse_q6_k(
 }
 
 // Fused HC combine + grouped RMSNorm + Q8_0 multi-projection (m == 1, hc == 4, d == 2048).
-// Threadgroup memory: 8192 * 2 = 16,384 bytes == 16 KB (2 TGs/core on Apple8).
-// Grid: (ceil((n0 + n1) / 2), 1, 1), threads: (256, 1, 1).
+// Wave 52B: 128 threads (4 simdgroups) / 4 cols per TG -> 65 TGs for n=260 (2x fewer
+// redundant 8192-elem HC combine + RMSNorms vs 130 TGs), 1 threadgroup_barrier total
+// (vs 6), 0 epilogue barriers, float4 coalesced Phase 1, 1 d_scale load per 32-weight block.
+// Threadgroup memory: 8192 * 2 = 16,384 bytes == 16 KB (Apple8 safe).
+// Grid: (ceil((n0 + n1) / 4), 1, 1), threads: (128, 1, 1).
 kernel void qwen4_hc_combine_rms_norm_mix_q8_0(
     device float* arena                    [[buffer(0)]],
     constant Qwen4HcCombineMixArgs& args   [[buffer(1)]],
     device const uchar* wbuf0              [[buffer(2)]],
     device const uchar* wbuf1              [[buffer(3)]],
     uint3 tgpig                            [[threadgroup_position_in_grid]],
-    uint3 tpitg                            [[thread_position_in_threadgroup]],
     uint3 tpg                              [[threadgroups_per_grid]],
     ushort sgid                            [[simdgroup_index_in_threadgroup]],
     ushort lane                            [[thread_index_in_simdgroup]]
 ) {
     threadgroup float4 xn_raw[1024];
     threadgroup half* xn_sh = (threadgroup half*)xn_raw;
-    threadgroup float* red = (threadgroup float*)xn_raw;
-    const uint tid = tpitg.x;
-    const uint h = uint(sgid) >> 1u;
-    const uint sub_w = uint(sgid) & 1u;
-    const uint st = (sub_w << 5u) | uint(lane);
+    const uint h = uint(sgid); // 0..3: one full simdgroup per HC stream
     const float n_inv = 1.0f / 2048.0f;
     const bool write_out = ((h % tpg.x) == tgpig.x);
     const uint row_base = h * 2048u;
     const float w_inj = 2.0f * (1.0f / (1.0f + exp(-(arena[args.inject_off + h] * args.inv_hc))));
 
-    float xr[32];
+    // Phase 1: stream-local HC combine + RMSNorm inside each simdgroup (ZERO TG barriers).
+    float4 xr[16];
     float local_sum = 0.0f;
     #pragma unroll
-    for (uint k = 0u; k < 32u; ++k) {
-        const uint idx = st + k * 64u;
-        const float c = arena[args.res_off + row_base + idx] + arena[args.y_off + idx] * w_inj;
-        xr[k] = c;
-        local_sum += c;
+    for (uint k = 0u; k < 16u; ++k) {
+        const uint idx = uint(lane) * 4u + k * 128u;
+        const float4 r4 = *(device const float4*)(arena + args.res_off + row_base + idx);
+        const float4 y4 = *(device const float4*)(arena + args.y_off + idx);
+        const float4 c4 = fma(y4, w_inj, r4);
+        xr[k] = c4;
+        local_sum += (c4.x + c4.y) + (c4.z + c4.w);
         if (write_out) {
-            arena[args.combine_out_off + row_base + idx] = c;
+            *(device float4*)(arena + args.combine_out_off + row_base + idx) = c4;
         }
     }
-
-    local_sum = simd_sum(local_sum);
-    if (lane == 0u) {
-        red[h * 2u + sub_w] = local_sum;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float mean = (red[h * 2u] + red[h * 2u + 1u]) * n_inv;
+    const float mean = simd_sum(local_sum) * n_inv;
 
     float local_sq = 0.0f;
     #pragma unroll
-    for (uint k = 0u; k < 32u; ++k) {
-        const float diff = xr[k] - mean;
-        local_sq += diff * diff;
+    for (uint k = 0u; k < 16u; ++k) {
+        const float4 diff = xr[k] - mean;
+        local_sq += dot(diff, diff);
     }
-    local_sq = simd_sum(local_sq);
-    if (lane == 0u) {
-        red[8u + h * 2u + sub_w] = local_sq;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float dev = red[8u + h * 2u] + red[8u + h * 2u + 1u];
-    const float inv_rms = rsqrt(dev * n_inv + mean * mean + args.eps);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = rsqrt(simd_sum(local_sq) * n_inv + mean * mean + args.eps);
 
     #pragma unroll
-    for (uint k = 0u; k < 32u; ++k) {
-        const uint idx = st + k * 64u;
-        const float xn = xr[k] * inv_rms * arena[args.gamma_off + row_base + idx];
-        xn_sh[row_base + idx] = half(xn);
+    for (uint k = 0u; k < 16u; ++k) {
+        const uint idx = uint(lane) * 4u + k * 128u;
+        const float4 g4 = *(device const float4*)(arena + args.gamma_off + row_base + idx);
+        const float4 xn4 = (xr[k] * inv_rms) * g4;
+        *(threadgroup half4*)(xn_sh + row_base + idx) = half4(xn4);
         if (write_out) {
-            arena[args.norm_out_off + row_base + idx] = xn;
+            *(device float4*)(arena + args.norm_out_off + row_base + idx) = xn4;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint col_group = tid >> 7u;
-    const uint sub_tid = tid & 127u;
-    const uint j = tgpig.x * 2u + col_group;
+    // Phase 2: 1 full simdgroup per output column (ZERO epilogue barriers).
+    const uint j = tgpig.x * 4u + uint(sgid);
     const uint total_n = args.n0 + args.n1;
-    float acc = 0.0f;
+    if (j >= total_n) return;
+
+    device const uchar* wb = wbuf0;
+    ulong w_byte_off = args.w0_byte_off;
     ulong out_off = args.out0_off;
     uint col = j;
-
-    if (j < total_n) {
-        device const uchar* wb = wbuf0;
-        ulong w_byte_off = args.w0_byte_off;
-        if (j >= args.n0) {
-            wb = wbuf1;
-            w_byte_off = args.w1_byte_off;
-            out_off = args.out1_off;
-            col = j - args.n0;
+    if (j >= args.n0) {
+        wb = wbuf1;
+        w_byte_off = args.w1_byte_off;
+        out_off = args.out1_off;
+        col = j - args.n0;
+    }
+    device const uchar* w_base = wb + w_byte_off;
+    const ulong w_row_base = ulong(col) * 8704ul; // 256 Q8_0 blocks * 34 B
+    float acc = 0.0f;
+    for (uint step = 0u; step < 8u; ++step) {
+        const uint blk = step * 32u + uint(lane);
+        device const uchar* bp = w_base + w_row_base + ulong(blk) * 34ul;
+        const float d_scale = q4m_read_f16(bp, 0u);
+        threadgroup const half4* xp = (threadgroup const half4*)(xn_sh + blk * 32u);
+        float blk_sum = 0.0f;
+        #pragma unroll
+        for (uint p = 0u; p < 4u; ++p) {
+            const packed_char4 q0 = *(device const packed_char4*)(bp + 2u + p * 8u);
+            const packed_char4 q1 = *(device const packed_char4*)(bp + 6u + p * 8u);
+            const float4 x0 = float4(xp[p * 2u]);
+            const float4 x1 = float4(xp[p * 2u + 1u]);
+            blk_sum += dot(x0, float4(float(q0.x), float(q0.y), float(q0.z), float(q0.w)))
+                     + dot(x1, float4(float(q1.x), float(q1.y), float(q1.z), float(q1.w)));
         }
-        device const uchar* w_base = wb + w_byte_off;
-        const ulong w_row_base = ulong(col) * 8704ul; // 256 Q8_0 blocks * 34 B
-        for (uint step = 0u; step < 8u; ++step) {
-            const uint e0 = step * 1024u + sub_tid * 8u;
-            const uint blk = e0 >> 5u;
-            device const uchar* bp = w_base + w_row_base + ulong(blk) * 34ul;
-            const float d_scale = q4m_read_f16(bp, 0u);
-            const ushort4 q4 = *(device const ushort4*)(bp + 2u + (e0 & 31u));
-            const char2 c0 = as_type<char2>(q4.x);
-            const char2 c1 = as_type<char2>(q4.y);
-            const char2 c2 = as_type<char2>(q4.z);
-            const char2 c3 = as_type<char2>(q4.w);
-            const float4 x0 = float4(*(threadgroup const half4*)(xn_sh + e0));
-            const float4 x1 = float4(*(threadgroup const half4*)(xn_sh + e0 + 4u));
-            const float blk_sum = dot(x0, float4(float(c0.x), float(c0.y), float(c1.x), float(c1.y)))
-                                + dot(x1, float4(float(c2.x), float(c2.y), float(c3.x), float(c3.y)));
-            acc = fma(d_scale, blk_sum, acc);
-        }
+        acc = fma(d_scale, blk_sum, acc);
     }
 
-    acc = simd_sum(acc);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if ((sub_tid & 31u) == 0u) {
-        red[col_group * 4u + (sub_tid >> 5u)] = acc;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sub_tid == 0u && j < total_n) {
-        float total = red[col_group * 4u] + red[col_group * 4u + 1u]
-                    + red[col_group * 4u + 2u] + red[col_group * 4u + 3u];
+    float total = simd_sum(acc);
+    if (lane == 0u) {
         if (j < args.n0 && args.silu_scale0 != 0.0f) {
             const float v = total * args.silu_scale0;
             total = v / (1.0f + exp(-v));
