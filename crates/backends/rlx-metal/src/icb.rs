@@ -119,6 +119,8 @@ pub struct IcbKernels {
     pub sdpa_verify_m8_partial_d256: ComputePipelineState,
     pub sdpa_verify_m8_partial_d256_h4: ComputePipelineState,
     pub sdpa_verify_m8_combine_d256: ComputePipelineState,
+    pub sdpa_decode_m1_partial_hd_256: ComputePipelineState,
+    pub sdpa_decode_m1_combine_256: ComputePipelineState,
 }
 
 unsafe impl Send for IcbKernels {}
@@ -186,6 +188,8 @@ impl IcbKernels {
             sdpa_verify_m8_partial_d256: make("sdpa_verify_m8_partial_d256"),
             sdpa_verify_m8_partial_d256_h4: make("sdpa_verify_m8_partial_d256_h4"),
             sdpa_verify_m8_combine_d256: make("sdpa_verify_m8_combine_d256"),
+            sdpa_decode_m1_partial_hd_256: make("sdpa_decode_m1_partial_hd_256"),
+            sdpa_decode_m1_combine_256: make("sdpa_decode_m1_combine_256"),
         }
     }
 }
@@ -1681,7 +1685,7 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
             dt,
             kv_f16,
             ..
-        } => (crate::backend::encode::ops::sdpa_verify_m8_d256_ok(
+        } => ((crate::backend::encode::ops::sdpa_verify_m8_d256_ok(
             *dt,
             *kv_f16,
             *batch,
@@ -1697,7 +1701,23 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
             *v,
             *mask,
             *out,
-        ) && crate::kernels::kernels().sdpa_verify_scratch().is_ok())
+        ) || crate::backend::encode::ops::sdpa_flash_decode_d256_icb_ok(
+            *dt,
+            *kv_f16,
+            *batch,
+            *seq,
+            *kv_seq,
+            *heads,
+            *kv_heads,
+            *head_dim,
+            *v_head_dim,
+            *mask_kind,
+            *q,
+            *k,
+            *v,
+            *mask,
+            *out,
+        )) && crate::kernels::kernels().sdpa_verify_scratch().is_ok())
         .then_some(2),
         _ => None,
     }
@@ -10187,85 +10207,204 @@ fn encode_thunk_into_icb(
             heads,
             kv_heads,
             head_dim,
+            v_head_dim,
             mask_kind,
             window,
+            dt,
             kv_f16,
             bhsd,
             score_scale,
             attn_logit_softcap,
-            ..
         } => {
             let kk = crate::kernels::kernels();
             let scr = kk
                 .sdpa_verify_scratch()
                 .expect("sdpa_verify_scratch required by icb_cmd_count");
-            let (args, heads_per_tg) = crate::backend::encode::ops::build_sdpa_verify_m8_args(
+            if crate::backend::encode::ops::sdpa_verify_m8_d256_ok(
+                *dt,
+                *kv_f16,
+                *batch,
+                *seq,
+                *kv_seq,
+                *heads,
+                *kv_heads,
+                *head_dim,
+                *v_head_dim,
+                *mask_kind,
                 *q,
                 *kk_off,
                 *v,
                 *mask,
                 *out,
-                *batch,
-                *seq,
-                *heads,
-                *kv_heads,
-                *head_dim,
-                *seq,
-                *mask_kind,
-                *window,
-                *kv_seq,
-                *kv_seq,
-                *bhsd,
-                *score_scale,
-                *attn_logit_softcap,
-                *kv_f16,
-            );
-            unsafe {
-                let p = constants_buf.contents() as *mut u8;
-                std::ptr::write(
-                    p.add(cb_off) as *mut crate::backend::encode::ops::SdpaVerifyM8Args,
-                    args,
+            ) {
+                let (args, heads_per_tg) = crate::backend::encode::ops::build_sdpa_verify_m8_args(
+                    *q,
+                    *kk_off,
+                    *v,
+                    *mask,
+                    *out,
+                    *batch,
+                    *seq,
+                    *heads,
+                    *kv_heads,
+                    *head_dim,
+                    *seq,
+                    *mask_kind,
+                    *window,
+                    *kv_seq,
+                    *kv_seq,
+                    *bhsd,
+                    *score_scale,
+                    *attn_logit_softcap,
+                    *kv_f16,
+                );
+                unsafe {
+                    let p = constants_buf.contents() as *mut u8;
+                    std::ptr::write(
+                        p.add(cb_off) as *mut crate::backend::encode::ops::SdpaVerifyM8Args,
+                        args,
+                    );
+                }
+                let (partial_pipe, partial_threads) = if heads_per_tg == 4 {
+                    (&k.sdpa_verify_m8_partial_d256_h4, 256u64)
+                } else {
+                    (&k.sdpa_verify_m8_partial_d256, 128u64)
+                };
+                cmd.set_compute_pipeline_state(partial_pipe);
+                cmd.set_kernel_buffer(0, Some(&**arena), 0);
+                cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+                cmd.set_kernel_buffer(2, Some(scr), 0);
+                cmd.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: args.n_part as u64,
+                        height: (*heads / heads_per_tg) as u64,
+                        depth: (*batch * (*seq).div_ceil(8)) as u64,
+                    },
+                    MTLSize {
+                        width: partial_threads,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+                let c1 = icb.indirect_compute_command_at_index((cmd_idx + 1) as u64);
+                c1.set_barrier();
+                c1.set_compute_pipeline_state(&k.sdpa_verify_m8_combine_d256);
+                c1.set_kernel_buffer(0, Some(&**arena), 0);
+                c1.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
+                c1.set_kernel_buffer(2, Some(scr), 0);
+                c1.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: (*batch as u64) * (*heads as u64) * (*seq as u64),
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 256,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            } else {
+                let nkv = if *kv_heads == 0 || !heads.is_multiple_of(*kv_heads) {
+                    *heads
+                } else {
+                    *kv_heads
+                };
+                let vhd = if *v_head_dim == 0 {
+                    *head_dim
+                } else {
+                    *v_head_dim
+                };
+                let n_part = crate::backend::encode::ops::sdpa_flash_partitions_tuned(
+                    *batch, *heads, *kv_seq, 128, 32, 1,
+                );
+                let kv_v_pack: u64 = (nkv as u64) | ((vhd as u64) << 32);
+                let offs_pack: [u64; 6] = [
+                    *q as u64,
+                    *kk_off as u64,
+                    *v as u64,
+                    *mask as u64,
+                    *out as u64,
+                    kv_v_pack,
+                ];
+                let scalars_u32: [u32; 9] = [
+                    *batch,
+                    *heads,
+                    *head_dim,
+                    *seq,
+                    *mask_kind,
+                    *kv_seq,
+                    *kv_seq,
+                    *bhsd,
+                    *window,
+                ];
+                unsafe {
+                    let p = constants_buf.contents() as *mut u8;
+                    std::ptr::copy_nonoverlapping(
+                        offs_pack.as_ptr() as *const u8,
+                        p.add(cb_off),
+                        48,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        scalars_u32.as_ptr() as *const u8,
+                        p.add(cb_off + 48),
+                        36,
+                    );
+                    std::ptr::write_unaligned(p.add(cb_off + 84) as *mut f32, *score_scale);
+                    std::ptr::write_unaligned(p.add(cb_off + 88) as *mut f32, *attn_logit_softcap);
+                    std::ptr::write_unaligned(p.add(cb_off + 92) as *mut u32, n_part);
+                }
+                cmd.set_compute_pipeline_state(&k.sdpa_decode_m1_partial_hd_256);
+                for slot in 0..5u64 {
+                    cmd.set_kernel_buffer(slot, Some(&**arena), 0);
+                }
+                for (i, off) in (48..=88usize).step_by(4).enumerate() {
+                    cmd.set_kernel_buffer(
+                        5 + i as u64,
+                        Some(&**constants_buf),
+                        (cb_off + off) as u64,
+                    );
+                }
+                cmd.set_kernel_buffer(16, Some(&**constants_buf), cb_off as u64);
+                cmd.set_kernel_buffer(17, Some(scr), 0);
+                cmd.set_kernel_buffer(18, Some(&**constants_buf), (cb_off + 92) as u64);
+                cmd.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: (*batch as u64) * (*heads as u64) * (n_part as u64),
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 32,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+                let c1 = icb.indirect_compute_command_at_index((cmd_idx + 1) as u64);
+                c1.set_barrier();
+                c1.set_compute_pipeline_state(&k.sdpa_decode_m1_combine_256);
+                c1.set_kernel_buffer(0, Some(scr), 0);
+                c1.set_kernel_buffer(1, Some(&**arena), 0);
+                c1.set_kernel_buffer(2, Some(&**constants_buf), (cb_off + 48) as u64);
+                c1.set_kernel_buffer(3, Some(&**constants_buf), (cb_off + 52) as u64);
+                c1.set_kernel_buffer(4, Some(&**constants_buf), (cb_off + 92) as u64);
+                c1.set_kernel_buffer(5, Some(&**constants_buf), (cb_off + 56) as u64);
+                c1.set_kernel_buffer(6, Some(&**constants_buf), (cb_off + 60) as u64);
+                c1.set_kernel_buffer(7, Some(&**constants_buf), (cb_off + 76) as u64);
+                c1.set_kernel_buffer(8, Some(&**constants_buf), cb_off as u64);
+                c1.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: (*batch as u64) * (*heads as u64),
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 256,
+                        height: 1,
+                        depth: 1,
+                    },
                 );
             }
-            let (partial_pipe, partial_threads) = if heads_per_tg == 4 {
-                (&k.sdpa_verify_m8_partial_d256_h4, 256u64)
-            } else {
-                (&k.sdpa_verify_m8_partial_d256, 128u64)
-            };
-            cmd.set_compute_pipeline_state(partial_pipe);
-            cmd.set_kernel_buffer(0, Some(&**arena), 0);
-            cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
-            cmd.set_kernel_buffer(2, Some(scr), 0);
-            cmd.concurrent_dispatch_threadgroups(
-                MTLSize {
-                    width: args.n_part as u64,
-                    height: (*heads / heads_per_tg) as u64,
-                    depth: (*batch * (*seq).div_ceil(8)) as u64,
-                },
-                MTLSize {
-                    width: partial_threads,
-                    height: 1,
-                    depth: 1,
-                },
-            );
-            let c1 = icb.indirect_compute_command_at_index((cmd_idx + 1) as u64);
-            c1.set_barrier();
-            c1.set_compute_pipeline_state(&k.sdpa_verify_m8_combine_d256);
-            c1.set_kernel_buffer(0, Some(&**arena), 0);
-            c1.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
-            c1.set_kernel_buffer(2, Some(scr), 0);
-            c1.concurrent_dispatch_threadgroups(
-                MTLSize {
-                    width: (*batch as u64) * (*heads as u64) * (*seq as u64),
-                    height: 1,
-                    depth: 1,
-                },
-                MTLSize {
-                    width: 256,
-                    height: 1,
-                    depth: 1,
-                },
-            );
             resources.borrow_mut().push(scr);
         }
         _ => {} // Caller filtered via is_icb_compatible.

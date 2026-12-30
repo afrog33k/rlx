@@ -2817,6 +2817,66 @@ pub(crate) fn sdpa_verify_m8_n_part(kv_seq: u32) -> u32 {
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn sdpa_flash_decode_d256_icb_ok(
+    dt: crate::thunk::HalfFlag,
+    kv_f16: bool,
+    batch: u32,
+    seq: u32,
+    kv_seq: u32,
+    heads: u32,
+    kv_heads: u32,
+    head_dim: u32,
+    v_head_dim: u32,
+    mask_kind: u32,
+    q: usize,
+    k_off: usize,
+    v: usize,
+    mask: usize,
+    out: usize,
+) -> bool {
+    if !matches!(dt, crate::thunk::HalfFlag::F32)
+        || kv_f16
+        || seq != 1
+        || batch == 0
+        || kv_seq <= 64
+        || heads == 0
+        || head_dim != 256
+        || !(v_head_dim == 0 || v_head_dim == 256)
+        || mask_kind > 3
+        || rlx_ir::env::var("RLX_METAL_SDPA_FLASH_DECODE").as_deref() == Some("0")
+        || rlx_ir::env::var("RLX_METAL_SDPA_FLASH_ICB").as_deref() == Some("0")
+    {
+        return false;
+    }
+    let nkv = if kv_heads == 0 { heads } else { kv_heads };
+    if nkv == 0 || !heads.is_multiple_of(nkv) {
+        return false;
+    }
+    let any_tagged = [q, k_off, v, mask, out]
+        .iter()
+        .any(|&o| crate::thunk::is_weight_off(o) || crate::thunk::is_shared_input_off(o));
+    if any_tagged {
+        return false;
+    }
+    if !q.is_multiple_of(16)
+        || !out.is_multiple_of(16)
+        || !k_off.is_multiple_of(16)
+        || !v.is_multiple_of(16)
+    {
+        return false;
+    }
+    let n_part = sdpa_flash_partitions_tuned(batch, heads, kv_seq, 128, 32, 1) as usize;
+    let total_elems = (batch as usize)
+        .checked_mul(heads as usize)
+        .and_then(|x| x.checked_mul(n_part))
+        .and_then(|x| x.checked_mul(258));
+    let Some(elems) = total_elems else {
+        return false;
+    };
+    elems * std::mem::size_of::<f32>() <= crate::kernels::Kernels::SDPA_VERIFY_SCRATCH_BYTES
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sdpa_verify_m8_d256_ok(
     dt: crate::thunk::HalfFlag,
     kv_f16: bool,
