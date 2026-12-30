@@ -251,6 +251,7 @@ struct rlx_rdma_ep *rlx_rdma_open(
     }
 
     int cq_cap = (int)((q_depth > num_slots ? q_depth : num_slots) * 2u + 8u);
+    if (cq_cap < 1024) cq_cap = 1024;
     ep->send_cq = ibv_create_cq(ep->ctx, cq_cap, NULL, NULL, 0);
     ep->recv_cq = ibv_create_cq(ep->ctx, cq_cap, NULL, NULL, 0);
     if (!ep->send_cq || !ep->recv_cq) {
@@ -275,43 +276,9 @@ struct rlx_rdma_ep *rlx_rdma_open(
         return NULL;
     }
 
-    size_t slab_raw = (size_t)(2u * num_slots) * (size_t)slot_bytes + (size_t)ep->staging_bytes;
-    ep->slab_bytes = (slab_raw + 16383u) & ~(size_t)16383u;
-    void *slab_mem = NULL;
-    if (posix_memalign(&slab_mem, 16384, ep->slab_bytes) != 0 || !slab_mem) {
-        set_err(err_buf, err_cap, "posix_memalign slab failed");
-        rlx_rdma_close(ep);
-        return NULL;
-    }
-    memset(slab_mem, 0, ep->slab_bytes);
-    ep->slab_ptr = (uint8_t *)slab_mem;
-
     unsigned int mr_access = (ep->qp_type == (int)IBV_QPT_UC)
         ? (unsigned int)IBV_ACCESS_LOCAL_WRITE
         : (unsigned int)(IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ);
-    ep->slab_mr = ibv_reg_mr(ep->pd, ep->slab_ptr, ep->slab_bytes, mr_access);
-    if (!ep->slab_mr) {
-        set_err(err_buf, err_cap, "ibv_reg_mr(slab) failed");
-        rlx_rdma_close(ep);
-        return NULL;
-    }
-
-    if (heap_ptr && heap_len > 0) {
-        ep->heap_mr = ibv_reg_mr(ep->pd, heap_ptr, heap_len, mr_access);
-        /*
-         * Gracefully allow NULL heap_mr (e.g. if heap_len exceeds a device's
-         * max_mr_size such as Apple librdma's ~15 MiB cap); caller falls back
-         * cleanly to two-sided PUT/GET slots when heap_rkey == 0.
-         */
-    }
-
-    union ibv_gid my_gid;
-    memset(&my_gid, 0, sizeof(my_gid));
-    if (ibv_query_gid(ep->ctx, 1, gid_index, &my_gid) != 0) {
-        set_err(err_buf, err_cap, "ibv_query_gid failed");
-        rlx_rdma_close(ep);
-        return NULL;
-    }
 
     struct ibv_qp_attr qa;
     memset(&qa, 0, sizeof(qa));
@@ -325,6 +292,41 @@ struct rlx_rdma_ep *rlx_rdma_open(
             IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS
         ) != 0) {
         set_err(err_buf, err_cap, "ibv_modify_qp(INIT) failed");
+        rlx_rdma_close(ep);
+        return NULL;
+    }
+
+    size_t slab_raw = (size_t)(2u * num_slots) * (size_t)slot_bytes + (size_t)ep->staging_bytes;
+    ep->slab_bytes = (slab_raw + 16383u) & ~(size_t)16383u;
+    void *slab_mem = NULL;
+    if (posix_memalign(&slab_mem, 16384, ep->slab_bytes) != 0 || !slab_mem) {
+        set_err(err_buf, err_cap, "posix_memalign slab failed");
+        rlx_rdma_close(ep);
+        return NULL;
+    }
+    memset(slab_mem, 0, ep->slab_bytes);
+    ep->slab_ptr = (uint8_t *)slab_mem;
+
+    ep->slab_mr = (ibv_reg_mr)(ep->pd, ep->slab_ptr, ep->slab_bytes, (int)mr_access);
+    if (!ep->slab_mr) {
+        set_err(err_buf, err_cap, "ibv_reg_mr(slab) failed");
+        rlx_rdma_close(ep);
+        return NULL;
+    }
+
+    if (heap_ptr && heap_len > 0) {
+        ep->heap_mr = (ibv_reg_mr)(ep->pd, heap_ptr, heap_len, (int)mr_access);
+        /*
+         * Gracefully allow NULL heap_mr (e.g. if heap_len exceeds a device's
+         * max_mr_size such as Apple librdma's ~15 MiB cap); caller falls back
+         * cleanly to two-sided PUT/GET slots when heap_rkey == 0.
+         */
+    }
+
+    union ibv_gid my_gid;
+    memset(&my_gid, 0, sizeof(my_gid));
+    if (ibv_query_gid(ep->ctx, 1, gid_index, &my_gid) != 0) {
+        set_err(err_buf, err_cap, "ibv_query_gid failed");
         rlx_rdma_close(ep);
         return NULL;
     }
@@ -399,12 +401,7 @@ int rlx_rdma_connect(
     int full_rts = IBV_QP_STATE | IBV_QP_SQ_PSN | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
                    IBV_QP_RNR_RETRY | (ep->qp_type == (int)IBV_QPT_RC ? IBV_QP_MAX_QP_RD_ATOMIC : 0);
     int min_rts = IBV_QP_STATE | IBV_QP_SQ_PSN;
-    if (ep->qp_type == (int)IBV_QPT_UC) {
-        if (ibv_modify_qp(ep->qp, &qa, min_rts) != 0) {
-            set_err(err_buf, err_cap, "ibv_modify_qp(RTS UC) failed");
-            return RLX_RDMA_ERR_IO;
-        }
-    } else if (ibv_modify_qp(ep->qp, &qa, full_rts) != 0) {
+    if (ibv_modify_qp(ep->qp, &qa, full_rts) != 0) {
         if (ibv_modify_qp(ep->qp, &qa, min_rts) != 0) {
             set_err(err_buf, err_cap, "ibv_modify_qp(RTS) failed");
             return RLX_RDMA_ERR_IO;
@@ -429,24 +426,31 @@ int rlx_rdma_send_slot(struct rlx_rdma_ep *ep, const void *data, uint32_t len) {
     if (!ep || !ep->connected || (!data && len > 0) || len > ep->slot_bytes) {
         return RLX_RDMA_ERR_INVAL;
     }
+    uint32_t wire_len = (len < 64u) ? 64u : ((len + 3u) & ~3u);
+    if (wire_len > ep->slot_bytes) {
+        return RLX_RDMA_ERR_INVAL;
+    }
     uint32_t slot = ep->tx_cursor % ep->num_slots;
     ep->tx_cursor++;
     uint8_t *tx_ptr = ep->slab_ptr + (size_t)slot * ep->slot_bytes;
     if (len > 0) {
         memcpy(tx_ptr, data, len);
     }
+    if (wire_len > len) {
+        memset(tx_ptr + len, 0, wire_len - len);
+    }
 
     struct ibv_sge sge;
     memset(&sge, 0, sizeof(sge));
     sge.addr = (uintptr_t)tx_ptr;
-    sge.length = len;
+    sge.length = wire_len;
     sge.lkey = ep->slab_mr->lkey;
 
     struct ibv_send_wr wr, *bad = NULL;
     memset(&wr, 0, sizeof(wr));
     wr.wr_id = WR_TX_DATA;
     wr.sg_list = &sge;
-    wr.num_sge = (len > 0) ? 1 : 0;
+    wr.num_sge = 1;
     wr.opcode = IBV_WR_SEND;
     wr.send_flags = IBV_SEND_SIGNALED;
     if (ibv_post_send(ep->qp, &wr, &bad) != 0) {
@@ -471,9 +475,11 @@ int rlx_rdma_poll_recv(
     if (wc.status != IBV_WC_SUCCESS) {
         fprintf(
             stderr,
-            "[rlx-rdma-shim] recv CQE error status=%d vendor_err=0x%x byte_len=%u\n",
+            "[rlx-rdma-shim] recv CQE error status=%d vendor_err=0x%x opcode=%d wr_id=0x%llx byte_len=%u\n",
             (int)wc.status,
             (unsigned)wc.vendor_err,
+            (int)wc.opcode,
+            (unsigned long long)wc.wr_id,
             (unsigned)wc.byte_len
         );
         return RLX_RDMA_ERR_IO;
