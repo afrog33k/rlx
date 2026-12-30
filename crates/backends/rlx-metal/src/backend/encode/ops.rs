@@ -11600,7 +11600,12 @@ pub(crate) fn encode_qwen4_gdn_lazy_fused3(
     arena: &crate::mtl::Buffer,
     args: &crate::qwen4_prep::Qwen4GdnFused3Args,
 ) {
-    enc.set_compute_pipeline_state(&k.qwen4_gdn_lazy_fused3);
+    let is_batched = args.batch > 1;
+    enc.set_compute_pipeline_state(if is_batched {
+        &k.qwen4_gdn_batched_fused3
+    } else {
+        &k.qwen4_gdn_lazy_fused3
+    });
     enc.set_buffer(0, Some(arena), 0);
     enc.set_bytes(
         1,
@@ -11611,7 +11616,7 @@ pub(crate) fn encode_qwen4_gdn_lazy_fused3(
     enc.dispatch_thread_groups(
         crate::mtl::MTLSize {
             width: args.nv as u64 * tiles_per_head,
-            height: 1,
+            height: if is_batched { args.batch as u64 } else { 1 },
             depth: 1,
         },
         crate::mtl::MTLSize {

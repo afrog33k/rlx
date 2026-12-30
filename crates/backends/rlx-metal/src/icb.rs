@@ -91,6 +91,7 @@ pub struct IcbKernels {
     pub gated_delta_net_sg: ComputePipelineState,
     pub q8_0_mm_gate_up_swiglu_m8: ComputePipelineState,
     pub qwen4_gdn_lazy_fused3: ComputePipelineState,
+    pub qwen4_gdn_batched_fused3: ComputePipelineState,
     pub qwen4_gdn_lazy_ring_fused3: ComputePipelineState,
     pub qwen4_gdn_lazy_ring_fused3_m8: ComputePipelineState,
     pub qwen4_gdn_gated_rms_norm: ComputePipelineState,
@@ -160,6 +161,7 @@ impl IcbKernels {
             gated_delta_net_sg: make("gated_delta_net_sg"),
             q8_0_mm_gate_up_swiglu_m8: make("q8_0_mm_gate_up_swiglu_m8"),
             qwen4_gdn_lazy_fused3: make("qwen4_gdn_lazy_fused3"),
+            qwen4_gdn_batched_fused3: make("qwen4_gdn_batched_fused3"),
             qwen4_gdn_lazy_ring_fused3: make("qwen4_gdn_lazy_ring_fused3"),
             qwen4_gdn_lazy_ring_fused3_m8: make("qwen4_gdn_lazy_ring_fused3_m8"),
             qwen4_gdn_gated_rms_norm: make("qwen4_gdn_gated_rms_norm"),
@@ -890,9 +892,13 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                 None
             }
         }
-        Thunk::Qwen4GdnLazyFused3 { args } => ((args.seq as usize)
-            <= crate::qwen4_prep::QWEN4_GDN_FUSED3_MAX_SEQ
+        Thunk::Qwen4GdnLazyFused3 { args } => ((args.batch <= 1
+            && (args.seq as usize) <= crate::qwen4_prep::QWEN4_GDN_FUSED3_MAX_SEQ
             && crate::qwen4_prep::Qwen4MetalKernelKind::GdnLazyFused3.is_apple8_safe())
+            || (args.batch > 1
+                && (args.batch as usize) <= crate::qwen4_prep::QWEN4_GDN_FUSED3_MAX_SEQ
+                && args.seq == 1
+                && crate::qwen4_prep::Qwen4MetalKernelKind::GdnBatchedFused3.is_apple8_safe()))
         .then_some(1),
         Thunk::Qwen4GdnLazyRingFused3 { args } => ((args.seq as usize)
             <= crate::qwen4_prep::QWEN4_GDN_FUSED3_MAX_SEQ
@@ -5088,14 +5094,19 @@ fn encode_thunk_into_icb(
                     *args,
                 );
             }
-            cmd.set_compute_pipeline_state(&k.qwen4_gdn_lazy_fused3);
+            let is_batched = args.batch > 1;
+            cmd.set_compute_pipeline_state(if is_batched {
+                &k.qwen4_gdn_batched_fused3
+            } else {
+                &k.qwen4_gdn_lazy_fused3
+            });
             cmd.set_kernel_buffer(0, Some(&**arena), 0);
             cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
             let tiles_per_head = crate::backend::encode::ops::gdn_fused3_tiles_per_head(args.seq);
             cmd.concurrent_dispatch_threadgroups(
                 MTLSize {
                     width: args.nv as u64 * tiles_per_head,
-                    height: 1,
+                    height: if is_batched { args.batch as u64 } else { 1 },
                     depth: 1,
                 },
                 MTLSize {

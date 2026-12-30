@@ -10843,3 +10843,371 @@ fn wave57_hazard_io_and_hc_mix_m1_split_parity() {
     let segs = icb::compile_segments(&[col_a, hc_mix, gdn_a], &arena, Some(&arena), &dev.device);
     assert_eq!(segs.len(), 1, "expected all 3 ops in 1 ICB segment");
 }
+
+#[test]
+fn wave61a_gdn_batched_fused3_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let f = DType::F32;
+    let batch = 8usize;
+    let nk = 2usize;
+    let nv = 4usize;
+    let n = 128usize;
+    let key_dim = nk * n;
+    let val_dim = nv * n;
+    let conv_dim = 2 * key_dim + val_dim;
+
+    let mut g = Graph::new("wave61a_gdn_batched_fused3");
+    let x = g.input("x", Shape::new(&[batch, 1, conv_dim], f));
+    let conv_st = g.input("conv_state", Shape::new(&[batch, 3, conv_dim], f));
+    let alpha = g.input("alpha", Shape::new(&[batch, nv], f));
+    let beta_pre = g.input("beta", Shape::new(&[batch, nv], f));
+    let pad_mask = g.input("pad_mask", Shape::new(&[1, batch], f));
+    let conv_w = g.param("conv_w", Shape::new(&[conv_dim, 4], f));
+    let ssm_a = g.param("ssm_a", Shape::new(&[nv], f));
+    let dt_bias = g.param("dt_bias", Shape::new(&[nv], f));
+    let scan_st = g.param("scan_state", Shape::new(&[batch, nv, n, n], f));
+    let ones = g.param("l2_ones", Shape::new(&[n], f));
+    let zb = g.param("l2_zeros", Shape::new(&[n], f));
+    let inv = g.add_node(
+        Op::Constant {
+            data: (1.0f32 / (n as f32).sqrt()).to_le_bytes().to_vec(),
+        },
+        vec![],
+        Shape::new(&[1], f),
+    );
+
+    let keep = g.add_node(
+        Op::Reshape {
+            new_shape: vec![batch as i64, 1],
+        },
+        vec![pad_mask],
+        Shape::new(&[batch, 1], f),
+    );
+    let biased = g.add_node(
+        Op::Binary(BinaryOp::Add),
+        vec![alpha, dt_bias],
+        Shape::new(&[batch, nv], f),
+    );
+    let sp = g.add_node(
+        Op::Activation(Activation::Softplus),
+        vec![biased],
+        Shape::new(&[batch, nv], f),
+    );
+    let g_mul = g.add_node(
+        Op::Binary(BinaryOp::Mul),
+        vec![ssm_a, sp],
+        Shape::new(&[batch, nv], f),
+    );
+    let g_pad = g.add_node(
+        Op::Binary(BinaryOp::Mul),
+        vec![g_mul, keep],
+        Shape::new(&[batch, nv], f),
+    );
+    let gate_g = g.add_node(
+        Op::Reshape {
+            new_shape: vec![batch as i64, 1, nv as i64],
+        },
+        vec![g_pad],
+        Shape::new(&[batch, 1, nv], f),
+    );
+    let b_sig = g.add_node(
+        Op::Activation(Activation::Sigmoid),
+        vec![beta_pre],
+        Shape::new(&[batch, nv], f),
+    );
+    let b_pad = g.add_node(
+        Op::Binary(BinaryOp::Mul),
+        vec![b_sig, keep],
+        Shape::new(&[batch, nv], f),
+    );
+    let beta = g.add_node(
+        Op::Reshape {
+            new_shape: vec![batch as i64, 1, nv as i64],
+        },
+        vec![b_pad],
+        Shape::new(&[batch, 1, nv], f),
+    );
+
+    let padded = g.add_node(
+        Op::Concat { axis: 1 },
+        vec![conv_st, x],
+        Shape::new(&[batch, 4, conv_dim], f),
+    );
+    let w2 = g.add_node(
+        Op::Reshape {
+            new_shape: vec![conv_dim as i64, 4],
+        },
+        vec![conv_w],
+        Shape::new(&[conv_dim, 4], f),
+    );
+    let mut acc: Option<NodeId> = None;
+    for j in 0..4 {
+        let tap = g.add_node(
+            Op::Narrow {
+                axis: 1,
+                start: j,
+                len: 1,
+            },
+            vec![w2],
+            Shape::new(&[conv_dim, 1], f),
+        );
+        let tap3 = g.add_node(
+            Op::Reshape {
+                new_shape: vec![1, 1, conv_dim as i64],
+            },
+            vec![tap],
+            Shape::new(&[1, 1, conv_dim], f),
+        );
+        let sl = g.add_node(
+            Op::Narrow {
+                axis: 1,
+                start: j,
+                len: 1,
+            },
+            vec![padded],
+            Shape::new(&[batch, 1, conv_dim], f),
+        );
+        let term = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![sl, tap3],
+            Shape::new(&[batch, 1, conv_dim], f),
+        );
+        acc = Some(match acc {
+            Some(prev) => g.add_node(
+                Op::Binary(BinaryOp::Add),
+                vec![prev, term],
+                Shape::new(&[batch, 1, conv_dim], f),
+            ),
+            None => term,
+        });
+    }
+    let conv_raw = acc.unwrap();
+    let next_conv = g.add_node(
+        Op::Narrow {
+            axis: 1,
+            start: 1,
+            len: 3,
+        },
+        vec![padded],
+        Shape::new(&[batch, 3, conv_dim], f),
+    );
+    let silu = g.add_node(
+        Op::Activation(Activation::Silu),
+        vec![conv_raw],
+        Shape::new(&[batch, 1, conv_dim], f),
+    );
+    let q_part = g.add_node(
+        Op::Narrow {
+            axis: 2,
+            start: 0,
+            len: key_dim,
+        },
+        vec![silu],
+        Shape::new(&[batch, 1, key_dim], f),
+    );
+    let k_part = g.add_node(
+        Op::Narrow {
+            axis: 2,
+            start: key_dim,
+            len: key_dim,
+        },
+        vec![silu],
+        Shape::new(&[batch, 1, key_dim], f),
+    );
+    let v_part = g.add_node(
+        Op::Narrow {
+            axis: 2,
+            start: 2 * key_dim,
+            len: val_dim,
+        },
+        vec![silu],
+        Shape::new(&[batch, 1, val_dim], f),
+    );
+    let q4 = g.add_node(
+        Op::Reshape {
+            new_shape: vec![batch as i64, 1, nk as i64, n as i64],
+        },
+        vec![q_part],
+        Shape::new(&[batch, 1, nk, n], f),
+    );
+    let k4 = g.add_node(
+        Op::Reshape {
+            new_shape: vec![batch as i64, 1, nk as i64, n as i64],
+        },
+        vec![k_part],
+        Shape::new(&[batch, 1, nk, n], f),
+    );
+    let v4 = g.add_node(
+        Op::Reshape {
+            new_shape: vec![batch as i64, 1, nv as i64, n as i64],
+        },
+        vec![v_part],
+        Shape::new(&[batch, 1, nv, n], f),
+    );
+    let q_n = g.add_node(
+        Op::RmsNorm {
+            axis: -1,
+            eps: 1e-6 / n as f32,
+        },
+        vec![q4, ones, zb],
+        Shape::new(&[batch, 1, nk, n], f),
+    );
+    let k_n = g.add_node(
+        Op::RmsNorm {
+            axis: -1,
+            eps: 1e-6 / n as f32,
+        },
+        vec![k4, ones, zb],
+        Shape::new(&[batch, 1, nk, n], f),
+    );
+    let q_l2 = g.add_node(
+        Op::Binary(BinaryOp::Mul),
+        vec![q_n, inv],
+        Shape::new(&[batch, 1, nk, n], f),
+    );
+    let k_l2 = g.add_node(
+        Op::Binary(BinaryOp::Mul),
+        vec![k_n, inv],
+        Shape::new(&[batch, 1, nk, n], f),
+    );
+    let q_rep = g.add_node(
+        Op::Concat { axis: 2 },
+        vec![q_l2, q_l2],
+        Shape::new(&[batch, 1, nv, n], f),
+    );
+    let k_rep = g.add_node(
+        Op::Concat { axis: 2 },
+        vec![k_l2, k_l2],
+        Shape::new(&[batch, 1, nv, n], f),
+    );
+    let y = g.add_node(
+        Op::GatedDeltaNet {
+            state_size: n,
+            carry_state: true,
+            gate_per_channel: false,
+        },
+        vec![q_rep, k_rep, v4, gate_g, beta, scan_st],
+        Shape::new(&[batch, 1, nv, n], f),
+    );
+    g.set_outputs(vec![y, next_conv]);
+
+    let matches = rlx_metal::qwen4_prep::pure_ir_match_gdn_lazy_fused3(&g);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].spec.batch, 8);
+    assert_eq!(matches[0].spec.seq, 1);
+    assert_eq!(matches[0].spec.write_conv_mode, 1);
+    assert!(matches[0].spec.has_pad);
+
+    let x0: Vec<f32> = (0..batch * conv_dim)
+        .map(|i| (((i * 7 + 3) % 41) as f32 - 20.0) * 0.03)
+        .collect();
+    let x1: Vec<f32> = (0..batch * conv_dim)
+        .map(|i| (((i * 11 + 5) % 43) as f32 - 21.0) * 0.03)
+        .collect();
+    let cin0: Vec<f32> = (0..batch * 3 * conv_dim)
+        .map(|i| (((i * 13 + 1) % 37) as f32 - 18.0) * 0.03)
+        .collect();
+    let cw_v: Vec<f32> = (0..conv_dim * 4)
+        .map(|i| (((i * 5 + 2) % 29) as f32 - 14.0) * 0.04)
+        .collect();
+    let a0: Vec<f32> = (0..batch * nv)
+        .map(|i| (((i * 13 + 7) % 31) as f32 - 15.0) * 0.05)
+        .collect();
+    let a1: Vec<f32> = (0..batch * nv)
+        .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.05)
+        .collect();
+    let b0: Vec<f32> = (0..batch * nv)
+        .map(|i| (((i * 19 + 9) % 23) as f32 - 11.0) * 0.06)
+        .collect();
+    let b1: Vec<f32> = (0..batch * nv)
+        .map(|i| (((i * 23 + 4) % 27) as f32 - 13.0) * 0.06)
+        .collect();
+    let ssm_a_v: Vec<f32> = (0..nv).map(|i| -0.08 * (i as f32 + 1.0)).collect();
+    let dt_b_v: Vec<f32> = (0..nv).map(|i| 0.1 * (i as f32 - 1.5)).collect();
+    let st_v: Vec<f32> = (0..batch * nv * n * n)
+        .map(|i| (((i * 3 + 1) % 53) as f32 - 26.0) * 0.004)
+        .collect();
+    let ones_v = vec![1.0f32; n];
+    let zb_v = vec![0.0f32; n];
+    let pad_v = vec![1.0f32, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
+
+    macro_rules! bind_params {
+        ($c:expr) => {
+            $c.set_param("conv_w", &cw_v);
+            $c.set_param("ssm_a", &ssm_a_v);
+            $c.set_param("dt_bias", &dt_b_v);
+            $c.set_param("scan_state", &st_v);
+            $c.set_param("l2_ones", &ones_v);
+            $c.set_param("l2_zeros", &zb_v);
+        };
+    }
+
+    let mut c_cpu = Session::new(Device::Cpu).compile(g.clone());
+    bind_params!(c_cpu);
+    let cpu0 = c_cpu.run(&[
+        ("x", &x0),
+        ("conv_state", &cin0),
+        ("alpha", &a0),
+        ("beta", &b0),
+        ("pad_mask", &pad_v),
+    ]);
+    let cpu1 = c_cpu.run(&[
+        ("x", &x1),
+        ("conv_state", &cpu0[1]),
+        ("alpha", &a1),
+        ("beta", &b1),
+        ("pad_mask", &pad_v),
+    ]);
+
+    for icb_flag in ["0", "1"] {
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", icb_flag);
+        for tiles in ["1", "2", "4"] {
+            let _tiles = rlx_ir::env::scoped("RLX_METAL_GDN_FUSED3_TILES", tiles);
+            let mut c_met = Session::new(Device::Metal).compile(g.clone());
+            bind_params!(c_met);
+            let met0 = c_met.run(&[
+                ("x", &x0),
+                ("conv_state", &cin0),
+                ("alpha", &a0),
+                ("beta", &b0),
+                ("pad_mask", &pad_v),
+            ]);
+            let met1 = c_met.run(&[
+                ("x", &x1),
+                ("conv_state", &met0[1]),
+                ("alpha", &a1),
+                ("beta", &b1),
+                ("pad_mask", &pad_v),
+            ]);
+            for (step, (cpu, met)) in [(0usize, (&cpu0, &met0)), (1usize, (&cpu1, &met1))] {
+                let y_err = cpu[0]
+                    .iter()
+                    .zip(&met[0])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let c_err = cpu[1]
+                    .iter()
+                    .zip(&met[1])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    y_err < 1e-4,
+                    "batched_fused3 y mismatch icb={icb_flag} tiles={tiles} step={step}: max_abs={y_err:.3e}"
+                );
+                assert!(
+                    c_err < 1e-4,
+                    "batched_fused3 next_conv mismatch icb={icb_flag} tiles={tiles} step={step}: max_abs={c_err:.3e}"
+                );
+            }
+        }
+    }
+}

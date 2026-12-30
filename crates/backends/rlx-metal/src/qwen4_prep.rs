@@ -77,7 +77,7 @@ pub struct Qwen4GdnFused3Args {
     pub has_pad: u32,
     pub eps: f32,
     pub save_checkpoints: u32,
-    pub _pad: u32,
+    pub batch: u32,
 }
 
 /// Packed argument buffer matching `struct Qwen4GdnLazyRingFused3Args` in `qwen4_kernels.msl`.
@@ -251,6 +251,7 @@ pub const fn qwen4_kv_attend_use_gqa4(
 pub enum Qwen4MetalKernelKind {
     GatedDeltaNetSg,
     GdnLazyFused3,
+    GdnBatchedFused3,
     GdnLazyRingFused3,
     GdnGatedRmsNorm,
     HcCollapseQ8_0,
@@ -279,6 +280,7 @@ impl Qwen4MetalKernelKind {
         match self {
             Self::GatedDeltaNetSg => "gated_delta_net_sg",
             Self::GdnLazyFused3 => "qwen4_gdn_lazy_fused3",
+            Self::GdnBatchedFused3 => "qwen4_gdn_batched_fused3",
             Self::GdnLazyRingFused3 => "qwen4_gdn_lazy_ring_fused3",
             Self::GdnGatedRmsNorm => "qwen4_gdn_gated_rms_norm",
             Self::HcCollapseQ8_0 => "qwen4_hc_collapse_q8_0",
@@ -315,6 +317,8 @@ impl Qwen4MetalKernelKind {
                 3 * QWEN4_GDN_FUSED3_MAX_SEQ * QWEN4_GDN_STATE_SIZE * 4
                     + 3 * QWEN4_GDN_FUSED3_MAX_SEQ * 4
             }
+            // 3 * 128 * 4 + 3 * 4 = 1,548 bytes
+            Self::GdnBatchedFused3 => 3 * QWEN4_GDN_STATE_SIZE * 4 + 3 * 4,
             // 16 * 256 * 4 = 16,384 bytes
             Self::HcCollapseQ8_0 | Self::HcCollapseQ6K => {
                 QWEN4_HC_COLLAPSE_MAX_M * QWEN4_HC_COLLAPSE_K * 4
@@ -389,6 +393,7 @@ pub fn graph_has_icb_native_gdn(graph: &Graph) -> bool {
 /// Metadata decoded from `OP_METAL_GDN_LAZY_FUSED3` attributes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GdnLazyFused3Spec {
+    pub batch: usize,
     pub seq: usize,
     pub nk: usize,
     pub nv: usize,
@@ -446,7 +451,7 @@ impl GdnLazyRingFused3Spec {
 
 impl GdnLazyFused3Spec {
     pub fn to_attrs(self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(36);
+        let mut out = Vec::with_capacity(40);
         out.extend_from_slice(&(self.seq as u32).to_le_bytes());
         out.extend_from_slice(&(self.nk as u32).to_le_bytes());
         out.extend_from_slice(&(self.nv as u32).to_le_bytes());
@@ -456,16 +461,23 @@ impl GdnLazyFused3Spec {
         out.extend_from_slice(&u32::from(self.has_pad).to_le_bytes());
         out.extend_from_slice(&self.eps.to_le_bytes());
         out.extend_from_slice(&u32::from(self.save_checkpoints).to_le_bytes());
+        out.extend_from_slice(&(self.batch.max(1) as u32).to_le_bytes());
         out
     }
 
     pub fn from_attrs(attrs: &[u8]) -> Option<Self> {
-        if attrs.len() != 36 {
+        if attrs.len() != 36 && attrs.len() != 40 {
             return None;
         }
         let u = |off: usize| u32::from_le_bytes(attrs[off..off + 4].try_into().unwrap());
         let f = |off: usize| f32::from_le_bytes(attrs[off..off + 4].try_into().unwrap());
+        let batch = if attrs.len() == 40 {
+            u(36) as usize
+        } else {
+            1
+        };
         Some(Self {
+            batch: batch.max(1),
             seq: u(0) as usize,
             nk: u(4) as usize,
             nv: u(8) as usize,
@@ -1098,30 +1110,35 @@ pub fn pure_ir_match_gdn_lazy_fused3(graph: &Graph) -> Vec<GdnLazyFused3Match> {
         let Some(q_dims) = static_dims(graph.shape(node.inputs[0])) else {
             continue;
         };
-        if q_dims.len() != 4 || q_dims[0] != 1 || q_dims[3] != QWEN4_GDN_STATE_SIZE {
+        if q_dims.len() != 4 || q_dims[3] != QWEN4_GDN_STATE_SIZE {
             continue;
         }
         if !matches!(graph.shape(node.inputs[0]).dtype(), DType::F32) {
             continue;
         }
+        let batch = q_dims[0];
         let seq = q_dims[1];
         let nv = q_dims[2];
-        if !(1..=QWEN4_GDN_FUSED3_MAX_SEQ).contains(&seq) || nv == 0 {
+        let single_ok = batch == 1 && (1..=QWEN4_GDN_FUSED3_MAX_SEQ).contains(&seq);
+        let batched_ok = seq == 1 && (2..=QWEN4_GDN_FUSED3_MAX_SEQ).contains(&batch);
+        if (!single_ok && !batched_ok) || nv == 0 {
             continue;
         }
         if !matches!(node.shape.dtype(), DType::F32) {
             continue;
         }
-        let out_elems = seq * nv * QWEN4_GDN_STATE_SIZE;
+        let out_elems = batch * seq * nv * QWEN4_GDN_STATE_SIZE;
         let ckpt_elems = out_elems * QWEN4_GDN_STATE_SIZE;
-        let save_checkpoints =
-            if static_dims(&node.shape).as_deref() == Some(&[1, seq, nv, QWEN4_GDN_STATE_SIZE]) {
-                false
-            } else if *carry_state && node.shape.num_elements() == Some(out_elems + ckpt_elems) {
-                true
-            } else {
-                continue;
-            };
+        let save_checkpoints = if static_dims(&node.shape).as_deref()
+            == Some(&[batch, seq, nv, QWEN4_GDN_STATE_SIZE])
+        {
+            false
+        } else if batch == 1 && *carry_state && node.shape.num_elements() == Some(out_elems + ckpt_elems)
+        {
+            true
+        } else {
+            continue;
+        };
 
         let (q_in, k_in, v_in, g_in, beta_in) = (
             node.inputs[0],
@@ -1255,11 +1272,17 @@ pub fn pure_ir_match_gdn_lazy_fused3(graph: &Graph) -> Vec<GdnLazyFused3Match> {
         };
 
         // Ensure TG SMEM fits Apple8 ceiling.
-        if !Qwen4MetalKernelKind::GdnLazyFused3.is_apple8_safe() {
+        let smem_ok = if batch > 1 {
+            Qwen4MetalKernelKind::GdnBatchedFused3.is_apple8_safe()
+        } else {
+            Qwen4MetalKernelKind::GdnLazyFused3.is_apple8_safe()
+        };
+        if !smem_ok {
             continue;
         }
 
         let spec = GdnLazyFused3Spec {
+            batch,
             seq,
             nk,
             nv,
@@ -2004,9 +2027,87 @@ pub fn pure_ir_match(graph: &Graph) -> Qwen4PureIrMatches {
     }
 }
 
+/// Unfuse `FusedMatMulBiasAct` nodes feeding `Softplus` (or with `Softplus` epilogue)
+/// when a graph contains `Op::GatedDeltaNet`, so `match_gdn_gate_alpha` sees the
+/// underlying `Add(MatMul(x, w), bias) -> Softplus` chain.
+fn unfuse_gdn_alpha_fmba(graph: Graph) -> Graph {
+    let has_gdn = graph
+        .nodes()
+        .iter()
+        .any(|n| matches!(n.op, Op::GatedDeltaNet { .. }));
+    if !has_gdn {
+        return graph;
+    }
+    let to_unfuse: HashSet<NodeId> = graph
+        .nodes()
+        .iter()
+        .filter_map(|n| {
+            let Op::FusedMatMulBiasAct { activation } = n.op else {
+                return None;
+            };
+            if n.inputs.len() != 3 {
+                return None;
+            }
+            match activation {
+                Some(Activation::Softplus) => Some(n.id),
+                None => {
+                    let users = graph.users(n.id);
+                    if users.len() == 1
+                        && matches!(graph.node(users[0]).op, Op::Activation(Activation::Softplus))
+                    {
+                        Some(n.id)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    if to_unfuse.is_empty() {
+        return graph;
+    }
+
+    let mut out = Graph::new(graph.name.clone());
+    let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
+    let nodes: Vec<Node> = graph.nodes().to_vec();
+    for node in &nodes {
+        let new_inputs: Vec<NodeId> = node.inputs.iter().map(|i| id_map[i]).collect();
+        let new_id = if to_unfuse.contains(&node.id)
+            && let Op::FusedMatMulBiasAct { activation } = node.op
+        {
+            let mm = out.add_node(
+                Op::MatMul,
+                vec![new_inputs[0], new_inputs[1]],
+                node.shape.clone(),
+            );
+            let add = out.add_node(
+                Op::Binary(BinaryOp::Add),
+                vec![mm, new_inputs[2]],
+                node.shape.clone(),
+            );
+            if activation == Some(Activation::Softplus) {
+                out.add_node(
+                    Op::Activation(Activation::Softplus),
+                    vec![add],
+                    node.shape.clone(),
+                )
+            } else {
+                add
+            }
+        } else {
+            out.add_node(node.op.clone(), new_inputs, node.shape.clone())
+        };
+        id_map.insert(node.id, new_id);
+    }
+    out.set_outputs(graph.outputs.iter().map(|i| id_map[i]).collect());
+    out
+}
+
 /// Lower matched pure-IR Qwen4 GDN and HC subgraphs into `Op::Custom` nodes backed by
 /// Apple8-safe, ICB-compatible MSL kernels, followed by dead-code elimination.
 pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
+    let graph = unfuse_gdn_alpha_fmba(graph);
     let found = pure_ir_match(&graph);
     let mut gate_softmax_rewrites: HashMap<NodeId, NodeId> = HashMap::new();
     if rlx_ir::env::var("RLX_METAL_FUSE_GATE_SOFTMAX").as_deref() != Some("0") {
@@ -2113,7 +2214,8 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
             if let Some(pm) = m.pad_mask {
                 inputs.push(id_map[&pm]);
             }
-            let dst_elems = m.spec.seq * m.spec.nv * QWEN4_GDN_STATE_SIZE;
+            let batch = m.spec.batch.max(1);
+            let dst_elems = batch * m.spec.seq * m.spec.nv * QWEN4_GDN_STATE_SIZE;
             let ckpt_elems = if m.spec.save_checkpoints {
                 dst_elems * QWEN4_GDN_STATE_SIZE
             } else {
@@ -2122,8 +2224,8 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
             let gdn_out_elems = dst_elems + ckpt_elems;
             let conv_dim = 2 * m.spec.nk * QWEN4_GDN_STATE_SIZE + m.spec.nv * QWEN4_GDN_STATE_SIZE;
             let conv_out_elems = match m.spec.write_conv_mode {
-                1 => 3 * conv_dim,
-                2 => (3 + m.spec.seq) * conv_dim,
+                1 => batch * 3 * conv_dim,
+                2 => batch * (3 + m.spec.seq) * conv_dim,
                 _ => 0,
             };
             let packed = out.add_node(
@@ -2153,7 +2255,7 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
             } else {
                 out.add_node(
                     Op::Reshape {
-                        new_shape: vec![1, m.spec.seq as i64, m.spec.nv as i64, 128],
+                        new_shape: vec![batch as i64, m.spec.seq as i64, m.spec.nv as i64, 128],
                     },
                     vec![gdn_slice],
                     node.shape.clone(),
@@ -2172,7 +2274,7 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
                     );
                     let nc_shaped = out.add_node(
                         Op::Reshape {
-                            new_shape: vec![1, 3, conv_dim as i64],
+                            new_shape: vec![batch as i64, 3, conv_dim as i64],
                         },
                         vec![conv_slice],
                         graph.shape(nc).clone(),
@@ -2190,7 +2292,7 @@ pub fn lower_qwen4_pure_ir(graph: Graph) -> Graph {
                     );
                     let pc_shaped = out.add_node(
                         Op::Reshape {
-                            new_shape: vec![1, (3 + m.spec.seq) as i64, conv_dim as i64],
+                            new_shape: vec![batch as i64, (3 + m.spec.seq) as i64, conv_dim as i64],
                         },
                         vec![conv_slice],
                         graph.shape(pc).clone(),
@@ -2741,6 +2843,7 @@ mod tests {
         for kind in [
             Qwen4MetalKernelKind::GatedDeltaNetSg,
             Qwen4MetalKernelKind::GdnLazyFused3,
+            Qwen4MetalKernelKind::GdnBatchedFused3,
             Qwen4MetalKernelKind::GdnLazyRingFused3,
             Qwen4MetalKernelKind::HcCollapseQ8_0,
             Qwen4MetalKernelKind::HcCollapseQ8_0Mma,
@@ -2841,6 +2944,275 @@ mod tests {
                 "GdnLazyFused3 lowered graph must not trigger MPSGraph splits"
             );
         }
+    }
+
+    #[test]
+    fn gdn_batched_fused3_pure_ir_match_and_no_mps_splits() {
+        let f = DType::F32;
+        let batch = 8usize;
+        let nk = 2usize;
+        let nv = 4usize;
+        let n = 128usize;
+        let key_dim = nk * n;
+        let val_dim = nv * n;
+        let conv_dim = 2 * key_dim + val_dim;
+
+        let mut g = Graph::new("qwen4_gdn_batched_pure_ir");
+        let x = g.input("x", Shape::new(&[batch, 1, conv_dim], f));
+        let conv_w = g.param("conv_w", Shape::new(&[conv_dim, 4], f));
+        let alpha = g.input("alpha", Shape::new(&[batch, nv], f));
+        let beta_pre = g.input("beta", Shape::new(&[batch, nv], f));
+        let ssm_a = g.param("ssm_a", Shape::new(&[nv], f));
+        let dt_bias = g.param("dt_bias", Shape::new(&[nv], f));
+        let pad_mask = g.input("pad_mask", Shape::new(&[1, batch], f));
+        let conv_st = g.input("conv_state", Shape::new(&[batch, 3, conv_dim], f));
+        let scan_st = g.input("scan_state", Shape::new(&[batch, nv, n, n], f));
+
+        let keep = g.add_node(
+            Op::Reshape {
+                new_shape: vec![batch as i64, 1],
+            },
+            vec![pad_mask],
+            Shape::new(&[batch, 1], f),
+        );
+        let biased = g.add_node(
+            Op::Binary(BinaryOp::Add),
+            vec![alpha, dt_bias],
+            Shape::new(&[batch, nv], f),
+        );
+        let sp = g.add_node(
+            Op::Activation(Activation::Softplus),
+            vec![biased],
+            Shape::new(&[batch, nv], f),
+        );
+        let g_mul = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![ssm_a, sp],
+            Shape::new(&[batch, nv], f),
+        );
+        let g_pad = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![g_mul, keep],
+            Shape::new(&[batch, nv], f),
+        );
+        let gate_g = g.add_node(
+            Op::Reshape {
+                new_shape: vec![batch as i64, 1, nv as i64],
+            },
+            vec![g_pad],
+            Shape::new(&[batch, 1, nv], f),
+        );
+        let b_sig = g.add_node(
+            Op::Activation(Activation::Sigmoid),
+            vec![beta_pre],
+            Shape::new(&[batch, nv], f),
+        );
+        let b_pad = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![b_sig, keep],
+            Shape::new(&[batch, nv], f),
+        );
+        let beta = g.add_node(
+            Op::Reshape {
+                new_shape: vec![batch as i64, 1, nv as i64],
+            },
+            vec![b_pad],
+            Shape::new(&[batch, 1, nv], f),
+        );
+
+        let padded = g.add_node(
+            Op::Concat { axis: 1 },
+            vec![conv_st, x],
+            Shape::new(&[batch, 4, conv_dim], f),
+        );
+        let w2 = g.add_node(
+            Op::Reshape {
+                new_shape: vec![conv_dim as i64, 4],
+            },
+            vec![conv_w],
+            Shape::new(&[conv_dim, 4], f),
+        );
+        let mut acc: Option<NodeId> = None;
+        for j in 0..4 {
+            let tap = g.add_node(
+                Op::Narrow {
+                    axis: 1,
+                    start: j,
+                    len: 1,
+                },
+                vec![w2],
+                Shape::new(&[conv_dim, 1], f),
+            );
+            let tap3 = g.add_node(
+                Op::Reshape {
+                    new_shape: vec![1, 1, conv_dim as i64],
+                },
+                vec![tap],
+                Shape::new(&[1, 1, conv_dim], f),
+            );
+            let sl = g.add_node(
+                Op::Narrow {
+                    axis: 1,
+                    start: j,
+                    len: 1,
+                },
+                vec![padded],
+                Shape::new(&[batch, 1, conv_dim], f),
+            );
+            let term = g.add_node(
+                Op::Binary(BinaryOp::Mul),
+                vec![sl, tap3],
+                Shape::new(&[batch, 1, conv_dim], f),
+            );
+            acc = Some(match acc {
+                Some(prev) => g.add_node(
+                    Op::Binary(BinaryOp::Add),
+                    vec![prev, term],
+                    Shape::new(&[batch, 1, conv_dim], f),
+                ),
+                None => term,
+            });
+        }
+        let conv_raw = acc.unwrap();
+        let next_conv = g.add_node(
+            Op::Narrow {
+                axis: 1,
+                start: 1,
+                len: 3,
+            },
+            vec![padded],
+            Shape::new(&[batch, 3, conv_dim], f),
+        );
+        let silu = g.add_node(
+            Op::Activation(Activation::Silu),
+            vec![conv_raw],
+            Shape::new(&[batch, 1, conv_dim], f),
+        );
+        let q_part = g.add_node(
+            Op::Narrow {
+                axis: 2,
+                start: 0,
+                len: key_dim,
+            },
+            vec![silu],
+            Shape::new(&[batch, 1, key_dim], f),
+        );
+        let k_part = g.add_node(
+            Op::Narrow {
+                axis: 2,
+                start: key_dim,
+                len: key_dim,
+            },
+            vec![silu],
+            Shape::new(&[batch, 1, key_dim], f),
+        );
+        let v_part = g.add_node(
+            Op::Narrow {
+                axis: 2,
+                start: 2 * key_dim,
+                len: val_dim,
+            },
+            vec![silu],
+            Shape::new(&[batch, 1, val_dim], f),
+        );
+        let q4 = g.add_node(
+            Op::Reshape {
+                new_shape: vec![batch as i64, 1, nk as i64, n as i64],
+            },
+            vec![q_part],
+            Shape::new(&[batch, 1, nk, n], f),
+        );
+        let k4 = g.add_node(
+            Op::Reshape {
+                new_shape: vec![batch as i64, 1, nk as i64, n as i64],
+            },
+            vec![k_part],
+            Shape::new(&[batch, 1, nk, n], f),
+        );
+        let v4 = g.add_node(
+            Op::Reshape {
+                new_shape: vec![batch as i64, 1, nv as i64, n as i64],
+            },
+            vec![v_part],
+            Shape::new(&[batch, 1, nv, n], f),
+        );
+        let ones = g.param("ones", Shape::new(&[n], f));
+        let zb = g.param("zb", Shape::new(&[n], f));
+        let q_n = g.add_node(
+            Op::RmsNorm {
+                axis: -1,
+                eps: 1e-6 / n as f32,
+            },
+            vec![q4, ones, zb],
+            Shape::new(&[batch, 1, nk, n], f),
+        );
+        let k_n = g.add_node(
+            Op::RmsNorm {
+                axis: -1,
+                eps: 1e-6 / n as f32,
+            },
+            vec![k4, ones, zb],
+            Shape::new(&[batch, 1, nk, n], f),
+        );
+        let inv = scalar_const(&mut g, 1.0 / (n as f32).sqrt());
+        let q_l2 = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![q_n, inv],
+            Shape::new(&[batch, 1, nk, n], f),
+        );
+        let k_l2 = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![k_n, inv],
+            Shape::new(&[batch, 1, nk, n], f),
+        );
+        let q_rep = g.add_node(
+            Op::Concat { axis: 2 },
+            vec![q_l2, q_l2],
+            Shape::new(&[batch, 1, nv, n], f),
+        );
+        let k_rep = g.add_node(
+            Op::Concat { axis: 2 },
+            vec![k_l2, k_l2],
+            Shape::new(&[batch, 1, nv, n], f),
+        );
+        let y = g.add_node(
+            Op::GatedDeltaNet {
+                state_size: n,
+                carry_state: true,
+                gate_per_channel: false,
+            },
+            vec![q_rep, k_rep, v4, gate_g, beta, scan_st],
+            Shape::new(&[batch, 1, nv, n], f),
+        );
+        g.set_outputs(vec![y, next_conv]);
+
+        let m = pure_ir_match_gdn_lazy_fused3(&g);
+        assert_eq!(m.len(), 1, "expected 1 batched GdnLazyFused3 match");
+        assert_eq!(m[0].spec.batch, 8);
+        assert_eq!(m[0].spec.seq, 1);
+        assert_eq!(m[0].spec.write_conv_mode, 1);
+        assert!(m[0].spec.has_pad);
+        assert!(!m[0].spec.save_checkpoints);
+
+        let lowered = lower_qwen4_pure_ir(g);
+        assert!(lowered.nodes().iter().any(
+            |n| matches!(&n.op, Op::Custom { name, .. } if name == OP_METAL_GDN_LAZY_FUSED3)
+        ));
+        assert!(
+            !lowered
+                .nodes()
+                .iter()
+                .any(|n| matches!(&n.op, Op::GatedDeltaNet { .. }))
+        );
+        let segs = segment(&lowered);
+        let mps_count = segs
+            .iter()
+            .filter(|s| matches!(s, Segment::MpsGraph(_)))
+            .count();
+        assert_eq!(
+            mps_count, 0,
+            "batched GdnLazyFused3 lowered graph must not trigger MPSGraph splits"
+        );
     }
 
     #[test]

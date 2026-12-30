@@ -4441,11 +4441,12 @@ pub(crate) fn hazard_io(
         return Some((reads, writes));
     }
     if let Thunk::Qwen4GdnLazyFused3 { args } = t {
+        let batch = (args.batch as usize).max(1);
         let n_state = crate::qwen4_prep::QWEN4_GDN_STATE_SIZE;
         let conv_dim = (2 * args.nk as usize + args.nv as usize) * n_state;
-        let x_bytes = args.seq as usize * conv_dim * 4;
+        let x_bytes = batch * args.seq as usize * conv_dim * 4;
         let conv_w_bytes = conv_dim * 4 * 4;
-        let gb_bytes = args.seq as usize * args.nv as usize * 4;
+        let gb_bytes = batch * args.seq as usize * args.nv as usize * 4;
         let nv_bytes = args.nv as usize * 4;
         let mut reads = vec![
             ByteRange::new(args.x_off as usize * 4, x_bytes),
@@ -4458,24 +4459,24 @@ pub(crate) fn hazard_io(
         if args.has_conv_carry != 0 {
             reads.push(ByteRange::new(
                 args.conv_in_off as usize * 4,
-                3 * conv_dim * 4,
+                batch * 3 * conv_dim * 4,
             ));
         }
         if args.has_pad != 0 {
             reads.push(ByteRange::new(
                 args.pad_off as usize * 4,
-                args.seq as usize * 4,
+                batch * args.seq as usize * 4,
             ));
         }
-        let dst_elems = args.seq as usize * args.nv as usize * n_state;
+        let dst_elems = batch * args.seq as usize * args.nv as usize * n_state;
         let ckpt_elems = if args.save_checkpoints != 0 {
             dst_elems * n_state
         } else {
             0
         };
         let conv_out_elems = match args.write_conv_out {
-            1 => 3 * conv_dim,
-            2 => (3 + args.seq as usize) * conv_dim,
+            1 => batch * 3 * conv_dim,
+            2 => batch * (3 + args.seq as usize) * conv_dim,
             _ => 0,
         };
         let mut writes = vec![ByteRange::new(
@@ -4483,7 +4484,7 @@ pub(crate) fn hazard_io(
             (dst_elems + ckpt_elems + conv_out_elems) * 4,
         )];
         if args.use_scan_carry != 0 {
-            let st_bytes = args.nv as usize * n_state * n_state * 4;
+            let st_bytes = batch * args.nv as usize * n_state * n_state * 4;
             let st_off = args.state_off as usize * 4;
             reads.push(ByteRange::new(st_off, st_bytes));
             if args.save_checkpoints == 0 {

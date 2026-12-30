@@ -5169,8 +5169,10 @@ impl ThunkSchedule {
                     };
                     let dst_byte = off(node.id);
                     let dst_off = (dst_byte / 4) as u64;
+                    let batch = spec.batch.max(1);
                     let out_elems =
-                        (spec.seq * spec.nv * crate::qwen4_prep::QWEN4_GDN_STATE_SIZE) as u64;
+                        (batch * spec.seq * spec.nv * crate::qwen4_prep::QWEN4_GDN_STATE_SIZE)
+                            as u64;
                     let ckpt_elems = if spec.save_checkpoints {
                         out_elems * crate::qwen4_prep::QWEN4_GDN_STATE_SIZE as u64
                     } else {
@@ -5203,7 +5205,7 @@ impl ThunkSchedule {
                             has_pad: u32::from(spec.has_pad),
                             eps: spec.eps,
                             save_checkpoints: u32::from(spec.save_checkpoints),
-                            _pad: 0,
+                            batch: batch as u32,
                         },
                     }
                 }
