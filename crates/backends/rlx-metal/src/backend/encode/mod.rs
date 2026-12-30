@@ -2540,11 +2540,13 @@ impl MetalExecutable {
                             &mut cmd_buf,
                             &mut enc,
                             &mut deferred_host,
+                            &mut pending_collectives,
                             &mut trace_cbs,
                         );
                         if let Some(active) = enc.take() {
                             active.end_encoding();
                         }
+                        drain_pending_collectives(&mut pending_collectives);
                         trace_sync!(Some(idx));
                         cmd_buf.commit();
         crate::device::touch_queue_activity();
@@ -2590,11 +2592,13 @@ impl MetalExecutable {
                             &mut cmd_buf,
                             &mut enc,
                             &mut deferred_host,
+                            &mut pending_collectives,
                             &mut trace_cbs,
                         );
                         if let Some(active) = enc.take() {
                             active.end_encoding();
                         }
+                        drain_pending_collectives(&mut pending_collectives);
                         trace_sync!(Some(idx));
                         cmd_buf.commit();
         crate::device::touch_queue_activity();
