@@ -1428,12 +1428,12 @@ impl HirGraphExt for HirMut<'_> {
     }
 
     fn eq(&mut self, lhs: HirNodeId, rhs: HirNodeId) -> HirNodeId {
-        let s = shape::binary_shape(self.shape(lhs), self.shape(rhs)).expect("eq shape inference");
+        let s = shape::compare_shape(self.shape(lhs), self.shape(rhs)).expect("eq shape inference");
         self.0.mir(Op::Compare(CmpOp::Eq), vec![lhs, rhs], s)
     }
 
     fn lt(&mut self, lhs: HirNodeId, rhs: HirNodeId) -> HirNodeId {
-        let s = shape::binary_shape(self.shape(lhs), self.shape(rhs)).expect("lt shape inference");
+        let s = shape::compare_shape(self.shape(lhs), self.shape(rhs)).expect("lt shape inference");
         self.0.mir(Op::Compare(CmpOp::Lt), vec![lhs, rhs], s)
     }
 
