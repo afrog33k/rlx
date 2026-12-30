@@ -516,6 +516,11 @@ mtl_obj!(
     ResidencySet,
     ResidencySetRef
 );
+mtl_obj!(
+    /// `MTLSharedEvent`.
+    SharedEvent,
+    SharedEventRef
+);
 
 // ---------------------------------------------------------------------------
 // Device
@@ -815,6 +820,28 @@ impl DeviceRef {
             }
         }
     }
+
+    /// `newSharedEvent` — +1, or `None` if allocation failed.
+    pub fn new_shared_event(&self) -> Option<SharedEvent> {
+        unsafe {
+            let ptr: *mut Object = msg_send![self.as_ptr(), newSharedEvent];
+            (!ptr.is_null()).then(|| SharedEvent::from_retained(ptr))
+        }
+    }
+}
+
+impl SharedEventRef {
+    #[inline]
+    pub fn signaled_value(&self) -> u64 {
+        unsafe { msg_send![self.as_ptr(), signaledValue] }
+    }
+
+    #[inline]
+    pub fn set_signaled_value(&self, value: u64) {
+        unsafe {
+            let _: () = msg_send![self.as_ptr(), setSignaledValue: value];
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -898,6 +925,20 @@ impl CommandBufferRef {
     pub fn wait_until_completed(&self) {
         unsafe {
             let _: () = msg_send![self.as_ptr(), waitUntilCompleted];
+        }
+    }
+
+    #[inline]
+    pub fn encode_signal_event(&self, event: &SharedEventRef, value: u64) {
+        unsafe {
+            let _: () = msg_send![self.as_ptr(), encodeSignalEvent: event.as_ptr() value: value];
+        }
+    }
+
+    #[inline]
+    pub fn encode_wait_for_event(&self, event: &SharedEventRef, value: u64) {
+        unsafe {
+            let _: () = msg_send![self.as_ptr(), encodeWaitForEvent: event.as_ptr() value: value];
         }
     }
 
@@ -1143,11 +1184,7 @@ impl BlitCommandEncoderRef {
     }
 
     /// `optimizeIndirectCommandBuffer:withRange:`.
-    pub fn optimize_indirect_command_buffer(
-        &self,
-        icb: &IndirectCommandBufferRef,
-        range: NSRange,
-    ) {
+    pub fn optimize_indirect_command_buffer(&self, icb: &IndirectCommandBufferRef, range: NSRange) {
         unsafe {
             let _: () = msg_send![self.as_ptr(),
                 optimizeIndirectCommandBuffer: icb.as_ptr()
@@ -1747,6 +1784,7 @@ mod tests {
             "MTLDevice",
             &[
                 "newCommandQueue",
+                "newSharedEvent",
                 "newBufferWithLength:options:",
                 "newBufferWithBytes:length:options:",
                 "newBufferWithBytesNoCopy:length:options:deallocator:",
@@ -1774,10 +1812,19 @@ mod tests {
                 "computeCommandEncoderWithDispatchType:",
                 "computeCommandEncoder",
                 "blitCommandEncoder",
+                "encodeSignalEvent:value:",
+                "encodeWaitForEvent:value:",
                 "commit",
                 "waitUntilCompleted",
                 "status",
             ],
+        );
+
+        let ev = device.new_shared_event().expect("newSharedEvent");
+        check(
+            ev.as_ptr(),
+            "MTLSharedEvent",
+            &["signaledValue", "setSignaledValue:"],
         );
 
         let enc = cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Serial);

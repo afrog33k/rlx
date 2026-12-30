@@ -697,6 +697,18 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
         .then_some(1),
         // `copy_f32` takes `ulong` offsets in constants: no 4 GiB limit.
         Thunk::Copy { dt, .. } => f32_dt(dt).then_some(1),
+        Thunk::Compare {
+            lhs, rhs, dst, len, ..
+        } => (*len > 0 && off_ok(lhs) && off_ok(rhs) && off_ok(dst)).then_some(1),
+        Thunk::Where {
+            cond,
+            on_true,
+            on_false,
+            dst,
+            len,
+            ..
+        } => (*len > 0 && off_ok(cond) && off_ok(on_true) && off_ok(on_false) && off_ok(dst))
+            .then_some(1),
         // The four below bind their operand offsets directly.
         Thunk::LayerNorm {
             src, g, b, dst, dt, ..
@@ -4227,7 +4239,7 @@ fn encode_thunk_into_icb(
     k: &IcbKernels,
     skip_small_moe_route: bool,
 ) {
-    use rlx_ir::op::{Activation, BinaryOp};
+    use rlx_ir::op::{Activation, BinaryOp, CmpOp};
 
     // Helper: write a sequence of u32s into `constants_buf` starting at
     // `cb_off`, return the byte offset of slot `i`.
@@ -4542,7 +4554,100 @@ fn encode_thunk_into_icb(
             cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_u64(0));
             cmd.set_kernel_buffer(2, Some(&**constants_buf), cb_u64(1));
             cmd.set_kernel_buffer(3, Some(&**constants_buf), cb_at(16));
-            let tg_w = k.copy_f32.thread_execution_width().min(*len as u64);
+                let tg_w = k.copy_f32.thread_execution_width().min(*len as u64);
+            cmd.concurrent_dispatch_threads(
+                MTLSize {
+                    width: *len as u64,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: tg_w,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        }
+        Thunk::Compare {
+            lhs,
+            rhs,
+            dst,
+            len,
+            op,
+            lhs_scalar,
+            rhs_scalar,
+        } => {
+            let op_kind: u32 = match op {
+                CmpOp::Eq => 0,
+                CmpOp::Ne => 1,
+                CmpOp::Lt => 2,
+                CmpOp::Le => 3,
+                CmpOp::Gt => 4,
+                CmpOp::Ge => 5,
+            };
+            let bcast = *lhs_scalar || *rhs_scalar;
+            let flags: u32 = u32::from(*lhs_scalar) | (u32::from(*rhs_scalar) << 1);
+            write_u32s(&[*len, op_kind, flags]);
+            let pipelines = crate::kernels::kernels();
+            let p = if bcast {
+                pipelines.elem_compare_bcast.icb()
+            } else {
+                pipelines.elem_compare.icb()
+            };
+            cmd.set_compute_pipeline_state(p);
+            cmd.set_kernel_buffer(0, Some(&**arena), *lhs as u64);
+            cmd.set_kernel_buffer(1, Some(&**arena), *rhs as u64);
+            cmd.set_kernel_buffer(2, Some(&**arena), *dst as u64);
+            cmd.set_kernel_buffer(3, Some(&**constants_buf), cb_arg(0));
+            cmd.set_kernel_buffer(4, Some(&**constants_buf), cb_arg(1));
+            if bcast {
+                cmd.set_kernel_buffer(5, Some(&**constants_buf), cb_arg(2));
+            }
+            let tg_w = p.thread_execution_width().min(*len as u64).max(1);
+            cmd.concurrent_dispatch_threads(
+                MTLSize {
+                    width: *len as u64,
+                    height: 1,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: tg_w,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+        }
+        Thunk::Where {
+            cond,
+            on_true,
+            on_false,
+            dst,
+            len,
+            cond_scalar,
+            true_scalar,
+            false_scalar,
+        } => {
+            let bcast = *cond_scalar || *true_scalar || *false_scalar;
+            let flags: u32 = u32::from(*cond_scalar)
+                | (u32::from(*true_scalar) << 1)
+                | (u32::from(*false_scalar) << 2);
+            write_u32s(&[*len, flags]);
+            let pipelines = crate::kernels::kernels();
+            let p = if bcast {
+                pipelines.elem_where_bcast.icb()
+            } else {
+                pipelines.elem_where.icb()
+            };
+            cmd.set_compute_pipeline_state(p);
+            cmd.set_kernel_buffer(0, Some(&**arena), *cond as u64);
+            cmd.set_kernel_buffer(1, Some(&**arena), *on_true as u64);
+            cmd.set_kernel_buffer(2, Some(&**arena), *on_false as u64);
+            cmd.set_kernel_buffer(3, Some(&**arena), *dst as u64);
+            cmd.set_kernel_buffer(4, Some(&**constants_buf), cb_arg(0));
+            if bcast {
+                cmd.set_kernel_buffer(5, Some(&**constants_buf), cb_arg(1));
+            }
+            let tg_w = p.thread_execution_width().min(*len as u64).max(1);
             cmd.concurrent_dispatch_threads(
                 MTLSize {
                     width: *len as u64,

@@ -100,6 +100,11 @@ pub struct MetalExecutable {
     /// `sync_pending`. Used by callers that pipeline multiple commits
     /// to amortize the GPU sync latency (~150µs/commit on Apple Silicon).
     pending_cmd_bufs: Vec<crate::mtl::CommandBuffer>,
+    /// Shared event used to pipeline host `collective.*` ops across command buffers
+    /// without stalling every layer on `waitUntilCompleted()`.
+    shared_event: Option<crate::mtl::SharedEvent>,
+    /// Monotonically increasing signal/wait counter for `shared_event`.
+    shared_event_val: std::cell::Cell<u64>,
     /// Active-extent hint (`Some((actual, upper))`) for L1 bucketed
     /// dispatch. When set AND every thunk in `schedule` is in the
     /// safe set, `encode_commit` bypasses MPSGraph + ICB segments

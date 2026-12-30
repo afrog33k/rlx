@@ -1465,6 +1465,20 @@ impl MetalExecutable {
         .build_plan()
         .expect("rlx-metal: valid sdpa kernel plan");
 
+        let has_collective = schedule.thunks.iter().any(|t| {
+            matches!(
+                t,
+                crate::thunk::Thunk::CustomOp { kernel, .. }
+                    if kernel.name().starts_with("collective.")
+            )
+        });
+        let shared_event = if has_collective {
+            let dev_ref = metal_device().expect("Metal device required");
+            dev_ref.device.new_shared_event()
+        } else {
+            None
+        };
+
         let mut me = Self {
             sdpa_kernel_plan,
             sdpa_tune_winners: std::cell::RefCell::new(HashMap::new()),
@@ -1496,6 +1510,8 @@ impl MetalExecutable {
             residency_set: None,
             residency_dirty: true,
             pending_cmd_bufs: Vec::new(),
+            shared_event,
+            shared_event_val: std::cell::Cell::new(0),
             active_extent: None,
             max_matmul_flops,
             has_bf16_matmul,
