@@ -47,6 +47,7 @@ pub mod mdns;
 pub mod mpi_transport;
 pub mod net;
 pub mod node;
+pub mod rdma_transport;
 pub mod rendezvous;
 pub mod stream;
 pub mod symmetric;
@@ -70,6 +71,12 @@ pub use net::{DEFAULT_HEAP_BYTES, NetTransport, TcpTransport, ThunderboltTranspo
 pub use node::{
     Node, NodeTransport, RANK_UNASSIGNED, Topology, announce_coordinator, discover_coordinator,
     discover_peers, local_ip, resolve_addr,
+};
+#[cfg(feature = "rdma")]
+pub use rdma_transport::{NativeRdmaChannel, list_rdma_devices};
+pub use rdma_transport::{
+    InMemoryRdmaChannel, InMemoryRdmaFabric, RdmaChannel, RdmaConfig, RdmaQpType, RdmaTransport,
+    RdmaWireInfo,
 };
 pub use stream::{CommandStream, SyncStream};
 pub use symmetric::{

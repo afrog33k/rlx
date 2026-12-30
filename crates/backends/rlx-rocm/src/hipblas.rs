@@ -66,18 +66,20 @@ pub enum HipblasDatatype {
     R16BF = 14, // bfloat16
 }
 
-/// `hipblasComputeType_t`.
-///   COMPUTE_32F          = 0   plain f32
-///   COMPUTE_32F_FAST_16F = 75  f16 inputs + f32 accumulator
-///   COMPUTE_32F_FAST_16BF= 76  bf16 inputs + f32 accumulator
-///   COMPUTE_32F_FAST_TF32= 74  TF32 (matrix-core) for f32 inputs
+/// `hipblasComputeType_t` (from `/usr/include/hipblas-common/hipblas-common.h`).
+///   HIPBLAS_COMPUTE_16F           = 0   f16 compute
+///   HIPBLAS_COMPUTE_32F           = 2   f32 compute (at least 32-bit precision)
+///   HIPBLAS_COMPUTE_32F_PEDANTIC  = 3   exact f32 compute
+///   HIPBLAS_COMPUTE_32F_FAST_16F  = 4   f32 input using f16 compute
+///   HIPBLAS_COMPUTE_32F_FAST_16BF = 5   f32 input using bf16 compute
+///   HIPBLAS_COMPUTE_32F_FAST_TF32 = 6   f32 input using TF32 compute
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub enum HipblasComputeType {
-    F32 = 0,
-    F32FastTF32 = 74,
-    F32Fast16F = 75,
-    F32Fast16BF = 76,
+    F32 = 2,
+    F32Fast16F = 4,
+    F32Fast16BF = 5,
+    F32FastTF32 = 6,
 }
 
 /// `hipblasGemmAlgo_t::HIPBLAS_GEMM_DEFAULT`.

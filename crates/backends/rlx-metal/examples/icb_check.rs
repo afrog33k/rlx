@@ -66,7 +66,7 @@ fn main() {
     ];
 
     eprintln!("[check] try_compile");
-    let segment = icb::try_compile(&thunks, &buf, &dev.device).expect("compiles");
+    let segment = icb::try_compile(&thunks, &buf, None, &dev.device).expect("compiles");
     eprintln!("[check] ICB built: {} commands", segment.command_count);
 
     // Run the ICB.
@@ -75,7 +75,7 @@ fn main() {
     eprintln!("[check] new compute encoder");
     let enc = cb.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
     eprintln!("[check] execute_on");
-    segment.execute_on(enc, &buf);
+    segment.execute_on(enc, &buf, None);
     eprintln!("[check] end_encoding");
     enc.end_encoding();
     eprintln!("[check] commit");

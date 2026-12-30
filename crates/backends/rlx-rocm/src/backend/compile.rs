@@ -7271,7 +7271,12 @@ fn prewarm_schedule(
                 }
             }
             Step::DequantMatmulGguf {
-                m, k, scheme_id, ..
+                m,
+                k,
+                n,
+                scheme_id,
+                w_byte_off,
+                ..
             } => {
                 if crate::kreg_hook::enabled() {
                     did_kreg = true;
@@ -7280,6 +7285,16 @@ fn prewarm_schedule(
                     *m as usize,
                     *k as usize,
                 ) {
+                    if crate::gguf_gpu::rocm_sota_decode_enabled()
+                        && crate::gguf_gpu::rocm_sota_decode_scheme_ok(
+                            *scheme_id,
+                            *k as usize,
+                            *w_byte_off as usize,
+                        )
+                        && *n >= 32
+                    {
+                        let _ = dequant_decode_rocm_kernel(ctx, 1, *scheme_id, "dec_dense_m1_s");
+                    }
                     if !did_gguf_gemv_m1 {
                         did_gguf_gemv_m1 = true;
                         let _ = dequant_matmul_gguf_gemv_elem_kernel(ctx);
@@ -7296,11 +7311,33 @@ fn prewarm_schedule(
                         }
                         _ => {}
                     }
+                } else if crate::gguf_gpu::supports_gguf_verify_wmma(
+                    *scheme_id,
+                    *m as usize,
+                    *k as usize,
+                ) {
+                    let _ = gguf_wmma_specialized_kernel(
+                        ctx,
+                        3,
+                        *scheme_id,
+                        "gguf_verify_wmma_f16_s",
+                    );
                 } else if crate::gguf_gpu::gguf_gemv_rows_supported(
                     *scheme_id,
                     *m as usize,
                     *k as usize,
                 ) {
+                    if crate::gguf_gpu::rocm_sota_decode_enabled()
+                        && crate::gguf_gpu::rocm_sota_decode_scheme_ok(
+                            *scheme_id,
+                            *k as usize,
+                            *w_byte_off as usize,
+                        )
+                        && *m <= 8
+                        && *n >= 32
+                    {
+                        let _ = dequant_decode_rocm_kernel(ctx, 6, *scheme_id, "dec_dense_rows_s");
+                    }
                     if !did_gguf_gemv_rows {
                         did_gguf_gemv_rows = true;
                         let _ = dequant_matmul_gguf_gemv_rows_kernel(ctx);
@@ -7316,6 +7353,35 @@ fn prewarm_schedule(
                         }
                         _ => {}
                     }
+                } else if crate::gguf_gpu::supports_gguf_dense_f16_blas(
+                    *scheme_id,
+                    *m as usize,
+                    *k as usize,
+                    *n as usize,
+                ) {
+                    let _ =
+                        gguf_wmma_specialized_kernel(ctx, 7, *scheme_id, "dequant_gguf_to_f16_s");
+                    let _ = gguf_cast_f32_to_f16_vec_kernel(ctx);
+                } else if crate::gguf_gpu::supports_gguf_dense_wmma(
+                    *scheme_id,
+                    *m as usize,
+                    *k as usize,
+                ) {
+                    if *n <= 32 && *m >= 64 {
+                        let _ = gguf_wmma_specialized_kernel(
+                            ctx,
+                            2,
+                            *scheme_id,
+                            "gguf_dense_skinny_wmma_f16_s",
+                        );
+                    } else {
+                        let _ = gguf_wmma_specialized_kernel(
+                            ctx,
+                            1,
+                            *scheme_id,
+                            "gguf_dense_wmma_f16_s",
+                        );
+                    }
                 } else if !did_gguf_dequant {
                     did_gguf_dequant = true;
                     let _ = dequant_gguf_kernel(ctx);
@@ -7323,17 +7389,34 @@ fn prewarm_schedule(
                 }
             }
             Step::DequantMatmulGgufMulti {
+                m,
                 k,
                 scheme_id,
                 mode,
                 ns,
+                w_byte_offs,
                 ..
             } => {
                 if *mode == 1 {
                     let _ = dequant_matmul_gguf_q8_0_col_swiglu_kernel(ctx);
                 } else {
                     let total_n = ns[0] + ns[1] + ns[2];
-                    if *scheme_id == 20 && total_n <= 512 && (*k as usize).is_multiple_of(2048) {
+                    if *scheme_id == 20 && total_n <= 256 && (*k as usize).is_multiple_of(2048) {
+                        let _ = dequant_matmul_gguf_q8_0_col_multi_kernel(ctx);
+                    } else if *m == 1
+                        && crate::gguf_gpu::rocm_sota_decode_scheme_ok(
+                            *scheme_id,
+                            *k as usize,
+                            w_byte_offs[0] as usize,
+                        )
+                    {
+                        let _ = dequant_decode_rocm_kernel(
+                            ctx,
+                            2,
+                            *scheme_id,
+                            "dec_dense_multi_m1_s",
+                        );
+                    } else if *scheme_id == 20 && total_n <= 512 && (*k as usize).is_multiple_of(2048) {
                         let _ = dequant_matmul_gguf_q8_0_col_multi_kernel(ctx);
                     } else if *scheme_id == 20 {
                         let _ = dequant_matmul_gguf_q8_0_multi_kernel(ctx);
@@ -7351,11 +7434,54 @@ fn prewarm_schedule(
                     let _ = dequant_matmul_gguf_hc_collapse_q8_0_k256_kernel(ctx);
                 }
             }
-            Step::DequantGroupedSwiGluGguf { m, .. } => {
-                let _ = dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_strided_kernel(ctx);
-                if *m > 8 && *m <= 128 {
-                    let _ = moe_dedup_bucket_kernel(ctx);
-                    let _ = dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_dedup_kernel(ctx);
+            Step::DequantGroupedSwiGluGguf {
+                m,
+                k,
+                num_experts,
+                scheme_id,
+                w_gate_byte_off,
+                ..
+            } => {
+                if crate::gguf_gpu::supports_gguf_grouped_wmma(
+                    *scheme_id,
+                    *m as usize,
+                    *k as usize,
+                    *num_experts as usize,
+                ) {
+                    let _ = gguf_grouped_plan_buf_kernel(ctx);
+                    let _ = gguf_wmma_specialized_kernel(
+                        ctx,
+                        6,
+                        *scheme_id,
+                        "gguf_grouped_swiglu_wmma_f16_s",
+                    );
+                    let plan_u32 = crate::gguf_gpu::grouped_wmma_scratch_bytes(
+                        *m as usize,
+                        *num_experts as usize,
+                    ) / std::mem::size_of::<u32>();
+                    let _ = ctx.grouped_plan_scratch_ptr(plan_u32);
+                } else {
+                    if crate::gguf_gpu::rocm_sota_decode_scheme_ok(
+                        *scheme_id,
+                        *k as usize,
+                        *w_gate_byte_off as usize,
+                    ) {
+                        let _ = dequant_decode_rocm_kernel(
+                            ctx,
+                            4,
+                            *scheme_id,
+                            "dec_routed_swiglu_s",
+                        );
+                    }
+                    if *scheme_id == 7 {
+                        let _ =
+                            dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_strided_kernel(ctx);
+                        if *m > 8 && *m <= 128 {
+                            let _ = moe_dedup_bucket_kernel(ctx);
+                            let _ =
+                                dequant_grouped_matmul_gguf_routed_iq4_xs_swiglu_dedup_kernel(ctx);
+                        }
+                    }
                 }
             }
             Step::DequantGroupedSwiGluRideQ8Gguf { m, .. } => {
@@ -7369,8 +7495,23 @@ fn prewarm_schedule(
                     );
                 }
             }
-            Step::DequantGroupedMoeCombineGguf { .. } => {
-                let _ = dequant_grouped_matmul_gguf_routed_q4_k_k512_combine_kernel(ctx);
+            Step::DequantGroupedMoeCombineGguf {
+                k,
+                scheme_id,
+                w_byte_off,
+                ..
+            } => {
+                if crate::gguf_gpu::rocm_sota_decode_scheme_ok(
+                    *scheme_id,
+                    *k as usize,
+                    *w_byte_off as usize,
+                ) {
+                    let _ =
+                        dequant_decode_rocm_kernel(ctx, 5, *scheme_id, "dec_routed_combine_s");
+                }
+                if *scheme_id == 0 && *k == 512 {
+                    let _ = dequant_grouped_matmul_gguf_routed_q4_k_k512_combine_kernel(ctx);
+                }
             }
             Step::DequantGroupedMoeCombineRideQ8Gguf { .. } => {
                 let _ =
@@ -7396,7 +7537,13 @@ fn prewarm_schedule(
                 let _ = argmax_block_kernel(ctx);
             }
             Step::DequantGroupedMatmulGguf {
-                m, k, n, scheme_id, ..
+                m,
+                k,
+                n,
+                num_experts,
+                scheme_id,
+                w_byte_off,
+                ..
             } => {
                 if *scheme_id == 0 && *k == 512 && *n >= 16 && *m > 8 && *m <= 128 {
                     let _ = moe_dedup_bucket_kernel(ctx);
@@ -7404,6 +7551,34 @@ fn prewarm_schedule(
                 }
                 if crate::kreg_hook::enabled() {
                     did_kreg = true;
+                } else if crate::gguf_gpu::supports_gguf_grouped_wmma(
+                    *scheme_id,
+                    *m as usize,
+                    *k as usize,
+                    *num_experts as usize,
+                ) {
+                    let _ = gguf_grouped_plan_buf_kernel(ctx);
+                    let _ = gguf_wmma_specialized_kernel(
+                        ctx,
+                        5,
+                        *scheme_id,
+                        "gguf_grouped_wmma_f16_s",
+                    );
+                    let plan_u32 = crate::gguf_gpu::grouped_wmma_scratch_bytes(
+                        *m as usize,
+                        *num_experts as usize,
+                    ) / std::mem::size_of::<u32>();
+                    let _ = ctx.grouped_plan_scratch_ptr(plan_u32);
+                } else if !crate::gguf_gpu::gguf_routed_env_disabled()
+                    && crate::gguf_gpu::rocm_sota_decode_enabled()
+                    && crate::gguf_gpu::rocm_sota_decode_scheme_ok(
+                        *scheme_id,
+                        *k as usize,
+                        *w_byte_off as usize,
+                    )
+                {
+                    let _ =
+                        dequant_decode_rocm_kernel(ctx, 3, *scheme_id, "dec_routed_strided_s");
                 } else if !did_grouped_gguf {
                     did_grouped_gguf = true;
                     let _ = dequant_gguf_indexed_kernel(ctx);
@@ -7434,12 +7609,30 @@ fn prewarm_schedule(
                 }
             }
             Step::GatedDeltaNet {
+                batch,
+                seq,
+                heads,
                 use_carry,
                 state_size,
+                gate_per_channel,
                 save_checkpoints,
                 v_row_stride,
                 ..
             } if *v_row_stride != 0 && super::step::gdn_on_device(*use_carry, *state_size) => {
+                if !*save_checkpoints {
+                    let _ = crate::gguf_gpu::supports_gdn_chunk32_wmma(
+                        *batch as usize,
+                        *seq as usize,
+                        *heads as usize,
+                        *state_size as usize,
+                        *gate_per_channel,
+                        *save_checkpoints,
+                    )
+                    .then(|| {
+                        let _ = gdn_chunk32_wmma_prep_kernel(ctx);
+                        let _ = gdn_chunk32_wmma_recur_kernel(ctx);
+                    });
+                }
                 if *save_checkpoints {
                     let _ = gated_delta_net_ckpt_strided_kernel(ctx);
                 } else {
@@ -7476,9 +7669,45 @@ fn prewarm_schedule(
             Step::GroupedMatmul { .. } => {
                 let _ = grouped_matmul_kernel(ctx);
             }
-            Step::Attention { kv_group_size, .. } if *kv_group_size > 1 => {
-                let _ = attention_warp_gqa_kernel(ctx);
-                let _ = attention_warp_split_gqa_kernel(ctx);
+            Step::Attention {
+                batch,
+                heads,
+                seq_q,
+                seq_k,
+                head_dim,
+                kv_group_size,
+                ..
+            } => {
+                if crate::gguf_gpu::supports_attention_wmma_prefill(*seq_q, *head_dim) {
+                    let _ = attention_wmma_prefill_kernel(ctx, *head_dim);
+                } else if crate::gguf_gpu::supports_attention_gqa_decode(
+                    *batch,
+                    *heads,
+                    *seq_q,
+                    *seq_k,
+                    *head_dim,
+                    *kv_group_size,
+                ) {
+                    let _ = attention_gqa_decode_splitk_kernel(ctx);
+                    let _ = attention_gqa_decode_reduce_kernel(ctx);
+                    // Pre-allocate decode scratch before HIP graph capture!
+                    let gsz = (*kv_group_size).max(1);
+                    let y_blocks = (*batch) * (*heads / gsz) * gsz.div_ceil(8) * (*seq_q);
+                    let num_splits = 64u32
+                        .div_ceil(y_blocks.max(1))
+                        .min((*seq_k).div_ceil(32).max(1))
+                        .clamp(1, 64);
+                    let need_f32 = (*batch as usize)
+                        * (*heads as usize)
+                        * (*seq_q as usize)
+                        * (num_splits as usize)
+                        * (*head_dim as usize + 2);
+                    let _ = ctx.attn_decode_scratch_ptr(need_f32);
+                }
+                if *kv_group_size > 1 {
+                    let _ = attention_warp_gqa_kernel(ctx);
+                    let _ = attention_warp_split_gqa_kernel(ctx);
+                }
             }
             Step::Qwen4HcCombineRmsNorm { .. } => {
                 let _ = qwen4_hc_combine_rms_norm_kernel(ctx);

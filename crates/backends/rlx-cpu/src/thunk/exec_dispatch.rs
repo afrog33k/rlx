@@ -4050,19 +4050,23 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                     let out = sl_mut(*dst, base, m * n);
 
                     // Counting-sort tokens by their assigned expert.
-                    // counts[e] = how many tokens routed to expert e.
-                    let mut counts = vec![0usize; num_experts];
-                    for i in 0..m {
-                        let e = ids[i] as usize;
-                        debug_assert!(
-                            e < num_experts,
-                            "expert_idx out of range: {e} >= {num_experts}"
-                        );
-                        counts[e] += 1;
+                    // Out-of-range expert indices route to bucket `num_experts`
+                    // (skipped in compute; `packed_out` stays 0.0f).
+                    let bucket = |raw: f32| -> usize {
+                        if raw.is_finite() && raw >= 0.0 {
+                            let e = raw as usize;
+                            if e < num_experts { e } else { num_experts }
+                        } else {
+                            num_experts
+                        }
+                    };
+                    let mut counts = vec![0usize; num_experts + 1];
+                    for &raw in &ids[..m] {
+                        counts[bucket(raw)] += 1;
                     }
                     // Cumulative offsets into the packed buffer.
-                    let mut offsets = vec![0usize; num_experts + 1];
-                    for e in 0..num_experts {
+                    let mut offsets = vec![0usize; num_experts + 2];
+                    for e in 0..=num_experts {
                         offsets[e + 1] = offsets[e] + counts[e];
                     }
                     // Pack: each expert's rows land contiguously in `packed_in`.
@@ -4070,14 +4074,16 @@ fn execute_thunks_here(schedule: &ThunkSchedule, arena_buf: &mut [u8]) {
                     // unpermute step at the end.
                     let mut packed_in = vec![0f32; m * k_dim];
                     let mut original_pos = vec![0usize; m];
-                    let mut write_idx = vec![0usize; num_experts];
+                    let mut write_idx = vec![0usize; num_experts + 1];
                     for i in 0..m {
-                        let e = ids[i] as usize;
-                        let dst_row = offsets[e] + write_idx[e];
-                        packed_in[dst_row * k_dim..(dst_row + 1) * k_dim]
-                            .copy_from_slice(&inp[i * k_dim..(i + 1) * k_dim]);
+                        let b = bucket(ids[i]);
+                        let dst_row = offsets[b] + write_idx[b];
+                        if b < num_experts {
+                            packed_in[dst_row * k_dim..(dst_row + 1) * k_dim]
+                                .copy_from_slice(&inp[i * k_dim..(i + 1) * k_dim]);
+                        }
                         original_pos[dst_row] = i;
-                        write_idx[e] += 1;
+                        write_idx[b] += 1;
                     }
 
                     // One BLAS sgemm per expert. Skip experts with no

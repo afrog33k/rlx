@@ -180,6 +180,14 @@ impl Arena {
                     let src = std::slice::from_raw_parts(base as *const half::f16, len);
                     src.iter().map(|h| h.to_f32()).collect()
                 }
+                DType::I8 => {
+                    let src = std::slice::from_raw_parts(base as *const i8, len);
+                    src.iter().map(|&b| b as f32).collect()
+                }
+                DType::U8 => {
+                    let src = std::slice::from_raw_parts(base, len);
+                    src.iter().map(|&b| b as f32).collect()
+                }
                 // Host f32-lane interface for interleaved complex storage:
                 // C64 = 2 lanes/elem, C128 = 4 lanes/elem.
                 DType::C64 | DType::C128 => {
@@ -191,118 +199,113 @@ impl Arena {
         }
     }
 
+    /// Write `data` (truncating to `cap`) as `f32` into raw unified-memory
+    /// buffer pointer `base` using native storage format `dt`.
+    ///
+    /// # Safety
+    /// `base` must point to at least `len * elem_bytes` writable bytes.
+    pub(crate) unsafe fn write_f32_slice_to_ptr(
+        base: *mut u8,
+        dt: DType,
+        len: usize,
+        data: &[f32],
+        allow_rayon: bool,
+    ) {
+        if len == 0 {
+            return;
+        }
+        unsafe {
+            match dt {
+                DType::F32 | DType::C64 | DType::C128 | DType::F64 => {
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), base as *mut f32, len);
+                }
+                DType::F16 => {
+                    let dst = std::slice::from_raw_parts_mut(base as *mut half::f16, len);
+                    if allow_rayon && len >= 1 << 20 {
+                        use rayon::prelude::*;
+                        dst.par_iter_mut()
+                            .zip(&data[..len])
+                            .for_each(|(d, &v)| *d = half::f16::from_f32(v));
+                    } else {
+                        for (d, &v) in dst.iter_mut().zip(&data[..len]) {
+                            *d = half::f16::from_f32(v);
+                        }
+                    }
+                }
+                DType::BF16 => {
+                    let dst = std::slice::from_raw_parts_mut(base as *mut half::bf16, len);
+                    if allow_rayon && len >= 1 << 20 {
+                        use rayon::prelude::*;
+                        dst.par_iter_mut()
+                            .zip(&data[..len])
+                            .for_each(|(d, &v)| *d = half::bf16::from_f32(v));
+                    } else {
+                        for (d, &v) in dst.iter_mut().zip(&data[..len]) {
+                            *d = half::bf16::from_f32(v);
+                        }
+                    }
+                }
+                DType::I32 => {
+                    let dst = std::slice::from_raw_parts_mut(base as *mut i32, len);
+                    for (d, &v) in dst.iter_mut().zip(&data[..len]) {
+                        *d = v as i32;
+                    }
+                }
+                DType::I64 => {
+                    let dst = std::slice::from_raw_parts_mut(base as *mut i64, len);
+                    for (d, &v) in dst.iter_mut().zip(&data[..len]) {
+                        *d = v as i64;
+                    }
+                }
+                DType::U32 => {
+                    let dst = std::slice::from_raw_parts_mut(base as *mut u32, len);
+                    for (d, &v) in dst.iter_mut().zip(&data[..len]) {
+                        *d = v as u32;
+                    }
+                }
+                DType::I16 => {
+                    let dst = std::slice::from_raw_parts_mut(base as *mut i16, len);
+                    for (d, &v) in dst.iter_mut().zip(&data[..len]) {
+                        *d = v as i16;
+                    }
+                }
+                DType::I8 => {
+                    let dst = std::slice::from_raw_parts_mut(base as *mut i8, len);
+                    for (d, &v) in dst.iter_mut().zip(&data[..len]) {
+                        *d = v as i8;
+                    }
+                }
+                DType::U8 => {
+                    let dst = std::slice::from_raw_parts_mut(base, len);
+                    for (d, &v) in dst.iter_mut().zip(&data[..len]) {
+                        *d = v as u8;
+                    }
+                }
+                DType::Bool => {
+                    let dst = std::slice::from_raw_parts_mut(base, len);
+                    for (d, &v) in dst.iter_mut().zip(&data[..len]) {
+                        *d = if v != 0.0 { 1 } else { 0 };
+                    }
+                }
+            }
+        }
+    }
+
     /// Write f32 data, converting to the node's native dtype.
     /// Used at graph input/param boundary.
     pub fn write_from_f32(&mut self, id: NodeId, data: &[f32]) {
         let dt = self.dtype(id);
         let off = self.byte_offset(id);
         let cap = *self.element_counts.get(&id).unwrap_or(&0);
+        let lane_cap = match dt {
+            DType::C64 | DType::C128 => cap * (dt.size_bytes() / 4).max(1),
+            DType::F64 => cap * 2,
+            _ => cap,
+        };
+        let len = data.len().min(lane_cap);
         unsafe {
             let base = (self.buffer.contents() as *mut u8).add(off);
-            match dt {
-                DType::F32 => {
-                    let len = data.len().min(cap);
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), base as *mut f32, len);
-                }
-                DType::F16 => {
-                    let len = data.len().min(cap);
-                    let dst = std::slice::from_raw_parts_mut(base as *mut half::f16, len);
-                    if len >= 1 << 20 {
-                        use rayon::prelude::*;
-                        dst.par_iter_mut()
-                            .zip(&data[..len])
-                            .for_each(|(d, &v)| *d = half::f16::from_f32(v));
-                    } else {
-                        for (i, &v) in data.iter().take(len).enumerate() {
-                            dst[i] = half::f16::from_f32(v);
-                        }
-                    }
-                }
-                DType::BF16 => {
-                    // Parallel f32→bf16 for large params (MXFP4 expert scales:
-                    // ~20M elem/param, serial was ~190ms each = the dominant expert
-                    // upload cost). Disjoint element writes into the unified-memory
-                    // arena → safe + bit-identical to the serial loop.
-                    let len = data.len().min(cap);
-                    let dst = std::slice::from_raw_parts_mut(base as *mut half::bf16, len);
-                    if len >= 1 << 20 {
-                        use rayon::prelude::*;
-                        dst.par_iter_mut()
-                            .zip(&data[..len])
-                            .for_each(|(d, &v)| *d = half::bf16::from_f32(v));
-                    } else {
-                        for (i, &v) in data.iter().take(len).enumerate() {
-                            dst[i] = half::bf16::from_f32(v);
-                        }
-                    }
-                }
-                // Integer-typed inputs (token IDs, position indices) get
-                // cast from f32 → int. The previous fallthrough memcpy
-                // bit-pattern-reinterpreted the floats as ints, which
-                // produced stable garbled-token streams from gather/take.
-                DType::I32 => {
-                    let len = data.len().min(cap);
-                    let dst = std::slice::from_raw_parts_mut(base as *mut i32, len);
-                    for (i, &v) in data.iter().take(len).enumerate() {
-                        dst[i] = v as i32;
-                    }
-                }
-                DType::I64 => {
-                    let len = data.len().min(cap);
-                    let dst = std::slice::from_raw_parts_mut(base as *mut i64, len);
-                    for (i, &v) in data.iter().take(len).enumerate() {
-                        dst[i] = v as i64;
-                    }
-                }
-                DType::U32 => {
-                    let len = data.len().min(cap);
-                    let dst = std::slice::from_raw_parts_mut(base as *mut u32, len);
-                    for (i, &v) in data.iter().take(len).enumerate() {
-                        dst[i] = v as u32;
-                    }
-                }
-                DType::I16 => {
-                    let len = data.len().min(cap);
-                    let dst = std::slice::from_raw_parts_mut(base as *mut i16, len);
-                    for (i, &v) in data.iter().take(len).enumerate() {
-                        dst[i] = v as i16;
-                    }
-                }
-                DType::I8 => {
-                    let len = data.len().min(cap);
-                    let dst = std::slice::from_raw_parts_mut(base as *mut i8, len);
-                    for (i, &v) in data.iter().take(len).enumerate() {
-                        dst[i] = v as i8;
-                    }
-                }
-                DType::U8 => {
-                    let len = data.len().min(cap);
-                    let dst = std::slice::from_raw_parts_mut(base, len);
-                    for (i, &v) in data.iter().take(len).enumerate() {
-                        dst[i] = v as u8;
-                    }
-                }
-                DType::Bool => {
-                    let len = data.len().min(cap);
-                    let dst = std::slice::from_raw_parts_mut(base, len);
-                    for (i, &v) in data.iter().take(len).enumerate() {
-                        dst[i] = if v != 0.0 { 1 } else { 0 };
-                    }
-                }
-                // Interleaved complex: host feeds f32 lanes (C64=2, C128=4
-                // per element). `cap` is the complex-element count.
-                DType::C64 | DType::C128 => {
-                    let lane_cap = cap * (dt.size_bytes() / 4).max(1);
-                    let len = data.len().min(lane_cap);
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), base as *mut f32, len);
-                }
-                // F64: two f32 lanes per element when fed via the f32 host path.
-                DType::F64 => {
-                    let lane_cap = cap * 2;
-                    let len = data.len().min(lane_cap);
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), base as *mut f32, len);
-                }
-            }
+            Self::write_f32_slice_to_ptr(base, dt, len, data, true);
         }
     }
 
@@ -346,6 +349,45 @@ impl Arena {
             let base = self.buffer.contents() as *mut u8;
             let src_p = base.add(src_off + src_elem * elem_bytes) as *const u8;
             let dst_p = base.add(dst_off + dst_elem * elem_bytes);
+            if !std::ptr::eq(src_p, dst_p) {
+                std::ptr::copy(src_p, dst_p, n * elem_bytes);
+            }
+        }
+    }
+
+    /// Copy `n` elements from `src` in `src_arena` (starting at element
+    /// `src_elem`) into `dst` in `self` (starting at `dst_elem`), bounded by both
+    /// node element counts and scaled by the element dtype width.
+    pub fn copy_node_f32_range_from(
+        &self,
+        dst: NodeId,
+        dst_elem: usize,
+        src_arena: &Arena,
+        src: NodeId,
+        src_elem: usize,
+        n: usize,
+    ) {
+        let dst_cap = *self.element_counts.get(&dst).unwrap_or(&0);
+        let src_cap = *src_arena.element_counts.get(&src).unwrap_or(&0);
+        if n == 0
+            || dst_elem.checked_add(n).is_none_or(|e| e > dst_cap)
+            || src_elem.checked_add(n).is_none_or(|e| e > src_cap)
+        {
+            return;
+        }
+        let elem_bytes = self.dtype(dst).size_bytes().max(1);
+        debug_assert_eq!(
+            self.dtype(dst),
+            src_arena.dtype(src),
+            "copy_node_f32_range_from: src/dst dtype mismatch"
+        );
+        let dst_off = self.byte_offset(dst);
+        let src_off = src_arena.byte_offset(src);
+        unsafe {
+            let src_base = src_arena.buffer.contents() as *const u8;
+            let dst_base = self.buffer.contents() as *mut u8;
+            let src_p = src_base.add(src_off + src_elem * elem_bytes);
+            let dst_p = dst_base.add(dst_off + dst_elem * elem_bytes);
             if !std::ptr::eq(src_p, dst_p) {
                 std::ptr::copy(src_p, dst_p, n * elem_bytes);
             }
@@ -419,8 +461,17 @@ impl Arena {
         }
     }
 
-    /// Copy a node's byte payload from another arena (packed param sharing).
-    pub fn copy_node_bytes_from(&self, dst: NodeId, src_arena: &Arena, src: NodeId) {
+    /// Copy up to `max_bytes` of a node's byte payload from another arena.
+    pub fn copy_node_bytes_prefix_from(
+        &self,
+        dst: NodeId,
+        src_arena: &Arena,
+        src: NodeId,
+        max_bytes: usize,
+    ) {
+        if max_bytes == 0 {
+            return;
+        }
         let dst_off = self.byte_offset(dst);
         let src_off = src_arena.byte_offset(src);
         let dst_cap = *self.element_counts.get(&dst).unwrap_or(&0);
@@ -429,15 +480,20 @@ impl Arena {
         if elems == 0 {
             return;
         }
-        // `element_counts` are ELEMENT counts, so scale by the dtype width to get
-        // bytes — otherwise an F32 param copies only 1 of every 4 bytes (a scalar
-        // scale becomes a denormal ≈0 → div-by-zero → NaN on a reused/cloned graph).
         let elem_size = self.dtype(dst).size_bytes().max(1);
-        let bytes = elems * elem_size;
+        let bytes = (elems * elem_size).min(max_bytes);
+        if bytes == 0 {
+            return;
+        }
         unsafe {
             let dst_base = self.buffer.contents() as *mut u8;
             let src_base = src_arena.buffer.contents() as *const u8;
             std::ptr::copy(src_base.add(src_off), dst_base.add(dst_off), bytes);
         }
+    }
+
+    /// Copy a node's byte payload from another arena (packed param sharing).
+    pub fn copy_node_bytes_from(&self, dst: NodeId, src_arena: &Arena, src: NodeId) {
+        self.copy_node_bytes_prefix_from(dst, src_arena, src, usize::MAX);
     }
 }

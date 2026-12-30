@@ -1282,3 +1282,23 @@ check-isa *ARGS:
 # `just ps5 run rlx --host <ps5-ip>`. See crates/backends/rlx-ps5/README.md.
 ps5 *ARGS:
     python3 crates/backends/rlx-ps5/scripts/ps5.py {{ARGS}}
+
+# ── Formal verification stack (TLA+, Dafny, Z3, Kani, Miri) ─────────
+# See `formal/THREAT_MODEL.md` and `skills/rlx-formal-verify/SKILL.md`.
+verify-formal:
+    python3 scripts/formal_verify.py --all --json-out formal/verification_receipt.json
+
+verify-tla:
+    python3 scripts/formal_verify.py --audit-holes --tla
+
+verify-dafny:
+    python3 scripts/formal_verify.py --audit-holes --dafny
+
+verify-smt:
+    python3 scripts/formal_verify.py --audit-holes --smt
+
+verify-kani:
+    python3 scripts/formal_verify.py --audit-holes --kani
+
+verify-miri:
+    python3 scripts/formal_verify.py --audit-holes --miri

@@ -307,9 +307,103 @@ fn pipeline(src: &[u8]) -> Result<ComputePipelineState, String> {
     Ok(p)
 }
 
+
+/// `pipeline`, but with `supportIndirectCommandBuffers = true` — a distinct
+/// object, because the plain one faults when bound to an
+/// `IndirectComputeCommand`. Same source, same precise-math options.
+fn pipeline_icb(src: &[u8]) -> Result<ComputePipelineState, String> {
+    static CACHE: Mutex<Option<HashMap<Vec<u8>, ComputePipelineState>>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if let Some(p) = cache.get(src) {
+        return Ok(p.clone());
+    }
+    let dev = crate::device::metal_device().ok_or("no Metal device")?;
+    let text = std::str::from_utf8(src).map_err(|e| e.to_string())?;
+    let opts = crate::mtl::CompileOptions::new();
+    opts.set_fast_math_enabled(false);
+    let lib = dev
+        .device
+        .new_library_with_source(text, &opts)
+        .map_err(|e| format!("{e:?}"))?;
+    let f = lib
+        .get_function("fused", None)
+        .map_err(|e| format!("{e:?}"))?;
+    let desc = crate::mtl::ComputePipelineDescriptor::new();
+    desc.set_support_indirect_command_buffers(true);
+    desc.set_compute_function(Some(&f));
+    let p = dev
+        .device
+        .new_compute_pipeline_state(&desc)
+        .map_err(|e| format!("{e:?}"))?;
+    cache.insert(src.to_vec(), p.clone());
+    Ok(p)
+}
+
 impl MetalGpuKernel for FusedKernel {
     fn name(&self) -> &str {
         NAME
+    }
+
+    fn supports_icb(&self) -> bool {
+        true
+    }
+
+    fn supports_64bit_offsets(&self) -> bool {
+        true
+    }
+
+    fn io_pure_output(&self) -> bool {
+        true
+    }
+
+    fn encode_icb(&self, d: &crate::op_registry::MetalIcbDispatch) -> Result<bool, String> {
+        let n_off = d.inputs.len() + 1;
+        if n_off * 8 + 4 > crate::icb::CONSTANTS_BYTES_PER_CMD {
+            return Ok(false);
+        }
+        if d.inputs
+            .iter()
+            .any(|(o, _)| crate::thunk::is_weight_off(*o))
+            || crate::thunk::is_weight_off(d.output.0)
+        {
+            return Ok(false);
+        }
+        let p = pipeline_icb(d.attrs)?;
+        let word = |bytes: usize| bytes as u64 / 4;
+        let mut off = Vec::with_capacity(n_off);
+        for (o, _) in d.inputs {
+            off.push(word(*o));
+        }
+        off.push(word(d.output.0));
+        let len = d.output.1;
+        let off_bytes = n_off * 8;
+        unsafe {
+            let base = d.constants.contents() as *mut u8;
+            let dst = base.add(d.cb_off) as *mut u64;
+            for (i, v) in off.iter().enumerate() {
+                *dst.add(i) = *v;
+            }
+            *(base.add(d.cb_off + off_bytes) as *mut u32) = len;
+        }
+        d.cmd.set_compute_pipeline_state(&p);
+        d.cmd.set_kernel_buffer(0, Some(d.arena), 0);
+        d.cmd.set_kernel_buffer(1, Some(d.constants), d.cb_off as u64);
+        d.cmd.set_kernel_buffer(2, Some(d.constants), (d.cb_off + off_bytes) as u64);
+        let w = p.thread_execution_width().max(1);
+        d.cmd.concurrent_dispatch_threads(
+            MTLSize {
+                width: len as u64,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: w * 4,
+                height: 1,
+                depth: 1,
+            },
+        );
+        Ok(true)
     }
 
     fn encode(&self, d: &MetalGpuDispatch) -> Result<(), String> {

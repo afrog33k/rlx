@@ -1,0 +1,172 @@
+{
+  "ok": true,
+  "hole_audit": {
+    "ok": true,
+    "scanned_files": 12,
+    "findings": []
+  },
+  "tla": {
+    "ok": true,
+    "skipped": false,
+    "specs": [
+      {
+        "spec": "PipelineParallel.tla",
+        "ok": true,
+        "seconds": 0.93,
+        "states_generated": 478,
+        "distinct_states": 219,
+        "returncode": 0,
+        "tail": []
+      },
+      {
+        "spec": "DisaggPrefillDecode.tla",
+        "ok": true,
+        "seconds": 0.77,
+        "states_generated": 41,
+        "distinct_states": 28,
+        "returncode": 0,
+        "tail": []
+      },
+      {
+        "spec": "ArenaScheduleSafety.tla",
+        "ok": true,
+        "seconds": 0.94,
+        "states_generated": 436,
+        "distinct_states": 122,
+        "returncode": 0,
+        "tail": []
+      }
+    ]
+  },
+  "dafny": {
+    "ok": true,
+    "skipped": false,
+    "modules": [
+      {
+        "module": "ArenaRangeAndPlan.dfy",
+        "ok": true,
+        "seconds": 1.89,
+        "verified": 13,
+        "errors": 0,
+        "timeouts": 0,
+        "tail": []
+      },
+      {
+        "module": "RollingRingAndPager.dfy",
+        "ok": true,
+        "seconds": 2.0,
+        "verified": 111,
+        "errors": 0,
+        "timeouts": 0,
+        "tail": []
+      },
+      {
+        "module": "SnapshotWireCodec.dfy",
+        "ok": true,
+        "seconds": 3.73,
+        "verified": 22,
+        "errors": 0,
+        "timeouts": 0,
+        "tail": []
+      }
+    ]
+  },
+  "smt": {
+    "ok": true,
+    "skipped": false,
+    "files": [
+      {
+        "file": "byte_range_bv64.smt2",
+        "ok": true,
+        "seconds": 0.36,
+        "unsat_checks": 5,
+        "expected_checks": 5,
+        "bad_lines": []
+      },
+      {
+        "file": "arena_copy_bv64.smt2",
+        "ok": true,
+        "seconds": 0.01,
+        "unsat_checks": 2,
+        "expected_checks": 2,
+        "bad_lines": []
+      },
+      {
+        "file": "ring_slice_bv64.smt2",
+        "ok": true,
+        "seconds": 0.1,
+        "unsat_checks": 3,
+        "expected_checks": 3,
+        "bad_lines": []
+      }
+    ]
+  },
+  "kani": {
+    "ok": true,
+    "skipped": false,
+    "packages": [
+      {
+        "package": "rlx-ir",
+        "ok": true,
+        "seconds": 52.31,
+        "harnesses_passed": 6,
+        "harnesses_failed": 0,
+        "tail": []
+      },
+      {
+        "package": "rlx-compile",
+        "ok": true,
+        "seconds": 2.3,
+        "harnesses_passed": 2,
+        "harnesses_failed": 0,
+        "tail": []
+      }
+    ]
+  },
+  "miri": {
+    "ok": true,
+    "skipped": false,
+    "runs": [
+      {
+        "target": "rlx-ir::bytes::tests",
+        "ok": true,
+        "seconds": 6.63,
+        "passed": 6,
+        "failed": 0,
+        "tail": []
+      },
+      {
+        "target": "rlx-ir::arena_range::tests",
+        "ok": true,
+        "seconds": 3.8,
+        "passed": 6,
+        "failed": 0,
+        "tail": []
+      },
+      {
+        "target": "rlx-ir::lowp_codec::tests",
+        "ok": true,
+        "seconds": 96.77,
+        "passed": 12,
+        "failed": 0,
+        "tail": []
+      },
+      {
+        "target": "rlx-runtime::lm::snapshot_wire_tests::roundtrip_without_extra_and_rejects_bad_frames",
+        "ok": true,
+        "seconds": 4.52,
+        "passed": 1,
+        "failed": 0,
+        "tail": []
+      },
+      {
+        "target": "rlx-runtime::lm::snapshot_wire_tests::roundtrip_bit_exact_with_extra_and_unaligned_decode",
+        "ok": true,
+        "seconds": 4.09,
+        "passed": 1,
+        "failed": 0,
+        "tail": []
+      }
+    ]
+  }
+}

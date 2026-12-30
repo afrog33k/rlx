@@ -54,6 +54,12 @@ mod ffi;
 #[cfg(all(target_vendor = "apple", not(target_os = "watchos")))]
 pub mod backend;
 
+#[cfg(all(target_vendor = "apple", not(target_os = "watchos"), feature = "experimental-raw-ane"))]
+pub mod raw_ane;
+
+#[cfg(all(target_vendor = "apple", not(target_os = "watchos"), feature = "experimental-raw-ane"))]
+pub mod dflash_ane;
+
 #[cfg(all(target_vendor = "apple", not(target_os = "watchos")))]
 pub use backend::{
     CoremlExecutable, default_compute_units, default_lower_options, promote_c64_to_interleaved_f32,

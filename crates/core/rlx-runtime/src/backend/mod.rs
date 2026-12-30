@@ -612,8 +612,62 @@ pub trait ExecutableGraph: Send {
         false
     }
 
+    /// GPU-resident input written only through device handles: zero the slot
+    /// and mark it resident, with no host mirror.
+    fn bind_gpu_handle_zeroed(&mut self, _name: &str) -> bool {
+        false
+    }
+
+    /// Mark input `name` resident on device without zeroing or writing its memory.
+    fn mark_gpu_handle_resident(&mut self, _name: &str) -> bool {
+        false
+    }
+
+    /// Bind a prefix slice (`data.len() <= cap`) into a resident GPU handle
+    /// without touching the remaining slot tail.
+    fn bind_gpu_handle_prefix(&mut self, _name: &str, _data: &[f32]) -> bool {
+        false
+    }
+
+    /// Batch-write prefix slices into disjoint resident GPU handles and mark
+    /// `mark_resident_only` handles resident in one call.
+    fn bind_gpu_handles_prefix_batch(
+        &mut self,
+        _items: &[(&str, &[f32])],
+        _mark_resident_only: &[&str],
+    ) -> bool {
+        false
+    }
+
+    /// Expose disjoint unified-memory `&mut [f32]` slices for the named handles
+    /// so the caller can write/decode directly in place, then mark them resident.
+    fn write_gpu_handles_f32_in_place(
+        &mut self,
+        _items: &[(&str, usize)],
+        _mark_resident_only: &[&str],
+        _write_all: &mut dyn FnMut(&mut [&mut [f32]]),
+    ) -> bool {
+        false
+    }
+
+    /// Expose disjoint unified-memory `&mut [u8]` slices for the named handles
+    /// across any element dtype so the caller can write/decode directly in place,
+    /// then mark them resident.
+    fn write_gpu_handles_bytes_in_place(
+        &mut self,
+        _items: &[(&str, usize)],
+        _mark_resident_only: &[&str],
+        _write_all: &mut dyn FnMut(&mut [&mut [u8]]),
+    ) -> bool {
+        false
+    }
+
     fn has_gpu_handle(&self, _name: &str) -> bool {
         false
+    }
+
+    fn export_gpu_handle(&self, _name: &str) -> Option<crate::SharedGpuHandle> {
+        None
     }
 
     fn set_gpu_handle_feed(&mut self, _handle_name: &str, _output_index: usize) -> bool {
@@ -621,6 +675,10 @@ pub trait ExecutableGraph: Send {
     }
 
     fn read_gpu_handle(&self, _name: &str) -> Option<Vec<f32>> {
+        None
+    }
+
+    fn read_gpu_handle_f32_slice(&self, _name: &str) -> Option<&[f32]> {
         None
     }
 
@@ -668,6 +726,17 @@ pub trait ExecutableGraph: Send {
         false
     }
 
+    /// Fold `visits` strided rows (`v` -> `v * ctx_stride + pos`) via queued batch.
+    fn queue_kv_rows_strided(
+        &mut self,
+        _visits: usize,
+        _pos: usize,
+        _ctx_stride: usize,
+        _row_elems: usize,
+    ) -> bool {
+        false
+    }
+
     /// Copy a contiguous f32 slice `[src_elem .. src_elem + elem_len]` of graph
     /// output `output_index` into `[dst_elem .. dst_elem + elem_len]` of a
     /// resident GPU input handle `input_name` on device. Default: unsupported (`false`).
@@ -682,9 +751,109 @@ pub trait ExecutableGraph: Send {
         false
     }
 
+    /// Immediate strided row feed.
+    fn feed_kv_rows_strided(
+        &mut self,
+        visits: usize,
+        pos: usize,
+        ctx_stride: usize,
+        row_elems: usize,
+    ) -> bool {
+        let mut ok = true;
+        for v in 0..visits {
+            ok &= self.feed_kv_row(v, v * ctx_stride + pos, row_elems);
+        }
+        ok
+    }
+
+    /// Immediate contiguous range feed (`src_row..+rows` -> `dst_row..+rows`).
+    fn feed_kv_range(
+        &mut self,
+        src_row: usize,
+        dst_row: usize,
+        rows: usize,
+        row_elems: usize,
+    ) -> bool {
+        if rows == 0 || row_elems == 0 {
+            return false;
+        }
+        for i in 0..rows {
+            if !self.feed_kv_row(src_row + i, dst_row + i, row_elems) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Queue [`Self::feed_kv_range`] instead of executing it, so a whole
+    /// round's state commit can run as one device-side batch
+    /// ([`Self::flush_copies`]). The default executes it at once, so a backend
+    /// without batching keeps immediate-feed behaviour.
+    /// Queue a batch of `(dst_elem, src_elem, elems)` range copies for two
+    /// registered `kv_row_feeds` handles. False when unsupported.
+    fn queue_kv_slots(
+        &mut self,
+        k_name: &str,
+        v_name: &str,
+        jobs: &[(usize, usize, usize)],
+    ) -> bool {
+        let _ = (k_name, v_name, jobs);
+        false
+    }
+
+    fn queue_kv_range(
+        &mut self,
+        src_row: usize,
+        dst_row: usize,
+        rows: usize,
+        row_elems: usize,
+    ) -> bool {
+        self.feed_kv_range(src_row, dst_row, rows, row_elems)
+    }
+
+    /// Queue [`Self::feed_handle_slice`] into the same batch. Default: run immediately.
+    fn queue_handle_slice(
+        &mut self,
+        handle_name: &str,
+        out_idx: usize,
+        dst_elem: usize,
+        src_elem: usize,
+        elems: usize,
+    ) -> bool {
+        self.feed_handle_slice(handle_name, out_idx, dst_elem, src_elem, elems)
+    }
+
+    /// Execute every queued copy. Default: nothing was queued.
+    fn flush_copies(&mut self) -> bool {
+        true
+    }
+
+    /// Copy `elems` values from output `out_idx` (element `src_elem`) into the
+    /// resident input handle `handle_name` (element `dst_elem`), in place on device.
+    fn feed_handle_slice(
+        &mut self,
+        _handle_name: &str,
+        _out_idx: usize,
+        _dst_elem: usize,
+        _src_elem: usize,
+        _elems: usize,
+    ) -> bool {
+        false
+    }
+
     /// D2D copy named resident/bound GPU handles from another executable on the same backend.
     fn copy_gpu_handles_from(&mut self, _src: &dyn ExecutableGraph, _names: &[&str]) -> bool {
         false
+    }
+
+    /// D2D copy up to `max_bytes` bytes of each named resident GPU handle from `src`.
+    fn copy_gpu_handles_capped_from(
+        &mut self,
+        src: &dyn ExecutableGraph,
+        items: &[(&str, usize)],
+    ) -> bool {
+        let names: Vec<&str> = items.iter().map(|&(n, _)| n).collect();
+        self.copy_gpu_handles_from(src, &names)
     }
 
     /// D2D copy slices of `src`'s outputs into resident GPU input handles of `self`.
@@ -692,6 +861,22 @@ pub trait ExecutableGraph: Send {
         &mut self,
         _src: &dyn ExecutableGraph,
         _items: &[(&str, usize, usize, usize, usize)],
+    ) -> bool {
+        false
+    }
+
+    /// Raw device address of output `out_idx`, or `None` when not addressable.
+    fn output_device_ptr(&self, _out_idx: usize) -> Option<u64> {
+        None
+    }
+
+    /// Copy `elems` values from a raw device address into resident handle `handle_name`.
+    fn write_handle_slice_from_dev(
+        &mut self,
+        _handle_name: &str,
+        _dst_elem: usize,
+        _src: u64,
+        _elems: usize,
     ) -> bool {
         false
     }

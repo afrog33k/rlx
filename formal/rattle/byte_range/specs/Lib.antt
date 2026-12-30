@@ -1,0 +1,15 @@
+from Prim.Native.Nat use zero, suc
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, true, false, ℕ, ⊤, ⊥,
+    ◌+◌, ◌<◌, ◌≤◌, ◌≡◌, ◌&&◌, ◌×◌, length
+from native.List use get_elem?
+
+abbrev pub fits_u64 : ℕ → ℕ → Type 0
+fits_u64 off len = (off + len) < 18446744073709551616
+
+abbrev pub overlaps_spec : ℕ → ℕ → ℕ → ℕ → Type 0
+overlaps_spec off1 len1 off2 len2 =
+    (0 < len1) × (0 < len2) × (off1 < off2 + len2) × (off2 < off1 + len1)
+
+abbrev pub is_byte_at : List ℕ → ℕ → ℕ → Type 0
+is_byte_at buf idx b = get_elem? buf idx ≡ Some b

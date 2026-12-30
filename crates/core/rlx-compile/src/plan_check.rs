@@ -163,9 +163,11 @@ impl PlanReport {
     }
 }
 
-/// Half-open byte interval `[start, end)`.
+/// Half-open byte interval `[start, end)` with overflow-safe saturation.
 fn overlaps(a: &BufferSlot, b: &BufferSlot) -> bool {
-    a.offset < b.offset + b.size && b.offset < a.offset + a.size
+    let a_end = a.offset.saturating_add(a.size);
+    let b_end = b.offset.saturating_add(b.size);
+    a.offset < b_end && b.offset < a_end
 }
 
 /// Check a memory plan for program-safety and schedule-semantics violations.
@@ -230,7 +232,11 @@ pub fn check_plan(graph: &Graph, plan: &MemoryPlan) -> PlanReport {
     let storage_of = |id: NodeId| -> NodeId { aliases.get(&id).map_or(id, |(root, _)| *root) };
 
     for (id, slot) in &plan.assignments {
-        if slot.offset + slot.size > plan.arena_size {
+        if slot
+            .offset
+            .checked_add(slot.size)
+            .is_none_or(|end| end > plan.arena_size)
+        {
             findings.push(PlanFinding {
                 kind: PlanFindingKind::OutOfArena,
                 node: *id,
@@ -238,7 +244,7 @@ pub fn check_plan(graph: &Graph, plan: &MemoryPlan) -> PlanReport {
                 detail: format!(
                     "slot [{}, {}) extends past arena_size {}",
                     slot.offset,
-                    slot.offset + slot.size,
+                    slot.offset.saturating_add(slot.size),
                     plan.arena_size
                 ),
             });
@@ -290,7 +296,7 @@ pub fn check_plan(graph: &Graph, plan: &MemoryPlan) -> PlanReport {
         for &(id_b, slot_b, (birth_b, death_b)) in slots.iter().skip(i + 1) {
             // Sorted by offset: once b starts past a's end, so does everything
             // after it.
-            if slot_b.offset >= slot_a.offset + slot_a.size {
+            if slot_b.offset >= slot_a.offset.saturating_add(slot_a.size) {
                 break;
             }
             if !overlaps(slot_a, slot_b) {
@@ -310,9 +316,9 @@ pub fn check_plan(graph: &Graph, plan: &MemoryPlan) -> PlanReport {
                         "graph-output bytes [{}, {}) overlap [{}, {}) while both are live \
                          (steps {birth_a}..={death_a} and {birth_b}..={death_b})",
                         slot_a.offset,
-                        slot_a.offset + slot_a.size,
+                        slot_a.offset.saturating_add(slot_a.size),
                         slot_b.offset,
-                        slot_b.offset + slot_b.size
+                        slot_b.offset.saturating_add(slot_b.size)
                     ),
                 )
             } else {
@@ -322,9 +328,9 @@ pub fn check_plan(graph: &Graph, plan: &MemoryPlan) -> PlanReport {
                         "bytes [{}, {}) overlap [{}, {}) while both are live \
                          (steps {birth_a}..={death_a} and {birth_b}..={death_b})",
                         slot_a.offset,
-                        slot_a.offset + slot_a.size,
+                        slot_a.offset.saturating_add(slot_a.size),
                         slot_b.offset,
-                        slot_b.offset + slot_b.size
+                        slot_b.offset.saturating_add(slot_b.size)
                     ),
                 )
             };
@@ -386,5 +392,36 @@ pub fn check_plan(graph: &Graph, plan: &MemoryPlan) -> PlanReport {
         findings,
         checked_nodes,
         aliased_nodes,
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{BufferSlot, overlaps};
+
+    #[kani::proof]
+    fn overlaps_is_symmetric_and_panic_free() {
+        let a = BufferSlot {
+            offset: kani::any(),
+            size: kani::any(),
+        };
+        let b = BufferSlot {
+            offset: kani::any(),
+            size: kani::any(),
+        };
+        assert_eq!(overlaps(&a, &b), overlaps(&b, &a));
+    }
+
+    #[kani::proof]
+    fn out_of_arena_checked_add_never_wraps_or_panics() {
+        let offset: usize = kani::any();
+        let size: usize = kani::any();
+        let arena_size: usize = kani::any();
+        let out_of_bounds = offset.checked_add(size).is_none_or(|end| end > arena_size);
+        if !out_of_bounds {
+            assert!(offset <= arena_size);
+            assert!(size <= arena_size);
+            assert!(offset + size <= arena_size);
+        }
     }
 }

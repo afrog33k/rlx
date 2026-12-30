@@ -5218,11 +5218,14 @@ dependencies = [
 name = "rlx-bench"
 version = "0.2.20"
 dependencies = [
+ "anyhow",
+ "rlx-coreml",
  "rlx-cpu",
  "rlx-driver",
  "rlx-fusion",
  "rlx-gguf",
  "rlx-ir",
+ "rlx-metal",
  "rlx-mlx",
  "rlx-opt",
  "rlx-runtime",

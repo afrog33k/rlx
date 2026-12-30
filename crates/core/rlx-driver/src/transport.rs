@@ -122,6 +122,29 @@ pub fn default_barrier<T: Transport + ?Sized>(t: &T) -> Result<(), CollectiveErr
     Ok(())
 }
 
+/// Passes `data` as little-endian bytes without heap allocation on
+/// little-endian hosts (Apple Silicon / x86_64), falling back to a temporary
+/// buffer on big-endian targets.
+fn with_f32_le_bytes<R>(data: &[f32], f: impl FnOnce(&[u8]) -> R) -> R {
+    #[cfg(target_endian = "little")]
+    {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data))
+        };
+        f(bytes)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let bytes = f32_to_le_bytes(data);
+        f(&bytes)
+    }
+}
+
+/// 512 KiB stripe cap for 2-rank 1-RTT symmetric exchanges (129 × 4 KiB
+/// RDMA chunks << 256 UC RX slots so RX rings never overflow).
+const TWO_RANK_STRIPE_BYTES: usize = 524_288;
+const TWO_RANK_STRIPE_F32_ELEMS: usize = TWO_RANK_STRIPE_BYTES / 4;
+
 /// Little-endian flatten of an `f32` slice. Apple Silicon and x86 are
 /// both little-endian; we fix LE on the wire so a future big-endian
 /// rank would still interoperate.
@@ -681,9 +704,33 @@ impl ProcessGroup {
         let prev = ((me + n - 1) % n) as u32;
         let len = data.len();
 
-        // reduce-scatter (f32, in place): rank `me` ends owning the fully-reduced
-        // chunk (me+1)%n. Single tag is safe — `prev` sends its 2(n-1) frames in
-        // exactly the FIFO order this rank consumes them.
+        // 2-rank 512 KiB striped 1-RTT symmetric exchange: halves wire RTT vs
+        // reduce-scatter + all-gather while bounding in-flight UC RX slots to
+        // <= 129 per step and keeping IEEE-754 commutative bit-exactness.
+        if n == 2 {
+            if len == 0 {
+                return Ok(());
+            }
+            for offset in (0..len).step_by(TWO_RANK_STRIPE_F32_ELEMS) {
+                let end = (offset + TWO_RANK_STRIPE_F32_ELEMS).min(len);
+                let chunk_elems = end - offset;
+                with_f32_le_bytes(&data[offset..end], |bytes| {
+                    self.transport.send_bytes(next, TAG_ALL_REDUCE, bytes)
+                })?;
+                let incoming = self.recv_coll(prev, TAG_ALL_REDUCE)?;
+                if incoming.len() != chunk_elems * 4 {
+                    return Err(CollectiveError::LengthMismatch {
+                        expected: chunk_elems,
+                        got: incoming.len() / 4,
+                    });
+                }
+                for (d, b) in data[offset..end].iter_mut().zip(incoming.chunks_exact(4)) {
+                    let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    *d = finalize(op, combine(op, *d, v), 2);
+                }
+            }
+            return Ok(());
+        }
         for step in 0..n - 1 {
             let (ss, se) = ring_chunk(len, n, (me + n - step) % n);
             let (rs, re) = ring_chunk(len, n, (me + n - step - 1) % n);
@@ -875,6 +922,31 @@ impl ProcessGroup {
         let me = self.rank() as usize;
         let next = ((me + 1) % n) as u32;
         let prev = ((me + n - 1) % n) as u32;
+
+        // 2-rank 512 KiB striped 1-RTT symmetric exchange for all sizes.
+        if n == 2 {
+            if data.is_empty() {
+                return Ok(());
+            }
+            let stripe_bytes = (TWO_RANK_STRIPE_BYTES / esz).max(1) * esz;
+            for offset in (0..data.len()).step_by(stripe_bytes) {
+                let end = (offset + stripe_bytes).min(data.len());
+                self.transport
+                    .send_bytes(next, TAG_ALL_REDUCE, &data[offset..end])?;
+                let incoming = self.recv_coll(prev, TAG_ALL_REDUCE)?;
+                if incoming.len() != end - offset {
+                    return Err(CollectiveError::LengthMismatch {
+                        expected: end - offset,
+                        got: incoming.len(),
+                    });
+                }
+                reduce_into(&mut data[offset..end], &incoming, dtype, op);
+            }
+            if matches!(op, ReduceKind::Mean) {
+                scale_mean(data, dtype, n);
+            }
+            return Ok(());
+        }
 
         let elems = data.len() / esz;
         let base = elems / n;

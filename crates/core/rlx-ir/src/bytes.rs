@@ -297,10 +297,19 @@ mod tests {
     fn decode_le_borrows_when_aligned_and_copies_when_not() {
         let mut bytes = vec![0u8; 1];
         bytes.extend_from_slice(&1.0f32.to_le_bytes());
-        // `&bytes[1..5]` is 1 byte past a 16-aligned allocation → unaligned.
+        // `&bytes[1..5]` is 1 byte past the base allocation → unaligned.
         assert!(matches!(decode_le::<f32>(&bytes[1..5]), Cow::Owned(_)));
-        let aligned: Vec<u8> = 2.0f32.to_le_bytes().to_vec();
-        assert!(matches!(decode_le::<f32>(&aligned), Cow::Borrowed(_)));
+        // `AlignedBytes` is explicitly 64-byte aligned, so even under Miri's symbolic
+        // alignment checks `align_offset(4)` is guaranteed to be 0 (`Cow::Borrowed`).
+        let over_aligned = AlignedBytes::from_slice(&2.0f32.to_le_bytes());
+        assert!(matches!(decode_le::<f32>(&over_aligned), Cow::Borrowed(_)));
+        // Plain `Vec<u8>` only guarantees 1-byte alignment in Rust's Abstract Machine,
+        // so Miri's symbolic alignment check conservatively yields `Cow::Owned`.
+        #[cfg(not(miri))]
+        {
+            let aligned: Vec<u8> = 2.0f32.to_le_bytes().to_vec();
+            assert!(matches!(decode_le::<f32>(&aligned), Cow::Borrowed(_)));
+        }
     }
 
     #[test]
@@ -341,5 +350,43 @@ mod tests {
     fn aligned_bytes_rejects_unaligned_offset() {
         let b = AlignedBytes::zeroed(64);
         let _ = b.slice_of::<f64>(4, 8);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{LeBytes, decode_le};
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn decode_le_u32_skew_invariant_and_panic_free() {
+        let raw: [u8; 12] = kani::any();
+        let skew = (kani::any::<u8>() % 4) as usize;
+        let len = (kani::any::<u8>() % 9) as usize;
+        let slice = &raw[skew..skew + len];
+        let decoded = decode_le::<u32>(slice);
+        let expected_elems = len / 4;
+        assert_eq!(decoded.len(), expected_elems);
+        for (idx, &val) in decoded.iter().enumerate() {
+            let base = idx * 4;
+            let want = u32::from_le_slice(&slice[base..base + 4]);
+            assert_eq!(val, want);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn decode_le_f32_bits_skew_invariant() {
+        let raw: [u8; 12] = kani::any();
+        let skew = (kani::any::<u8>() % 4) as usize;
+        let len = (kani::any::<u8>() % 9) as usize;
+        let slice = &raw[skew..skew + len];
+        let decoded = decode_le::<f32>(slice);
+        assert_eq!(decoded.len(), len / 4);
+        for (idx, &val) in decoded.iter().enumerate() {
+            let base = idx * 4;
+            let want = f32::from_le_slice(&slice[base..base + 4]);
+            assert_eq!(val.to_bits(), want.to_bits());
+        }
     }
 }

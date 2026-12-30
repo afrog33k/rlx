@@ -74,6 +74,9 @@ pub enum NodeTransport {
     /// relays) — encrypted, multiplexed, and through networks that filter
     /// new TCP connections. Needs `rlx-driver`'s `iroh` feature.
     Quic,
+    /// Native RDMA Verbs (`librdma` on macOS TB4, `libibverbs` on Linux RoCEv2)
+    /// with a TCP OOB QP handshake. Needs `rlx-driver`'s `rdma` feature for live QPs.
+    Rdma,
 }
 
 /// Rank value [`Node::rank`] reports until a rendezvous assigns one.
@@ -224,7 +227,8 @@ impl Node {
         node.transport = match var("TRANSPORT").as_deref().unwrap_or("tcp") {
             "tcp" => NodeTransport::Tcp,
             "quic" | "udp" => NodeTransport::Quic,
-            o => return Err(format!("TRANSPORT={o}: expected tcp or quic")),
+            "rdma" => NodeTransport::Rdma,
+            o => return Err(format!("TRANSPORT={o}: expected tcp, quic, or rdma")),
         };
 
         let star =
@@ -273,6 +277,15 @@ impl Node {
                 ));
             };
             return quic_group(self.rank, self.world, peers);
+        }
+        if self.transport == NodeTransport::Rdma {
+            let PeerSpec::Static(peers) = &self.peers else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "TRANSPORT=rdma needs PEERS or RENDEZVOUS (not UDP discovery)",
+                ));
+            };
+            return rdma_group(self.rank, self.world, peers, self.heap_bytes);
         }
         // Star + discovery: the coordinator *announces* itself and workers
         // *find* it. Unlike mesh discovery (every rank must hear every other),
@@ -429,6 +442,9 @@ impl Node {
             return quic_group(rank, world, &peers);
         }
         let listener = listener.expect("bound above");
+        if self.transport == NodeTransport::Rdma {
+            return rdma_group_from_listener(rank, world, listener, peers, self.heap_bytes);
+        }
         let transport = match self.topology {
             Topology::Mesh => {
                 NetTransport::from_listener(rank, world, listener, peers, self.heap_bytes)?
@@ -481,6 +497,73 @@ fn quic_group(_rank: u32, _world: u32, _peers: &[SocketAddr]) -> io::Result<Arc<
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "TRANSPORT=quic needs rlx-driver built with the `iroh` feature",
+    ))
+}
+
+#[cfg(feature = "rdma")]
+fn rdma_group(
+    rank: u32,
+    world: u32,
+    peers: &[SocketAddr],
+    heap_bytes: usize,
+) -> io::Result<Arc<ProcessGroup>> {
+    let cfg = crate::rdma_transport::RdmaConfig::from_env()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let t = crate::rdma_transport::RdmaTransport::bind(
+        rank,
+        world,
+        peers.to_vec(),
+        heap_bytes,
+        cfg,
+    )?;
+    Ok(Arc::new(ProcessGroup::new(Arc::new(t))))
+}
+
+#[cfg(feature = "rdma")]
+fn rdma_group_from_listener(
+    rank: u32,
+    world: u32,
+    listener: TcpListener,
+    peers: Vec<SocketAddr>,
+    heap_bytes: usize,
+) -> io::Result<Arc<ProcessGroup>> {
+    let cfg = crate::rdma_transport::RdmaConfig::from_env()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let t = crate::rdma_transport::RdmaTransport::from_listener(
+        rank,
+        world,
+        listener,
+        peers,
+        heap_bytes,
+        cfg,
+    )?;
+    Ok(Arc::new(ProcessGroup::new(Arc::new(t))))
+}
+
+#[cfg(not(feature = "rdma"))]
+fn rdma_group(
+    _rank: u32,
+    _world: u32,
+    _peers: &[SocketAddr],
+    _heap_bytes: usize,
+) -> io::Result<Arc<ProcessGroup>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "TRANSPORT=rdma needs rlx-driver built with the `rdma` feature",
+    ))
+}
+
+#[cfg(not(feature = "rdma"))]
+fn rdma_group_from_listener(
+    _rank: u32,
+    _world: u32,
+    _listener: TcpListener,
+    _peers: Vec<SocketAddr>,
+    _heap_bytes: usize,
+) -> io::Result<Arc<ProcessGroup>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "TRANSPORT=rdma needs rlx-driver built with the `rdma` feature",
     ))
 }
 

@@ -572,6 +572,12 @@ pub mod rocm {
     /// Fused NVFP4 grouped GEMV over GGUF expert banks (one routed row = one expert).
     pub const NVFP4_GGUF_GROUPED_CU: &str =
         include_str!("../kernels/rocm/nvfp4_gguf_grouped_gemv.cu");
+    /// Capture-safe Wave32 WMMA grouped MoE & dense GGUF GEMM for RDNA3/RDNA4 (`gfx11*`/`gfx12*`).
+    pub const DEQUANT_GROUPED_WMMA_GGUF_HIP: &str =
+        include_str!("../kernels/rocm/dequant_grouped_wmma_gguf.hip");
+    /// Chunk-32 WY-parallel Wave32 WMMA GatedDeltaNet forward for RDNA3/RDNA4 (`gfx11*`/`gfx12*`).
+    pub const GATED_DELTA_NET_CHUNK32_WMMA_HIP: &str =
+        include_str!("../kernels/rocm/gated_delta_net_chunk32_wmma.hip");
 }
 
 /// Replace `//…` and `/*…*/` with spaces, preserving byte offsets is not

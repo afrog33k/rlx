@@ -20,6 +20,11 @@ rlx-cpu = { workspace = true }
 rlx-gguf = { workspace = true }
 rlx-driver = { workspace = true }
 rlx-mlx = { workspace = true, optional = true }
+anyhow = "1"
+
+[target.'cfg(all(target_vendor = "apple", not(target_os = "watchos")))'.dependencies]
+rlx-metal = { workspace = true, optional = true }
+rlx-coreml = { workspace = true, optional = true }
 
 # `rlx-gpu`: read-only GPU temperature/power monitor. Reaches hardware
 # only when built with a backend feature (`--features cuda` / `rocm`);
@@ -30,7 +35,7 @@ path = "src/bin/rlx_gpu.rs"
 
 [features]
 default = []
-metal = ["rlx-runtime/metal"]
+metal = ["rlx-runtime/metal", "dep:rlx-metal"]
 mlx   = ["rlx-runtime/mlx", "dep:rlx-mlx"]
 mlx-cuda = ["mlx", "rlx-mlx/cuda"]
 gpu   = ["rlx-runtime/gpu"]
@@ -42,7 +47,7 @@ native-gpu-fft = ["rlx-runtime/native-gpu-fft"]
 rocm  = ["rlx-runtime/rocm"]
 tpu   = ["rlx-runtime/tpu"]
 # Apple CoreML/ANE backend (Device::Ane). FFT runs host-side via rlx-coreml.
-coreml = ["rlx-runtime/coreml"]
+coreml = ["rlx-runtime/coreml", "dep:rlx-coreml"]
 # Apple Accelerate BLAS (Device::Cpu); affects matmul, not FFT.
 accelerate = ["rlx-runtime/blas-accelerate"]
 

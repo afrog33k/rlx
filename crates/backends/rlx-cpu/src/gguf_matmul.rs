@@ -722,6 +722,8 @@ pub fn dequant_moe_weights_to_grouped_f32(
 }
 
 /// Counting-sort tokens by expert (shared by host and GPU prep paths).
+/// Out-of-range expert indices (`< 0` or `>= num_experts`) route into the
+/// trailing junk bucket `num_experts` and yield zero output rows.
 pub fn grouped_moe_sort_plan(
     x: &[f32],
     expert_idx: &[f32],
@@ -729,25 +731,33 @@ pub fn grouped_moe_sort_plan(
     k: usize,
     num_experts: usize,
 ) -> (Vec<f32>, Vec<usize>, Vec<usize>) {
-    let mut counts = vec![0usize; num_experts];
-    for i in 0..m {
-        let e = expert_idx[i] as usize;
-        debug_assert!(e < num_experts);
-        counts[e] += 1;
+    let bucket = |raw: f32| -> usize {
+        if raw.is_finite() && raw >= 0.0 {
+            let e = raw as usize;
+            if e < num_experts { e } else { num_experts }
+        } else {
+            num_experts
+        }
+    };
+    let mut counts = vec![0usize; num_experts + 1];
+    for &raw in &expert_idx[..m] {
+        counts[bucket(raw)] += 1;
     }
-    let mut offsets = vec![0usize; num_experts + 1];
-    for e in 0..num_experts {
+    let mut offsets = vec![0usize; num_experts + 2];
+    for e in 0..=num_experts {
         offsets[e + 1] = offsets[e] + counts[e];
     }
     let mut packed_in = vec![0f32; m * k];
     let mut original_pos = vec![0usize; m];
-    let mut write_idx = vec![0usize; num_experts];
+    let mut write_idx = vec![0usize; num_experts + 1];
     for i in 0..m {
-        let e = expert_idx[i] as usize;
-        let dst_row = offsets[e] + write_idx[e];
-        packed_in[dst_row * k..(dst_row + 1) * k].copy_from_slice(&x[i * k..(i + 1) * k]);
+        let b = bucket(expert_idx[i]);
+        let dst_row = offsets[b] + write_idx[b];
+        if b < num_experts {
+            packed_in[dst_row * k..(dst_row + 1) * k].copy_from_slice(&x[i * k..(i + 1) * k]);
+        }
         original_pos[dst_row] = i;
-        write_idx[e] += 1;
+        write_idx[b] += 1;
     }
     (packed_in, original_pos, offsets)
 }
