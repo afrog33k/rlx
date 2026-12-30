@@ -7931,6 +7931,15 @@
         layer: EnvLayer::Backend("metal"),
     },
     EnvVarEntry {
+        name: "RLX_METAL_MOE_PREFILL_BM16",
+        group: "metal",
+        summary: "Force BM=16 (1) or BM=32 (0) tile height for Metal grouped MoE steel prefill kernels",
+        kind: EnvKind::BoolOr { default: false },
+        stability: EnvStability::Bisect,
+        aliases: &[],
+        layer: EnvLayer::Backend("metal"),
+    },
+    EnvVarEntry {
         name: "RLX_MOE_SPEC_BUDGET",
         group: "metal",
         summary: "Opt-in MoE-Spec per-layer expert budget B during m>1 verify (0=exact, e.g. 16 or 24)",

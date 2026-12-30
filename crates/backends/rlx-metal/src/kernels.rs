@@ -13459,10 +13459,9 @@ kernel void gated_delta_net_chunk32_recur(
     constexpr uint C = 32u;
     constexpr uint N = 128u;
     constexpr uint PAD128 = 136u;
-    constexpr uint PAD16 = 24u;
     constexpr uint PAD32 = 40u;
     threadgroup half  Mat_sh[C * PAD128]; // 8,704 B
-    threadgroup half  V_sh[C * PAD16];    // 1,536 B
+    threadgroup half  V_sh[C * PAD32];    // 2,560 B
     threadgroup half  M_sh[C * PAD32];    // 2,560 B
     threadgroup float G_sh[C];
     threadgroup float ExpG_sh[C];
@@ -13470,15 +13469,15 @@ kernel void gated_delta_net_chunk32_recur(
 
     const uint lane = tpitg.x;
     const uint sgid = tpitg.y;
-    const uint tid = sgid * 32u + lane; // 0..63
-    const uint tile_x = tgpig.x;        // 0..7
+    const uint tid = sgid * 32u + lane; // 0..127
+    const uint tile_x = tgpig.x;        // 0..3
     const uint hi = tgpig.y;
     const uint bi = tgpig.z;
     const uint s = args.seq;
     const uint h = args.heads;
-    if (bi >= args.batch || hi >= h || tile_x >= 8u) return;
+    if (bi >= args.batch || hi >= h || tile_x >= 4u) return;
 
-    const uint tile_col = tile_x * 16u;
+    const uint tile_col = tile_x * 32u;
     const uint sg_col = sgid * 8u;
     const uint col0 = tile_col + sg_col;
     const uint hs_n = h * N;
@@ -13499,9 +13498,7 @@ kernel void gated_delta_net_chunk32_recur(
     const short fm = (qid & 4) + ((short(lane) >> 1) & 3);
     const short fn = ((qid & 2) << 1) + ((short(lane) & 1) << 1);
 
-    const uint lr16 = tid >> 2u;       // 0..15 (rows)
-    const uint lc16 = (tid & 3u) * 4u; // 0, 4, 8, 12
-    const uint lr32 = tid >> 3u;       // 0..7 (rows)
+    const uint lr32 = tid >> 3u;       // 0..15 (rows)
     const uint lc32 = (tid & 7u) * 4u; // 0, 4, ..., 28
 
     for (uint ci = 0u; ci < num_chunks; ++ci) {
@@ -13525,22 +13522,19 @@ kernel void gated_delta_net_chunk32_recur(
             ExpDiff_sh[tid] = exp(clamp(g_end - gv, -88.0f, 88.0f));
         }
 
-        // Load V_sh (32x16), M_sh (32x32), Mat_sh = W (32x128) in half4 vectorized.
+        // Load V_sh (32x32), M_sh (32x32), Mat_sh = W (32x128) in half4 vectorized.
         for (uint p = 0u; p < 2u; ++p) {
-            const uint rr = lr16 + p * 16u;
+            const uint rr = lr32 + p * 16u;
             if (rr < L) {
-                *(threadgroup half4*)(V_sh + rr * PAD16 + lc16) =
-                    half4(*(device const float4*)(scratch + args.u_scr_off + wu_base + ulong(rr) * ulong(N) + ulong(tile_col + lc16)));
+                *(threadgroup half4*)(V_sh + rr * PAD32 + lc32) =
+                    half4(*(device const float4*)(scratch + args.u_scr_off + wu_base + ulong(rr) * ulong(N) + ulong(tile_col + lc32)));
             } else {
-                *(threadgroup half4*)(V_sh + rr * PAD16 + lc16) = half4(0.0h);
+                *(threadgroup half4*)(V_sh + rr * PAD32 + lc32) = half4(0.0h);
             }
-        }
-        for (uint p = 0u; p < 4u; ++p) {
-            const uint rr = lr32 + p * 8u;
             *(threadgroup half4*)(M_sh + rr * PAD32 + lc32) =
                 half4(*(device const float4*)(scratch + m_base + rr * 32u + lc32));
         }
-        for (uint idx4 = tid; idx4 < 1024u; idx4 += 64u) {
+        for (uint idx4 = tid; idx4 < 1024u; idx4 += 128u) {
             const uint r = idx4 >> 5u;
             const uint d4 = (idx4 & 31u) * 4u;
             *(threadgroup half4*)(Mat_sh + r * PAD128 + d4) = (r < L)
@@ -13549,24 +13543,29 @@ kernel void gated_delta_net_chunk32_recur(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        // Hoist S_reg f32 -> f16 conversion once per chunk (reused by W*S and Q*S).
+        simdgroup_half8x8 S_h[16];
+        for (uint d = 0u; d < 16u; ++d) {
+            S_h[d].thread_elements()[0] = half(S_reg[d].thread_elements()[0]);
+            S_h[d].thread_elements()[1] = half(S_reg[d].thread_elements()[1]);
+        }
+
         for (uint r = 0u; r < 4u; ++r) {
             simdgroup_float8x8 ws = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             for (uint d = 0u; d < 16u; ++d) {
-                simdgroup_half8x8 wt, sh;
+                simdgroup_half8x8 wt;
                 simdgroup_load(wt, Mat_sh + r * 8u * PAD128 + d * 8u, PAD128);
-                sh.thread_elements()[0] = half(S_reg[d].thread_elements()[0]);
-                sh.thread_elements()[1] = half(S_reg[d].thread_elements()[1]);
-                simdgroup_multiply_accumulate(ws, wt, sh, ws);
+                simdgroup_multiply_accumulate(ws, wt, S_h[d], ws);
             }
             simdgroup_half8x8 um;
-            simdgroup_load(um, V_sh + r * 8u * PAD16 + sg_col, PAD16);
+            simdgroup_load(um, V_sh + r * 8u * PAD32 + sg_col, PAD32);
             um.thread_elements()[0] = half(float(um.thread_elements()[0]) - ws.thread_elements()[0]);
             um.thread_elements()[1] = half(float(um.thread_elements()[1]) - ws.thread_elements()[1]);
-            simdgroup_store(um, V_sh + r * 8u * PAD16 + sg_col, PAD16);
+            simdgroup_store(um, V_sh + r * 8u * PAD32 + sg_col, PAD32);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint idx4 = tid; idx4 < 1024u; idx4 += 64u) {
+        for (uint idx4 = tid; idx4 < 1024u; idx4 += 128u) {
             const uint r = idx4 >> 5u;
             const uint d4 = (idx4 & 31u) * 4u;
             *(threadgroup half4*)(Mat_sh + r * PAD128 + d4) = (r < L)
@@ -13578,16 +13577,14 @@ kernel void gated_delta_net_chunk32_recur(
         for (uint r = 0u; r < 4u; ++r) {
             simdgroup_float8x8 y_acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             for (uint d = 0u; d < 16u; ++d) {
-                simdgroup_half8x8 qt, sh;
+                simdgroup_half8x8 qt;
                 simdgroup_load(qt, Mat_sh + r * 8u * PAD128 + d * 8u, PAD128);
-                sh.thread_elements()[0] = half(S_reg[d].thread_elements()[0]);
-                sh.thread_elements()[1] = half(S_reg[d].thread_elements()[1]);
-                simdgroup_multiply_accumulate(y_acc, qt, sh, y_acc);
+                simdgroup_multiply_accumulate(y_acc, qt, S_h[d], y_acc);
             }
             for (uint mk = 0u; mk < 4u; ++mk) {
                 simdgroup_half8x8 mt, ut;
                 simdgroup_load(mt, M_sh + r * 8u * PAD32 + mk * 8u, PAD32);
-                simdgroup_load(ut, V_sh + mk * 8u * PAD16 + sg_col, PAD16);
+                simdgroup_load(ut, V_sh + mk * 8u * PAD32 + sg_col, PAD32);
                 simdgroup_multiply_accumulate(y_acc, mt, ut, y_acc);
             }
             const uint rt = r * 8u + uint(fm);
@@ -13599,7 +13596,7 @@ kernel void gated_delta_net_chunk32_recur(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint idx4 = tid; idx4 < 1024u; idx4 += 64u) {
+        for (uint idx4 = tid; idx4 < 1024u; idx4 += 128u) {
             const uint r = idx4 >> 5u;
             const uint d4 = (idx4 & 31u) * 4u;
             *(threadgroup half4*)(Mat_sh + r * PAD128 + d4) = (r < L)
@@ -13615,7 +13612,7 @@ kernel void gated_delta_net_chunk32_recur(
             for (uint tk = 0u; tk < 4u; ++tk) {
                 simdgroup_half8x8 kt, ut;
                 simdgroup_load(kt, Mat_sh + tk * 8u * PAD128 + d * 8u, PAD128, ulong2(0, 0), true);
-                simdgroup_load(ut, V_sh + tk * 8u * PAD16 + sg_col, PAD16);
+                simdgroup_load(ut, V_sh + tk * 8u * PAD32 + sg_col, PAD32);
                 simdgroup_multiply_accumulate(S_reg[d], kt, ut, S_reg[d]);
             }
         }

@@ -4966,13 +4966,13 @@ fn encode_thunk_into_icb(
                 c1.set_kernel_buffer(2, Some(&**constants_buf), cb_off as u64);
                 c1.concurrent_dispatch_threadgroups(
                     MTLSize {
-                        width: 8,
+                        width: 4,
                         height: *heads as u64,
                         depth: *batch as u64,
                     },
                     MTLSize {
                         width: 32,
-                        height: 2,
+                        height: 4,
                         depth: 1,
                     },
                 );
@@ -5209,10 +5209,15 @@ fn encode_thunk_into_icb(
             cmd.set_kernel_buffer(1, Some(&**constants_buf), cb_off as u64);
             cmd.set_kernel_buffer(2, Some(&**w_buf), 0);
             let (grid, tg) = if prefill {
+                let (tile_n, tile_m) = if *scheme_id == 2 {
+                    (32u64, 64u64)
+                } else {
+                    (64u64, 32u64)
+                };
                 (
                     MTLSize {
-                        width: (*d as u64).div_ceil(32),
-                        height: (*m as u64).div_ceil(64),
+                        width: (*d as u64).div_ceil(tile_n),
+                        height: (*m as u64).div_ceil(tile_m),
                         depth: 1,
                     },
                     MTLSize {

@@ -11448,13 +11448,13 @@ pub(crate) fn encode_gated_delta_net(
             enc.set_bytes(2, args_len, &args as *const _ as *const _);
             enc.dispatch_thread_groups(
                 crate::mtl::MTLSize {
-                    width: 8,
+                    width: 4,
                     height: heads as u64,
                     depth: batch as u64,
                 },
                 crate::mtl::MTLSize {
                     width: 32,
-                    height: 2,
+                    height: 4,
                     depth: 1,
                 },
             );
@@ -11879,10 +11879,15 @@ pub(crate) fn encode_qwen4_hc_collapse(
     );
     enc.set_buffer(2, Some(wbuf), 0);
     let (grid, tg) = if prefill {
+        let (tile_n, tile_m) = if scheme_id == 2 {
+            (32u64, 64u64)
+        } else {
+            (64u64, 32u64)
+        };
         (
             crate::mtl::MTLSize {
-                width: (args.d as u64).div_ceil(32),
-                height: (args.m as u64).div_ceil(64),
+                width: (args.d as u64).div_ceil(tile_n),
+                height: (args.m as u64).div_ceil(tile_m),
                 depth: 1,
             },
             crate::mtl::MTLSize {
