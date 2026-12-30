@@ -428,6 +428,16 @@ pub trait RdmaChannel: Send + Sync {
     /// Send one encoded slot frame via `IBV_WR_SEND`.
     fn send_slot(&self, data: &[u8]) -> Result<(), CollectiveError>;
 
+    /// Send a batch of encoded slot frames in order. Channels backed by native
+    /// verbs pipeline WRs inside one send-queue window instead of waiting for a
+    /// CQE per 4 KiB slot.
+    fn send_slots(&self, frames: &[Vec<u8>]) -> Result<(), CollectiveError> {
+        for f in frames {
+            self.send_slot(f)?;
+        }
+        Ok(())
+    }
+
     /// Non-blocking poll for one received slot frame via `ibv_poll_cq`.
     /// Returns `Ok(None)` when the RX completion queue is empty.
     fn poll_recv_slot(&self) -> Result<Option<Vec<u8>>, CollectiveError>;
@@ -676,6 +686,13 @@ mod native {
 
         fn rlx_rdma_send_slot(ep: *mut RlxRdmaEp, data: *const c_void, len: u32) -> c_int;
 
+        fn rlx_rdma_send_frames(
+            ep: *mut RlxRdmaEp,
+            ptrs: *const *const c_void,
+            lens: *const u32,
+            count: u32,
+        ) -> c_int;
+
         fn rlx_rdma_poll_recv(
             ep: *mut RlxRdmaEp,
             out_buf: *mut c_void,
@@ -745,7 +762,7 @@ mod native {
     pub struct NativeRdmaChannel {
         ep: EpHandle,
         tx_lock: Mutex<()>,
-        rx_lock: Mutex<()>,
+        rx_buf: Mutex<Vec<u8>>,
         slot_bytes: usize,
         one_sided_ok: bool,
     }
@@ -803,7 +820,7 @@ mod native {
             let ch = Self {
                 ep: EpHandle(ep),
                 tx_lock: Mutex::new(()),
-                rx_lock: Mutex::new(()),
+                rx_buf: Mutex::new(vec![0u8; cfg.slot_bytes]),
                 slot_bytes: cfg.slot_bytes,
                 one_sided_ok: false,
             };
@@ -864,9 +881,35 @@ mod native {
             Ok(())
         }
 
+        fn send_slots(&self, frames: &[Vec<u8>]) -> Result<(), CollectiveError> {
+            if frames.is_empty() {
+                return Ok(());
+            }
+            if frames.len() == 1 {
+                return self.send_slot(&frames[0]);
+            }
+            let ptrs: Vec<*const c_void> =
+                frames.iter().map(|f| f.as_ptr() as *const c_void).collect();
+            let lens: Vec<u32> = frames.iter().map(|f| f.len() as u32).collect();
+            let _g = self.tx_lock.lock().unwrap();
+            let rc = unsafe {
+                rlx_rdma_send_frames(
+                    self.ep.0,
+                    ptrs.as_ptr(),
+                    lens.as_ptr(),
+                    frames.len() as u32,
+                )
+            };
+            if rc != RLX_RDMA_OK {
+                return Err(CollectiveError::TransportError {
+                    reason: format!("rlx_rdma_send_frames failed with code {rc}"),
+                });
+            }
+            Ok(())
+        }
+
         fn poll_recv_slot(&self) -> Result<Option<Vec<u8>>, CollectiveError> {
-            let _g = self.rx_lock.lock().unwrap();
-            let mut buf = vec![0u8; self.slot_bytes];
+            let mut buf = self.rx_buf.lock().unwrap();
             let mut out_len: u32 = 0;
             let rc = unsafe {
                 rlx_rdma_poll_recv(
@@ -885,8 +928,7 @@ mod native {
                 return Ok(None);
             }
             debug_assert_eq!(rc, RLX_RDMA_RECV_DATA);
-            buf.truncate(out_len as usize);
-            Ok(Some(buf))
+            Ok(Some(buf[..out_len as usize].to_vec()))
         }
 
         fn rdma_write(&self, remote_offset: u64, src: &[u8]) -> Result<(), CollectiveError> {
@@ -1006,19 +1048,36 @@ impl RdmaInner {
         }
         let total_chunks = chunks.len() as u16;
         let _tx_guard = self.tx_locks[peer as usize].lock().unwrap();
-        for (idx, chunk) in chunks.into_iter().enumerate() {
+        if chunks.len() == 1 {
+            let chunk = chunks[0];
             let hdr = SlotHeader {
                 kind,
                 flags: 0,
                 arg_a,
                 arg_b,
                 msg_id,
-                chunk_idx: idx as u16,
+                chunk_idx: 0,
                 total_chunks,
                 payload_len: chunk.len() as u32,
             };
             let frame = encode_slot(&hdr, chunk)?;
             ch.send_slot(&frame)?;
+        } else {
+            let mut frames = Vec::with_capacity(chunks.len());
+            for (idx, chunk) in chunks.into_iter().enumerate() {
+                let hdr = SlotHeader {
+                    kind,
+                    flags: 0,
+                    arg_a,
+                    arg_b,
+                    msg_id,
+                    chunk_idx: idx as u16,
+                    total_chunks,
+                    payload_len: chunk.len() as u32,
+                };
+                frames.push(encode_slot(&hdr, chunk)?);
+            }
+            ch.send_slots(&frames)?;
         }
         Ok(msg_id)
     }
@@ -1087,7 +1146,23 @@ fn poller_spin_budget() -> u32 {
     })
 }
 
+fn elevate_poller_qos() {
+    #[cfg(target_os = "macos")]
+    {
+        // QOS_CLASS_USER_INTERACTIVE = 0x21 keeps the RDMA RX CQ poll thread
+        // scheduled immediately on a P-core during tight lockstep collectives.
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        unsafe {
+            let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        }
+    }
+}
+
 fn poller_loop(inner: Arc<RdmaInner>, peer: u32, ch: Arc<dyn RdmaChannel>) {
+    elevate_poller_qos();
     let mut reassembly: HashMap<u32, ReassemblyEntry> = HashMap::new();
     let mut idle_spins: u32 = 0;
     let spin_budget = poller_spin_budget();

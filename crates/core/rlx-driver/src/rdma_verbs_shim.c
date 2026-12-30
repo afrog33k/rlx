@@ -51,6 +51,7 @@ struct rlx_rdma_ep {
     size_t slab_bytes;
     uint32_t slot_bytes;
     uint32_t num_slots;
+    uint32_t max_send_wr;
     uint32_t staging_bytes;
     uint32_t tx_cursor;
     int gid_index;
@@ -241,6 +242,7 @@ struct rlx_rdma_ep *rlx_rdma_open(
     ep->path_mtu = to_ibv_mtu(mtu_bytes);
     ep->slot_bytes = slot_bytes;
     ep->num_slots = num_slots;
+    ep->max_send_wr = q_depth;
     ep->staging_bytes = (slot_bytes >= 65536u) ? slot_bytes : 65536u;
 
     ep->pd = ibv_alloc_pd(ep->ctx);
@@ -457,6 +459,109 @@ int rlx_rdma_send_slot(struct rlx_rdma_ep *ep, const void *data, uint32_t len) {
         return RLX_RDMA_ERR_IO;
     }
     return wait_send_cq(ep);
+}
+
+int rlx_rdma_send_frames(
+    struct rlx_rdma_ep *ep,
+    const void *const *ptrs,
+    const uint32_t *lens,
+    uint32_t count
+) {
+    if (!ep || !ep->connected) {
+        return RLX_RDMA_ERR_INVAL;
+    }
+    if (count == 0u) {
+        return RLX_RDMA_OK;
+    }
+    if (!ptrs || !lens) {
+        return RLX_RDMA_ERR_INVAL;
+    }
+
+    uint32_t cap = (ep->max_send_wr < ep->num_slots) ? ep->max_send_wr : ep->num_slots;
+    uint32_t batch = cap / 2u;
+    if (batch > 8u) batch = 8u;
+    if (batch == 0u) batch = 1u;
+
+    uint32_t pending_signaled = 0u;
+    for (uint32_t i = 0u; i < count; i++) {
+        uint32_t len = lens[i];
+        const void *data = ptrs[i];
+        if ((!data && len > 0u) || len > ep->slot_bytes) {
+            while (pending_signaled > 0u) {
+                (void)wait_send_cq(ep);
+                pending_signaled--;
+            }
+            return RLX_RDMA_ERR_INVAL;
+        }
+        uint32_t wire_len = (len < 64u) ? 64u : ((len + 3u) & ~3u);
+        if (wire_len > ep->slot_bytes) {
+            while (pending_signaled > 0u) {
+                (void)wait_send_cq(ep);
+                pending_signaled--;
+            }
+            return RLX_RDMA_ERR_INVAL;
+        }
+
+        uint32_t slot = ep->tx_cursor % ep->num_slots;
+        ep->tx_cursor++;
+        uint8_t *tx_ptr = ep->slab_ptr + (size_t)slot * ep->slot_bytes;
+        if (len > 0u) {
+            memcpy(tx_ptr, data, len);
+        }
+        if (wire_len > len) {
+            memset(tx_ptr + len, 0, wire_len - len);
+        }
+
+        struct ibv_sge sge;
+        memset(&sge, 0, sizeof(sge));
+        sge.addr = (uintptr_t)tx_ptr;
+        sge.length = wire_len;
+        sge.lkey = ep->slab_mr->lkey;
+
+        struct ibv_send_wr wr, *bad = NULL;
+        memset(&wr, 0, sizeof(wr));
+        wr.wr_id = WR_TX_DATA;
+        wr.sg_list = &sge;
+        wr.num_sge = 1;
+        wr.opcode = IBV_WR_SEND;
+        int signaled = (((i + 1u) % batch) == 0u) || ((i + 1u) == count);
+        wr.send_flags = signaled ? IBV_SEND_SIGNALED : 0;
+
+        if (ibv_post_send(ep->qp, &wr, &bad) != 0) {
+            while (pending_signaled > 0u) {
+                (void)wait_send_cq(ep);
+                pending_signaled--;
+            }
+            return RLX_RDMA_ERR_IO;
+        }
+        if (signaled) {
+            pending_signaled++;
+            if (pending_signaled >= 2u) {
+                int rc = wait_send_cq(ep);
+                pending_signaled--;
+                if (rc != RLX_RDMA_OK) {
+                    while (pending_signaled > 0u) {
+                        (void)wait_send_cq(ep);
+                        pending_signaled--;
+                    }
+                    return rc;
+                }
+            }
+        }
+    }
+
+    while (pending_signaled > 0u) {
+        int rc = wait_send_cq(ep);
+        pending_signaled--;
+        if (rc != RLX_RDMA_OK) {
+            while (pending_signaled > 0u) {
+                (void)wait_send_cq(ep);
+                pending_signaled--;
+            }
+            return rc;
+        }
+    }
+    return RLX_RDMA_OK;
 }
 
 int rlx_rdma_poll_recv(

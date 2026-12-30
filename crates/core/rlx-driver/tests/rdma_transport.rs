@@ -371,7 +371,7 @@ fn uc_two_rank_all_reduce_f32_small_and_large() {
         ReduceKind::Max,
         ReduceKind::Min,
     ];
-    for len in [2048usize, 24_576usize] {
+    for len in [2048usize, 24_576usize, 200_000usize] {
         let base0: Vec<f32> = (0..len).map(|i| ((i * 7 + 3) % 97) as f32 * 0.125 - 6.0).collect();
         let base1: Vec<f32> = (0..len).map(|i| ((i * 11 + 5) % 89) as f32 * 0.25 - 9.0).collect();
 
@@ -427,6 +427,7 @@ fn uc_two_rank_all_reduce_typed_f16_bf16_f32() {
     for (dtype, elems, tol) in [
         (rlx_ir::DType::F16, 2048usize, 1e-2f32),
         (rlx_ir::DType::F16, 40_000usize, 1e-2f32),
+        (rlx_ir::DType::F16, 300_000usize, 1e-2f32),
         (rlx_ir::DType::BF16, 2048usize, 5e-2f32),
         (rlx_ir::DType::F32, 2048usize, 1e-5f32),
     ] {
