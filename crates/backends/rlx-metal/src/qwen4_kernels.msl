@@ -670,7 +670,7 @@ kernel void qwen4_gdn_lazy_ring_fused3(
     if (hi >= heads) return;
 
     const uint replay_start = uint(arena[args.ctrl_off + 0ul]);
-    const uint replay_count = uint(arena[args.ctrl_off + 1ul]);
+    const uint replay_count = min(uint(arena[args.ctrl_off + 1ul]), ring_slots);
     const uint write_start  = uint(arena[args.ctrl_off + 2ul]);
     const uint flush_flag   = uint(arena[args.ctrl_off + 3ul]);
     const uint conv_write   = uint(arena[args.ctrl_off + 4ul]);
@@ -693,8 +693,7 @@ kernel void qwen4_gdn_lazy_ring_fused3(
     if ((sgid & 3u) == 0u) {
         const uint r_start = sgid >> 2u;
         for (uint row = r_start; row < seq; row += 2u) {
-            uint w_slot = conv_write + row;
-            while (w_slot >= conv_ring_slots) w_slot -= conv_ring_slots;
+            uint w_slot = (conv_write + row) % conv_ring_slots;
             float val[4];
             float sum_sq = 0.0f;
             #pragma unroll
@@ -731,8 +730,7 @@ kernel void qwen4_gdn_lazy_ring_fused3(
     } else if ((sgid & 3u) == 1u) {
         const uint r_start = sgid >> 2u;
         for (uint row = r_start; row < seq; row += 2u) {
-            uint w_slot = conv_write + row;
-            while (w_slot >= conv_ring_slots) w_slot -= conv_ring_slots;
+            uint w_slot = (conv_write + row) % conv_ring_slots;
             float val[4];
             float sum_sq = 0.0f;
             #pragma unroll
@@ -769,8 +767,7 @@ kernel void qwen4_gdn_lazy_ring_fused3(
     } else if ((sgid & 3u) == 2u) {
         const uint r_start = sgid >> 2u;
         for (uint row = r_start; row < seq; row += 2u) {
-            uint w_slot = conv_write + row;
-            while (w_slot >= conv_ring_slots) w_slot -= conv_ring_slots;
+            uint w_slot = (conv_write + row) % conv_ring_slots;
             #pragma unroll
             for (uint m = 0u; m < 4u; ++m) {
                 const uint idx = m * 32u + uint(lane);
@@ -843,8 +840,7 @@ kernel void qwen4_gdn_lazy_ring_fused3(
         }
 
         for (uint p = 0u; p < replay_count; ++p) {
-            uint slot = replay_start + p;
-            while (slot >= ring_slots) slot -= ring_slots;
+            uint slot = (replay_start + p) % ring_slots;
             const ulong slot_base = args.ring_off + ulong(slot) * slot_stride;
             const ulong k_slot = slot_base + ulong(hi) * n;
             const ulong d_slot = slot_base + ulong(hs_n) + ulong(hi) * n;
@@ -898,8 +894,7 @@ kernel void qwen4_gdn_lazy_ring_fused3(
             }
             threadgroup const float* k_ptr = k_sh + ti * Q4M_GDN_MAX_N;
             threadgroup const float* q_ptr = q_sh + ti * Q4M_GDN_MAX_N;
-            uint w_slot = write_start + ti;
-            while (w_slot >= ring_slots) w_slot -= ring_slots;
+            uint w_slot = (write_start + ti) % ring_slots;
             const ulong w_base = args.ring_off + ulong(w_slot) * slot_stride;
             const ulong wk_slot = w_base + ulong(hi) * n;
             const ulong wd_slot = w_base + ulong(hs_n) + ulong(hi) * n;
@@ -977,8 +972,7 @@ kernel void qwen4_gdn_lazy_ring_fused3(
         }
 
         for (uint p = 0u; p < replay_count; ++p) {
-            uint slot = replay_start + p;
-            while (slot >= ring_slots) slot -= ring_slots;
+            uint slot = (replay_start + p) % ring_slots;
             const ulong slot_base = args.ring_off + ulong(slot) * slot_stride;
             const ulong k_slot = slot_base + ulong(hi) * n;
             const ulong d_slot = slot_base + ulong(hs_n) + ulong(hi) * n;
@@ -1031,8 +1025,7 @@ kernel void qwen4_gdn_lazy_ring_fused3(
             }
             threadgroup const float* k_ptr = k_sh + ti * Q4M_GDN_MAX_N;
             threadgroup const float* q_ptr = q_sh + ti * Q4M_GDN_MAX_N;
-            uint w_slot = write_start + ti;
-            while (w_slot >= ring_slots) w_slot -= ring_slots;
+            uint w_slot = (write_start + ti) % ring_slots;
             const ulong w_base = args.ring_off + ulong(w_slot) * slot_stride;
             const ulong wk_slot = w_base + ulong(hi) * n;
             const ulong wd_slot = w_base + ulong(hs_n) + ulong(hi) * n;
