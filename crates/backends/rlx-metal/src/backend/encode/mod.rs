@@ -647,83 +647,12 @@ impl MetalExecutable {
         #[allow(unused_assignments)]
         let mut thunks_dispatched = 0usize;
 
-        struct PendingCollective {
-            thunk_idx: usize,
-            sig_val: u64,
-            wait_val: u64,
-            cmd_buf: crate::mtl::CommandBuffer,
-        }
-        let mut pending_collectives: Vec<PendingCollective> = Vec::new();
         let use_shared_event = self.shared_event.is_some()
             && rlx_ir::env::flag_or("RLX_METAL_SHARED_EVENT_SYNC", true);
-
-        let drain_pending_collectives = |pending: &mut Vec<PendingCollective>| {
-            if pending.is_empty() {
-                return;
-            }
-            let ev = self
-                .shared_event
-                .as_ref()
-                .expect("shared_event present when pending_collectives is non-empty");
-            let arena_ptr = self.arena.buffer.contents() as *mut u8;
-            for pc in pending.drain(..) {
-                let t0 = std::time::Instant::now();
-                let mut spins: u32 = 0;
-                while ev.signaled_value() < pc.sig_val {
-                    std::hint::spin_loop();
-                    spins = spins.wrapping_add(1);
-                    if (spins & 4095) == 0 {
-                        if pc.cmd_buf.status() == crate::mtl::MTLCommandBufferStatus::Error {
-                            check_cmd_buf_status(&pc.cmd_buf, "shared_event collective");
-                        }
-                        if t0.elapsed() > std::time::Duration::from_secs(30) {
-                            panic!(
-                                "rlx-metal: shared_event collective timed out after 30s at thunk {} (sig_val={}, current={})",
-                                pc.thunk_idx,
-                                pc.sig_val,
-                                ev.signaled_value()
-                            );
-                        }
-                    }
-                }
-                let Thunk::CustomOp {
-                    kernel,
-                    inputs,
-                    output,
-                    attrs,
-                } = &self.schedule.thunks[pc.thunk_idx]
-                else {
-                    unreachable!("pending collective thunk_idx must refer to Thunk::CustomOp");
-                };
-                let in_views: Vec<(&[u8], &rlx_ir::Shape)> = inputs
-                    .iter()
-                    .map(|(off, len, shape)| {
-                        let n_bytes = (*len as usize) * shape.dtype().size_bytes();
-                        let data: &[u8] = unsafe {
-                            std::slice::from_raw_parts(arena_ptr.add(*off), n_bytes)
-                        };
-                        (data, shape)
-                    })
-                    .collect();
-                let (out_off, out_len, out_shape) = output;
-                let out_bytes = (*out_len as usize) * out_shape.dtype().size_bytes();
-                let out_data: &mut [u8] = unsafe {
-                    std::slice::from_raw_parts_mut(arena_ptr.add(*out_off), out_bytes)
-                };
-                if let Err(e) = kernel.execute(&in_views, (out_data, out_shape), attrs) {
-                    panic!(
-                        "rlx-metal: Op::Custom('{}') kernel failed: {e}",
-                        kernel.name()
-                    );
-                }
-                ev.set_signaled_value(pc.wait_val);
-            }
-        };
 
         let flush_deferred_host = |cmd_buf: &mut crate::mtl::CommandBuffer,
                                    enc: &mut Option<crate::mtl::ComputeCommandEncoder>,
                                    deferred: &mut Vec<DeferredHostOp>,
-                                   pending: &mut Vec<PendingCollective>,
                                    trace_cbs: &mut u32| {
             if deferred.is_empty() {
                 return;
@@ -731,7 +660,6 @@ impl MetalExecutable {
             if let Some(active) = enc.take() {
                 active.end_encoding();
             }
-            drain_pending_collectives(pending);
             if trace {
                 *trace_cbs += 1;
                 eprintln!("[metal-trace-sync] thunks={trace_thunks} at_thunk=? name=deferred_host");
@@ -1447,7 +1375,7 @@ impl MetalExecutable {
 
         macro_rules! e {
             () => {{
-                flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host, &mut pending_collectives, &mut trace_cbs);
+                flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host, &mut trace_cbs);
                 if enc.is_none() {
                     let dispatch_ty = if concurrent_cell.get() {
                         crate::mtl::MTLDispatchType::Concurrent
@@ -1479,7 +1407,7 @@ impl MetalExecutable {
                 if narrow_batch.is_some() {
                     flush_pending_narrow_batch(e!(), k, &self.arena.buffer, &mut narrow_batch);
                 }
-                flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host, &mut pending_collectives, &mut trace_cbs);
+                flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host, &mut trace_cbs);
                 if let Some(active) = enc.take() {
                     active.end_encoding();
                 }
@@ -1506,11 +1434,10 @@ impl MetalExecutable {
         /// compute consumer reads the same arena slot (Gemma E2B gate→gelu).
         macro_rules! sync_gpu {
             ($at:expr) => {{
-                flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host, &mut pending_collectives, &mut trace_cbs);
+                flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host, &mut trace_cbs);
                 if let Some(active) = enc.take() {
                     active.end_encoding();
                 }
-                drain_pending_collectives(&mut pending_collectives);
                 trace_sync!(Some($at));
                 cmd_buf.commit();
         crate::device::touch_queue_activity();
@@ -2540,13 +2467,11 @@ impl MetalExecutable {
                             &mut cmd_buf,
                             &mut enc,
                             &mut deferred_host,
-                            &mut pending_collectives,
                             &mut trace_cbs,
                         );
                         if let Some(active) = enc.take() {
                             active.end_encoding();
                         }
-                        drain_pending_collectives(&mut pending_collectives);
                         trace_sync!(Some(idx));
                         cmd_buf.commit();
         crate::device::touch_queue_activity();
@@ -2592,13 +2517,11 @@ impl MetalExecutable {
                             &mut cmd_buf,
                             &mut enc,
                             &mut deferred_host,
-                            &mut pending_collectives,
                             &mut trace_cbs,
                         );
                         if let Some(active) = enc.take() {
                             active.end_encoding();
                         }
-                        drain_pending_collectives(&mut pending_collectives);
                         trace_sync!(Some(idx));
                         cmd_buf.commit();
         crate::device::touch_queue_activity();
@@ -6621,45 +6544,51 @@ impl MetalExecutable {
                                 );
                             }
                         }
-                    } else if use_shared_event && kernel.name().starts_with("collective.") {
-                        if pending_collectives.len() >= 48 {
-                            drain_pending_collectives(&mut pending_collectives);
-                        }
-                        end_msl!();
-                        trace_sync!(Some(idx));
-                        let base = self.shared_event_val.get();
-                        let sig = base + 1;
-                        let wait_v = base + 2;
-                        self.shared_event_val.set(wait_v);
-                        let ev = self.shared_event.as_ref().unwrap();
-                        cmd_buf.encode_signal_event(ev, sig);
-                        cmd_buf.commit();
-                        crate::device::touch_queue_activity();
-                        pending_collectives.push(PendingCollective {
-                            thunk_idx: idx,
-                            sig_val: sig,
-                            wait_val: wait_v,
-                            cmd_buf,
-                        });
-                        cmd_buf = dev.queue.new_command_buffer().to_owned();
-                        cmd_buf.encode_wait_for_event(ev, wait_v);
                     } else {
                         // Op::Custom is a sync point. Encoder is now
                         // owned (refcounted) rather than borrowed from
                         // cmd_buf, so we can flush the current cmd_buf
                         // and rebind it to a fresh one without borrow
-                        // conflicts. Sync cost is one queue trip
-                        // (wait_until_completed); the host kernel runs
-                        // against the unified-memory arena directly —
-                        // `Buffer::contents()` is host-accessible for
-                        // shared-storage buffers on Apple Silicon, so
-                        // there's no copy.
+                        // conflicts. For collective ops, signal an
+                        // MTLSharedEvent and spin in userspace instead
+                        // of waiting on wait_until_completed() Mach IPC;
+                        // the host kernel runs against the unified-memory
+                        // arena directly — `Buffer::contents()` is
+                        // host-accessible for shared-storage buffers on
+                        // Apple Silicon, so there's no copy.
                         end_msl!();
-                        drain_pending_collectives(&mut pending_collectives);
                         trace_sync!(Some(idx));
-                        cmd_buf.commit();
-        crate::device::touch_queue_activity();
-                        cmd_buf.wait_until_completed();
+                        if use_shared_event && kernel.name().starts_with("collective.") {
+                            let sig = self.shared_event_val.get() + 1;
+                            self.shared_event_val.set(sig);
+                            let ev = self.shared_event.as_ref().unwrap();
+                            cmd_buf.encode_signal_event(ev, sig);
+                            cmd_buf.commit();
+                            crate::device::touch_queue_activity();
+                            let t0 = std::time::Instant::now();
+                            let mut spins: u32 = 0;
+                            while ev.signaled_value() < sig {
+                                std::hint::spin_loop();
+                                spins = spins.wrapping_add(1);
+                                if (spins & 4095) == 0 {
+                                    if cmd_buf.status()
+                                        == crate::mtl::MTLCommandBufferStatus::Error
+                                    {
+                                        check_cmd_buf_status(&cmd_buf, "shared_event collective");
+                                    }
+                                    if t0.elapsed() > std::time::Duration::from_secs(30) {
+                                        panic!(
+                                            "rlx-metal: shared_event collective timed out after 30s at thunk {idx} (sig={sig}, current={})",
+                                            ev.signaled_value()
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            cmd_buf.commit();
+                            crate::device::touch_queue_activity();
+                            cmd_buf.wait_until_completed();
+                        }
 
                         let arena_ptr = self.arena.buffer.contents() as *mut u8;
                         let in_views: Vec<(&[u8], &rlx_ir::Shape)> = inputs
@@ -11953,7 +11882,6 @@ impl MetalExecutable {
         };
         cmd_buf.commit();
         crate::device::touch_queue_activity();
-        drain_pending_collectives(&mut pending_collectives);
         let t_commit_done = if trace {
             Some(std::time::Instant::now())
         } else {
