@@ -105,6 +105,9 @@ pub struct MetalExecutable {
     shared_event: Option<crate::mtl::SharedEvent>,
     /// Monotonically increasing signal/wait counter for `shared_event`.
     shared_event_val: std::cell::Cell<u64>,
+    /// Dedicated command queue for graphs with `collective.*` ops so hardware
+    /// `MTLSharedEvent` waits never stall unrelated callers on `dev.queue`.
+    exec_queue: Option<crate::mtl::CommandQueue>,
     /// Active-extent hint (`Some((actual, upper))`) for L1 bucketed
     /// dispatch. When set AND every thunk in `schedule` is in the
     /// safe set, `encode_commit` bypasses MPSGraph + ICB segments
@@ -462,6 +465,16 @@ impl MetalExecutable {
         let table = self.sdpa_tune_winners.borrow();
         let last_used = self.sdpa_tune_last_used.borrow();
         let _ = persist_sdpa_tune_table_file(&path, &table, &last_used);
+    }
+
+    /// Return the command queue bound to this executable (`exec_queue` when
+    /// present, otherwise the global device queue).
+    #[inline]
+    pub(crate) fn queue<'a>(
+        &'a self,
+        dev: &'a crate::device::MetalDevice,
+    ) -> &'a crate::mtl::CommandQueueRef {
+        self.exec_queue.as_deref().unwrap_or(&dev.queue)
     }
 
     /// Resolve a thunk offset that may be tagged for the weight, shared-input, or BF16 shadow MTLBuffer.
@@ -1427,13 +1440,19 @@ impl MetalExecutable {
             blit.end_encoding();
             if encoded > 0 {
                 cb.commit();
-                // Async FIFO on `dev.queue`: subsequent GPU work on `self` or
-                // `src` runs strictly after this blit without stalling the CPU;
-                // any CPU read/write on either executable waits via
-                // `sync_pending_copies()`.
-                let owned = cb.to_owned();
-                *self.pending_copy_cb.borrow_mut() = Some(owned.clone());
-                *src.pending_copy_cb.borrow_mut() = Some(owned);
+                if self.exec_queue.is_some() || src.exec_queue.is_some() {
+                    // `exec_queue` is distinct from `dev.queue`, so wait synchronously
+                    // once after prefill rather than relying on FIFO ordering.
+                    cb.wait_until_completed();
+                } else {
+                    // Async FIFO on `dev.queue`: subsequent GPU work on `self` or
+                    // `src` runs strictly after this blit without stalling the CPU;
+                    // any CPU read/write on either executable waits via
+                    // `sync_pending_copies()`.
+                    let owned = cb.to_owned();
+                    *self.pending_copy_cb.borrow_mut() = Some(owned.clone());
+                    *src.pending_copy_cb.borrow_mut() = Some(owned);
+                }
             }
         } else {
             self.sync_pending_copies();
@@ -2356,7 +2375,7 @@ impl MetalExecutable {
             }
         }
         let kk = crate::kernels::kernels();
-        let cb = dev.queue.new_command_buffer();
+        let cb = self.queue(dev).new_command_buffer();
         let enc = cb.compute_command_encoder();
         if !local_copies.is_empty() {
             let count = local_copies.len() as u32;

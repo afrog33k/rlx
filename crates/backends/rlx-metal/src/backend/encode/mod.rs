@@ -586,7 +586,8 @@ impl MetalExecutable {
             None
         };
         let dev = metal_device().expect("Metal device required");
-        let mut cmd_buf = dev.queue.new_command_buffer().to_owned();
+        let queue = self.queue(dev);
+        let mut cmd_buf = queue.new_command_buffer().to_owned();
         // The run's first buffer, for `gpu_span`: a host thunk mid-run commits
         // `cmd_buf` and starts another, and the span runs from this one's start.
         let first_cmd_buf = cmd_buf.clone();
@@ -647,12 +648,127 @@ impl MetalExecutable {
         #[allow(unused_assignments)]
         let mut thunks_dispatched = 0usize;
 
+        struct PendingCollective {
+            thunk_idx: usize,
+            sig_val: u64,
+            wait_val: u64,
+            cmd_buf: crate::mtl::CommandBuffer,
+        }
+        struct SharedEventUnwindGuard<'a> {
+            ev: Option<&'a crate::mtl::SharedEvent>,
+            max_wait: u64,
+        }
+        impl Drop for SharedEventUnwindGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(ev) = self.ev
+                    && self.max_wait > 0
+                    && ev.signaled_value() < self.max_wait
+                {
+                    ev.set_signaled_value(self.max_wait);
+                }
+            }
+        }
+        let mut pending_collective: Option<PendingCollective> = None;
+        let mut coll_n: u32 = 0;
+        let mut coll_spin_us: f64 = 0.0;
+        let mut coll_exec_us: f64 = 0.0;
         let use_shared_event = self.shared_event.is_some()
             && rlx_ir::env::flag_or("RLX_METAL_SHARED_EVENT_SYNC", true);
+        let mut unwind_guard = SharedEventUnwindGuard {
+            ev: if use_shared_event {
+                self.shared_event.as_ref()
+            } else {
+                None
+            },
+            max_wait: 0,
+        };
+
+        let drain_pending_collective = |pending: &mut Option<PendingCollective>,
+                                        coll_n: &mut u32,
+                                        coll_spin_us: &mut f64,
+                                        coll_exec_us: &mut f64| {
+            let Some(pc) = pending.take() else {
+                return;
+            };
+            let ev = self
+                .shared_event
+                .as_ref()
+                .expect("shared_event present when pending_collective is Some");
+            let t_spin0 = if trace {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            let t0 = std::time::Instant::now();
+            let mut spins: u32 = 0;
+            while ev.signaled_value() < pc.sig_val {
+                std::hint::spin_loop();
+                spins = spins.wrapping_add(1);
+                if (spins & 4095) == 0 {
+                    if pc.cmd_buf.status() == crate::mtl::MTLCommandBufferStatus::Error {
+                        check_cmd_buf_status(&pc.cmd_buf, "shared_event collective");
+                    }
+                    if t0.elapsed() > std::time::Duration::from_secs(30) {
+                        panic!(
+                            "rlx-metal: shared_event collective timed out after 30s at thunk {} (sig_val={}, current={})",
+                            pc.thunk_idx,
+                            pc.sig_val,
+                            ev.signaled_value()
+                        );
+                    }
+                }
+            }
+            if let Some(ts) = t_spin0 {
+                *coll_spin_us += ts.elapsed().as_secs_f64() * 1e6;
+            }
+            let Thunk::CustomOp {
+                kernel,
+                inputs,
+                output,
+                attrs,
+            } = &self.schedule.thunks[pc.thunk_idx]
+            else {
+                unreachable!("pending collective thunk_idx must refer to Thunk::CustomOp");
+            };
+            let arena_ptr = self.arena.buffer.contents() as *mut u8;
+            let in_views: Vec<(&[u8], &rlx_ir::Shape)> = inputs
+                .iter()
+                .map(|(off, len, shape)| {
+                    let n_bytes = (*len as usize) * shape.dtype().size_bytes();
+                    let data: &[u8] =
+                        unsafe { std::slice::from_raw_parts(arena_ptr.add(*off), n_bytes) };
+                    (data, shape)
+                })
+                .collect();
+            let (out_off, out_len, out_shape) = output;
+            let out_bytes = (*out_len as usize) * out_shape.dtype().size_bytes();
+            let out_data: &mut [u8] =
+                unsafe { std::slice::from_raw_parts_mut(arena_ptr.add(*out_off), out_bytes) };
+            let t_ex0 = if trace {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            if let Err(e) = kernel.execute(&in_views, (out_data, out_shape), attrs) {
+                panic!(
+                    "rlx-metal: Op::Custom('{}') kernel failed: {e}",
+                    kernel.name()
+                );
+            }
+            if let Some(te) = t_ex0 {
+                *coll_exec_us += te.elapsed().as_secs_f64() * 1e6;
+            }
+            *coll_n += 1;
+            ev.set_signaled_value(pc.wait_val);
+        };
 
         let flush_deferred_host = |cmd_buf: &mut crate::mtl::CommandBuffer,
                                    enc: &mut Option<crate::mtl::ComputeCommandEncoder>,
                                    deferred: &mut Vec<DeferredHostOp>,
+                                   pending: &mut Option<PendingCollective>,
+                                   coll_n: &mut u32,
+                                   coll_spin_us: &mut f64,
+                                   coll_exec_us: &mut f64,
                                    trace_cbs: &mut u32| {
             if deferred.is_empty() {
                 return;
@@ -665,7 +781,8 @@ impl MetalExecutable {
                 eprintln!("[metal-trace-sync] thunks={trace_thunks} at_thunk=? name=deferred_host");
             }
             cmd_buf.commit();
-        crate::device::touch_queue_activity();
+            crate::device::touch_queue_activity();
+            drain_pending_collective(pending, coll_n, coll_spin_us, coll_exec_us);
             cmd_buf.wait_until_completed();
             let arena_ptr = self.arena.buffer.contents() as *mut u8;
             for op in deferred.drain(..) {
@@ -1370,12 +1487,12 @@ impl MetalExecutable {
                     },
                 }
             }
-            *cmd_buf = dev.queue.new_command_buffer().to_owned();
+            *cmd_buf = queue.new_command_buffer().to_owned();
         };
 
         macro_rules! e {
             () => {{
-                flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host, &mut trace_cbs);
+                flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host, &mut pending_collective, &mut coll_n, &mut coll_spin_us, &mut coll_exec_us, &mut trace_cbs);
                 if enc.is_none() {
                     let dispatch_ty = if concurrent_cell.get() {
                         crate::mtl::MTLDispatchType::Concurrent
@@ -1407,7 +1524,7 @@ impl MetalExecutable {
                 if narrow_batch.is_some() {
                     flush_pending_narrow_batch(e!(), k, &self.arena.buffer, &mut narrow_batch);
                 }
-                flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host, &mut trace_cbs);
+                flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host, &mut pending_collective, &mut coll_n, &mut coll_spin_us, &mut coll_exec_us, &mut trace_cbs);
                 if let Some(active) = enc.take() {
                     active.end_encoding();
                 }
@@ -1434,16 +1551,22 @@ impl MetalExecutable {
         /// compute consumer reads the same arena slot (Gemma E2B gate→gelu).
         macro_rules! sync_gpu {
             ($at:expr) => {{
-                flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host, &mut trace_cbs);
+                flush_deferred_host(&mut cmd_buf, &mut enc, &mut deferred_host, &mut pending_collective, &mut coll_n, &mut coll_spin_us, &mut coll_exec_us, &mut trace_cbs);
                 if let Some(active) = enc.take() {
                     active.end_encoding();
                 }
                 trace_sync!(Some($at));
                 cmd_buf.commit();
-        crate::device::touch_queue_activity();
+                crate::device::touch_queue_activity();
+                drain_pending_collective(
+                    &mut pending_collective,
+                    &mut coll_n,
+                    &mut coll_spin_us,
+                    &mut coll_exec_us,
+                );
                 cmd_buf.wait_until_completed();
                 check_cmd_buf_status(&cmd_buf, "sync_gpu");
-                cmd_buf = dev.queue.new_command_buffer().to_owned();
+                cmd_buf = queue.new_command_buffer().to_owned();
             }};
         }
 
@@ -1775,6 +1898,12 @@ impl MetalExecutable {
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
         crate::device::touch_queue_activity();
+                    drain_pending_collective(
+                        &mut pending_collective,
+                        &mut coll_n,
+                        &mut coll_spin_us,
+                        &mut coll_exec_us,
+                    );
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     rlx_cpu::thunk::exec_cast_generic(
@@ -1785,7 +1914,7 @@ impl MetalExecutable {
                         *dst_dt,
                         arena_ptr,
                     );
-                    cmd_buf = dev.queue.new_command_buffer().to_owned();
+                    cmd_buf = queue.new_command_buffer().to_owned();
                 }
                 Thunk::CastTruncF32 { src, dst, len } => {
                     let len = scale(*len);
@@ -1796,6 +1925,12 @@ impl MetalExecutable {
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
         crate::device::touch_queue_activity();
+                    drain_pending_collective(
+                        &mut pending_collective,
+                        &mut coll_n,
+                        &mut coll_spin_us,
+                        &mut coll_exec_us,
+                    );
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     let s = unsafe {
@@ -1810,7 +1945,7 @@ impl MetalExecutable {
                     for i in 0..len as usize {
                         d[i] = s[i].trunc();
                     }
-                    cmd_buf = dev.queue.new_command_buffer().to_owned();
+                    cmd_buf = queue.new_command_buffer().to_owned();
                 }
                 Thunk::Sgemm {
                     a,
@@ -2467,6 +2602,10 @@ impl MetalExecutable {
                             &mut cmd_buf,
                             &mut enc,
                             &mut deferred_host,
+                            &mut pending_collective,
+                            &mut coll_n,
+                            &mut coll_spin_us,
+                            &mut coll_exec_us,
                             &mut trace_cbs,
                         );
                         if let Some(active) = enc.take() {
@@ -2474,11 +2613,17 @@ impl MetalExecutable {
                         }
                         trace_sync!(Some(idx));
                         cmd_buf.commit();
-        crate::device::touch_queue_activity();
+                        crate::device::touch_queue_activity();
+                        drain_pending_collective(
+                            &mut pending_collective,
+                            &mut coll_n,
+                            &mut coll_spin_us,
+                            &mut coll_exec_us,
+                        );
                         cmd_buf.wait_until_completed();
-                        cmd_buf = dev.queue.new_command_buffer().to_owned();
+                        cmd_buf = queue.new_command_buffer().to_owned();
                         crate::mps_gelu::encode_gelu_approx_out(
-                            &dev.queue,
+                            queue,
                             &self.arena.buffer,
                             *src,
                             *dst,
@@ -2517,6 +2662,10 @@ impl MetalExecutable {
                             &mut cmd_buf,
                             &mut enc,
                             &mut deferred_host,
+                            &mut pending_collective,
+                            &mut coll_n,
+                            &mut coll_spin_us,
+                            &mut coll_exec_us,
                             &mut trace_cbs,
                         );
                         if let Some(active) = enc.take() {
@@ -2524,11 +2673,17 @@ impl MetalExecutable {
                         }
                         trace_sync!(Some(idx));
                         cmd_buf.commit();
-        crate::device::touch_queue_activity();
+                        crate::device::touch_queue_activity();
+                        drain_pending_collective(
+                            &mut pending_collective,
+                            &mut coll_n,
+                            &mut coll_spin_us,
+                            &mut coll_exec_us,
+                        );
                         cmd_buf.wait_until_completed();
-                        cmd_buf = dev.queue.new_command_buffer().to_owned();
+                        cmd_buf = queue.new_command_buffer().to_owned();
                         crate::mps_gelu::encode_gelu_approx_out(
-                            &dev.queue,
+                            queue,
                             &self.arena.buffer,
                             *data,
                             *data,
@@ -4208,8 +4363,14 @@ impl MetalExecutable {
                         trace_sync!(Some(idx));
                         cmd_buf.commit();
         crate::device::touch_queue_activity();
+                        drain_pending_collective(
+                            &mut pending_collective,
+                            &mut coll_n,
+                            &mut coll_spin_us,
+                            &mut coll_exec_us,
+                        );
                         cmd_buf.wait_until_completed();
-                        cmd_buf = dev.queue.new_command_buffer().to_owned();
+                        cmd_buf = queue.new_command_buffer().to_owned();
                         let bhsd = *bhsd != 0;
                         let q_len = if bhsd {
                             b * nh * sq * dh
@@ -5732,6 +5893,12 @@ impl MetalExecutable {
                         trace_sync!(Some(idx));
                         cmd_buf.commit();
         crate::device::touch_queue_activity();
+                        drain_pending_collective(
+                            &mut pending_collective,
+                            &mut coll_n,
+                            &mut coll_spin_us,
+                            &mut coll_exec_us,
+                        );
                         cmd_buf.wait_until_completed();
                         let arena_ptr = self.arena.buffer.contents() as *mut u8;
                         let elem = match dt {
@@ -5756,7 +5923,7 @@ impl MetalExecutable {
                                 }
                             }
                         }
-                        cmd_buf = dev.queue.new_command_buffer().to_owned();
+                        cmd_buf = queue.new_command_buffer().to_owned();
                     }
                 }
                 Thunk::Compare {
@@ -6518,8 +6685,14 @@ impl MetalExecutable {
                             trace_sync!(Some(idx));
                             cmd_buf.commit();
         crate::device::touch_queue_activity();
+                            drain_pending_collective(
+                                &mut pending_collective,
+                                &mut coll_n,
+                                &mut coll_spin_us,
+                                &mut coll_exec_us,
+                            );
                             cmd_buf.wait_until_completed();
-                            cmd_buf = dev.queue.new_command_buffer().to_owned();
+                            cmd_buf = queue.new_command_buffer().to_owned();
                             let arena_ptr = self.arena.buffer.contents() as *mut u8;
                             let in_views: Vec<(&[u8], &rlx_ir::Shape)> = inputs
                                 .iter()
@@ -6544,51 +6717,59 @@ impl MetalExecutable {
                                 );
                             }
                         }
+                    } else if use_shared_event && kernel.name().starts_with("collective.") {
+                        // Depth-1 lookahead on `exec_queue`: encode signal `sig`
+                        // on layer L's `cmd_buf` and commit BEFORE draining
+                        // layer L-1's collective, so layer L sits queued on IOGPU
+                        // waiting on `prev.wait_val` while host runs layer L-1's
+                        // RDMA AllReduce and immediately encodes layer L+1.
+                        end_msl!();
+                        trace_sync!(Some(idx));
+                        let base = self.shared_event_val.get();
+                        let sig = base + 1;
+                        let wait_v = base + 2;
+                        self.shared_event_val.set(wait_v);
+                        let ev = self.shared_event.as_ref().unwrap();
+                        cmd_buf.encode_signal_event(ev, sig);
+                        cmd_buf.commit();
+                        crate::device::touch_queue_activity();
+                        drain_pending_collective(
+                            &mut pending_collective,
+                            &mut coll_n,
+                            &mut coll_spin_us,
+                            &mut coll_exec_us,
+                        );
+                        pending_collective = Some(PendingCollective {
+                            thunk_idx: idx,
+                            sig_val: sig,
+                            wait_val: wait_v,
+                            cmd_buf,
+                        });
+                        cmd_buf = queue.new_command_buffer().to_owned();
+                        cmd_buf.encode_wait_for_event(ev, wait_v);
+                        unwind_guard.max_wait = wait_v;
                     } else {
                         // Op::Custom is a sync point. Encoder is now
                         // owned (refcounted) rather than borrowed from
                         // cmd_buf, so we can flush the current cmd_buf
                         // and rebind it to a fresh one without borrow
-                        // conflicts. For collective ops, signal an
-                        // MTLSharedEvent and spin in userspace instead
-                        // of waiting on wait_until_completed() Mach IPC;
-                        // the host kernel runs against the unified-memory
-                        // arena directly — `Buffer::contents()` is
-                        // host-accessible for shared-storage buffers on
-                        // Apple Silicon, so there's no copy.
+                        // conflicts. Sync cost is one queue trip
+                        // (wait_until_completed); the host kernel runs
+                        // against the unified-memory arena directly —
+                        // `Buffer::contents()` is host-accessible for
+                        // shared-storage buffers on Apple Silicon, so
+                        // there's no copy.
                         end_msl!();
                         trace_sync!(Some(idx));
-                        if use_shared_event && kernel.name().starts_with("collective.") {
-                            let sig = self.shared_event_val.get() + 1;
-                            self.shared_event_val.set(sig);
-                            let ev = self.shared_event.as_ref().unwrap();
-                            cmd_buf.encode_signal_event(ev, sig);
-                            cmd_buf.commit();
-                            crate::device::touch_queue_activity();
-                            let t0 = std::time::Instant::now();
-                            let mut spins: u32 = 0;
-                            while ev.signaled_value() < sig {
-                                std::hint::spin_loop();
-                                spins = spins.wrapping_add(1);
-                                if (spins & 4095) == 0 {
-                                    if cmd_buf.status()
-                                        == crate::mtl::MTLCommandBufferStatus::Error
-                                    {
-                                        check_cmd_buf_status(&cmd_buf, "shared_event collective");
-                                    }
-                                    if t0.elapsed() > std::time::Duration::from_secs(30) {
-                                        panic!(
-                                            "rlx-metal: shared_event collective timed out after 30s at thunk {idx} (sig={sig}, current={})",
-                                            ev.signaled_value()
-                                        );
-                                    }
-                                }
-                            }
-                        } else {
-                            cmd_buf.commit();
-                            crate::device::touch_queue_activity();
-                            cmd_buf.wait_until_completed();
-                        }
+                        cmd_buf.commit();
+                        crate::device::touch_queue_activity();
+                        drain_pending_collective(
+                            &mut pending_collective,
+                            &mut coll_n,
+                            &mut coll_spin_us,
+                            &mut coll_exec_us,
+                        );
+                        cmd_buf.wait_until_completed();
 
                         let arena_ptr = self.arena.buffer.contents() as *mut u8;
                         let in_views: Vec<(&[u8], &rlx_ir::Shape)> = inputs
@@ -6617,7 +6798,7 @@ impl MetalExecutable {
                         // function's final `cmd_buf.commit()` will commit
                         // this one (containing whatever ops follow, or
                         // empty if Op::Custom was the trailing thunk).
-                        cmd_buf = dev.queue.new_command_buffer().to_owned();
+                        cmd_buf = queue.new_command_buffer().to_owned();
                     }
                 }
 
@@ -6664,6 +6845,12 @@ impl MetalExecutable {
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
         crate::device::touch_queue_activity();
+                    drain_pending_collective(
+                        &mut pending_collective,
+                        &mut coll_n,
+                        &mut coll_spin_us,
+                        &mut coll_exec_us,
+                    );
                     cmd_buf.wait_until_completed();
 
                     let arena_ptr = self.arena.buffer.contents() as *const u8;
@@ -6690,7 +6877,7 @@ impl MetalExecutable {
                     }
 
                     // Fresh cmd_buf for subsequent thunks (mirrors CustomOp).
-                    cmd_buf = dev.queue.new_command_buffer().to_owned();
+                    cmd_buf = queue.new_command_buffer().to_owned();
                 }
 
                 Thunk::GaussianSplatRender {
@@ -6722,6 +6909,12 @@ impl MetalExecutable {
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
         crate::device::touch_queue_activity();
+                    drain_pending_collective(
+                        &mut pending_collective,
+                        &mut coll_n,
+                        &mut coll_spin_us,
+                        &mut coll_exec_us,
+                    );
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -6783,7 +6976,7 @@ impl MetalExecutable {
                             arena_ptr,
                         );
                     }
-                    cmd_buf = dev.queue.new_command_buffer().to_owned();
+                    cmd_buf = queue.new_command_buffer().to_owned();
                 }
 
                 Thunk::GaussianSplatRenderBackward {
@@ -6820,6 +7013,12 @@ impl MetalExecutable {
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
         crate::device::touch_queue_activity();
+                    drain_pending_collective(
+                        &mut pending_collective,
+                        &mut coll_n,
+                        &mut coll_spin_us,
+                        &mut coll_exec_us,
+                    );
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -6855,7 +7054,7 @@ impl MetalExecutable {
                             arena_ptr,
                         );
                     }
-                    cmd_buf = dev.queue.new_command_buffer().to_owned();
+                    cmd_buf = queue.new_command_buffer().to_owned();
                 }
 
                 Thunk::GaussianSplatPrepare {
@@ -6888,6 +7087,12 @@ impl MetalExecutable {
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
         crate::device::touch_queue_activity();
+                    drain_pending_collective(
+                        &mut pending_collective,
+                        &mut coll_n,
+                        &mut coll_spin_us,
+                        &mut coll_exec_us,
+                    );
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -6919,7 +7124,7 @@ impl MetalExecutable {
                             arena_ptr,
                         );
                     }
-                    cmd_buf = dev.queue.new_command_buffer().to_owned();
+                    cmd_buf = queue.new_command_buffer().to_owned();
                 }
 
                 Thunk::GaussianSplatRasterize {
@@ -6942,6 +7147,12 @@ impl MetalExecutable {
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
         crate::device::touch_queue_activity();
+                    drain_pending_collective(
+                        &mut pending_collective,
+                        &mut coll_n,
+                        &mut coll_spin_us,
+                        &mut coll_exec_us,
+                    );
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -6985,7 +7196,7 @@ impl MetalExecutable {
                             arena_ptr,
                         );
                     }
-                    cmd_buf = dev.queue.new_command_buffer().to_owned();
+                    cmd_buf = queue.new_command_buffer().to_owned();
                 }
 
                 Thunk::AxialRope2dHost {
@@ -7005,6 +7216,12 @@ impl MetalExecutable {
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
         crate::device::touch_queue_activity();
+                    drain_pending_collective(
+                        &mut pending_collective,
+                        &mut coll_n,
+                        &mut coll_spin_us,
+                        &mut coll_exec_us,
+                    );
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -7023,7 +7240,7 @@ impl MetalExecutable {
                             arena_ptr,
                         );
                     }
-                    cmd_buf = dev.queue.new_command_buffer().to_owned();
+                    cmd_buf = queue.new_command_buffer().to_owned();
                 }
 
                 Thunk::Fft1d {
@@ -7074,6 +7291,12 @@ impl MetalExecutable {
                         trace_sync!(Some(idx));
                         cmd_buf.commit();
         crate::device::touch_queue_activity();
+                        drain_pending_collective(
+                            &mut pending_collective,
+                            &mut coll_n,
+                            &mut coll_spin_us,
+                            &mut coll_exec_us,
+                        );
                         cmd_buf.wait_until_completed();
                         let arena_ptr = self.arena.buffer.contents() as *mut u8;
                         unsafe {
@@ -7110,7 +7333,7 @@ impl MetalExecutable {
                                 ),
                             }
                         }
-                        cmd_buf = dev.queue.new_command_buffer().to_owned();
+                        cmd_buf = queue.new_command_buffer().to_owned();
                     }
                 }
 
@@ -7131,6 +7354,12 @@ impl MetalExecutable {
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
         crate::device::touch_queue_activity();
+                    drain_pending_collective(
+                        &mut pending_collective,
+                        &mut coll_n,
+                        &mut coll_spin_us,
+                        &mut coll_exec_us,
+                    );
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -7145,7 +7374,7 @@ impl MetalExecutable {
                             arena_ptr,
                         );
                     }
-                    cmd_buf = dev.queue.new_command_buffer().to_owned();
+                    cmd_buf = queue.new_command_buffer().to_owned();
                 }
 
                 Thunk::VqAssign {
@@ -7214,24 +7443,36 @@ impl MetalExecutable {
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
         crate::device::touch_queue_activity();
+                    drain_pending_collective(
+                        &mut pending_collective,
+                        &mut coll_n,
+                        &mut coll_spin_us,
+                        &mut coll_exec_us,
+                    );
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
                         rlx_cpu::rlx_execute_scan_on_bytes!(arena_ptr, desc);
                     }
-                    cmd_buf = dev.queue.new_command_buffer().to_owned();
+                    cmd_buf = queue.new_command_buffer().to_owned();
                 }
                 Thunk::HostOp { desc } => {
                     end_msl!();
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
         crate::device::touch_queue_activity();
+                    drain_pending_collective(
+                        &mut pending_collective,
+                        &mut coll_n,
+                        &mut coll_spin_us,
+                        &mut coll_exec_us,
+                    );
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
                         rlx_cpu::rlx_execute_host_op_on_bytes!(arena_ptr, desc);
                     }
-                    cmd_buf = dev.queue.new_command_buffer().to_owned();
+                    cmd_buf = queue.new_command_buffer().to_owned();
                 }
                 Thunk::GatherElements {
                     data,
@@ -7274,13 +7515,19 @@ impl MetalExecutable {
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
         crate::device::touch_queue_activity();
+                    drain_pending_collective(
+                        &mut pending_collective,
+                        &mut coll_n,
+                        &mut coll_spin_us,
+                        &mut coll_exec_us,
+                    );
                     cmd_buf.wait_until_completed();
                     check_cmd_buf_status(&cmd_buf, "CpuIndexing (scatter/gather host read)");
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
                         rlx_cpu::rlx_execute_indexing_on_bytes!(arena_ptr, thunk.inner());
                     }
-                    cmd_buf = dev.queue.new_command_buffer().to_owned();
+                    cmd_buf = queue.new_command_buffer().to_owned();
                 }
 
                 Thunk::LogMel {
@@ -7296,6 +7543,12 @@ impl MetalExecutable {
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
         crate::device::touch_queue_activity();
+                    drain_pending_collective(
+                        &mut pending_collective,
+                        &mut coll_n,
+                        &mut coll_spin_us,
+                        &mut coll_exec_us,
+                    );
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -7310,7 +7563,7 @@ impl MetalExecutable {
                             arena_ptr,
                         );
                     }
-                    cmd_buf = dev.queue.new_command_buffer().to_owned();
+                    cmd_buf = queue.new_command_buffer().to_owned();
                 }
 
                 Thunk::LogMelBackward {
@@ -7327,6 +7580,12 @@ impl MetalExecutable {
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
         crate::device::touch_queue_activity();
+                    drain_pending_collective(
+                        &mut pending_collective,
+                        &mut coll_n,
+                        &mut coll_spin_us,
+                        &mut coll_exec_us,
+                    );
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -7342,7 +7601,7 @@ impl MetalExecutable {
                             arena_ptr,
                         );
                     }
-                    cmd_buf = dev.queue.new_command_buffer().to_owned();
+                    cmd_buf = queue.new_command_buffer().to_owned();
                 }
 
                 Thunk::WelchPeaks {
@@ -7415,6 +7674,12 @@ impl MetalExecutable {
                             trace_sync!(Some(idx));
                             cmd_buf.commit();
         crate::device::touch_queue_activity();
+                            drain_pending_collective(
+                                &mut pending_collective,
+                                &mut coll_n,
+                                &mut coll_spin_us,
+                                &mut coll_exec_us,
+                            );
                             cmd_buf.wait_until_completed();
                             let arena_ptr = self.arena.buffer.contents() as *mut u8;
                             unsafe {
@@ -7429,7 +7694,7 @@ impl MetalExecutable {
                                     arena_ptr,
                                 );
                             }
-                            cmd_buf = dev.queue.new_command_buffer().to_owned();
+                            cmd_buf = queue.new_command_buffer().to_owned();
                         }
                     }
                 }
@@ -7483,6 +7748,12 @@ impl MetalExecutable {
                             trace_sync!(Some(idx));
                             cmd_buf.commit();
         crate::device::touch_queue_activity();
+                            drain_pending_collective(
+                                &mut pending_collective,
+                                &mut coll_n,
+                                &mut coll_spin_us,
+                                &mut coll_exec_us,
+                            );
                             cmd_buf.wait_until_completed();
                             let arena_ptr = self.arena.buffer.contents() as *mut u8;
                             unsafe {
@@ -7497,7 +7768,7 @@ impl MetalExecutable {
                                     arena_ptr,
                                 );
                             }
-                            cmd_buf = dev.queue.new_command_buffer().to_owned();
+                            cmd_buf = queue.new_command_buffer().to_owned();
                         }
                     }
                 }
@@ -7524,6 +7795,12 @@ impl MetalExecutable {
                     trace_sync!(Some(idx));
                     cmd_buf.commit();
         crate::device::touch_queue_activity();
+                    drain_pending_collective(
+                        &mut pending_collective,
+                        &mut coll_n,
+                        &mut coll_spin_us,
+                        &mut coll_exec_us,
+                    );
                     cmd_buf.wait_until_completed();
                     let arena_ptr = self.arena.buffer.contents() as *mut u8;
                     unsafe {
@@ -7532,7 +7809,7 @@ impl MetalExecutable {
                             *pw, *dh, *dw_dil, arena_ptr,
                         );
                     }
-                    cmd_buf = dev.queue.new_command_buffer().to_owned();
+                    cmd_buf = queue.new_command_buffer().to_owned();
                 }
 
                 Thunk::GatedDeltaNetBackward {
@@ -10999,7 +11276,7 @@ impl MetalExecutable {
                         // thunks that follow.
                         sync_gpu!(idx);
                         encode_dequant_grouped_matmul_gguf(
-                            &dev.queue,
+                            queue,
                             k,
                             &self.arena.buffer,
                             w_buf,
@@ -11882,6 +12159,13 @@ impl MetalExecutable {
         };
         cmd_buf.commit();
         crate::device::touch_queue_activity();
+        drain_pending_collective(
+            &mut pending_collective,
+            &mut coll_n,
+            &mut coll_spin_us,
+            &mut coll_exec_us,
+        );
+        unwind_guard.max_wait = 0;
         let t_commit_done = if trace {
             Some(std::time::Instant::now())
         } else {
@@ -11966,10 +12250,17 @@ impl MetalExecutable {
                 };
                 let queue_us = (block_us - gpu_us).max(0.0);
                 let tail_us = (wait_us - block_us).max(0.0);
+                let coll_suffix = if coll_n > 0 {
+                    format!(
+                        " coll_n={coll_n} coll_spin={coll_spin_us:.1}µs coll_exec={coll_exec_us:.1}µs"
+                    )
+                } else {
+                    String::new()
+                };
                 eprintln!(
                     "[metal-trace] t0_ms={t0_ms:.3} t1_ms={t1_ms:.3} thunks={trace_thunks} \
 encode={enc_us:.1}µs commit={commit_us:.1}µs wait={wait_us:.1}µs \
-(gpu={gpu_us:.1} queue={queue_us:.1} tail={tail_us:.1}) span_ms={span_ms:.3} cbs={trace_cbs}"
+(gpu={gpu_us:.1} queue={queue_us:.1} tail={tail_us:.1}) span_ms={span_ms:.3} cbs={trace_cbs}{coll_suffix}"
                 );
             }
             None
@@ -11981,9 +12272,16 @@ encode={enc_us:.1}µs commit={commit_us:.1}µs wait={wait_us:.1}µs \
                 let t1_ms = trace_clock_ms(t_c_done);
                 let enc_us = t_enc_done.unwrap().duration_since(t_start).as_secs_f64() * 1e6;
                 let commit_us = t_c_done.duration_since(t_enc_done.unwrap()).as_secs_f64() * 1e6;
+                let coll_suffix = if coll_n > 0 {
+                    format!(
+                        " coll_n={coll_n} coll_spin={coll_spin_us:.1}µs coll_exec={coll_exec_us:.1}µs"
+                    )
+                } else {
+                    String::new()
+                };
                 eprintln!(
                     "[metal-trace] t0_ms={t0_ms:.3} t1_ms={t1_ms:.3} thunks={trace_thunks} \
-encode={enc_us:.1}µs commit={commit_us:.1}µs (wait deferred) span_ms=0.000 cbs={trace_cbs}"
+encode={enc_us:.1}µs commit={commit_us:.1}µs (wait deferred) span_ms=0.000 cbs={trace_cbs}{coll_suffix}"
                 );
             }
             Some(cmd_buf)

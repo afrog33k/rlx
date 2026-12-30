@@ -1472,11 +1472,14 @@ impl MetalExecutable {
                     if kernel.name().starts_with("collective.")
             )
         });
-        let shared_event = if has_collective {
+        let (shared_event, exec_queue) = if has_collective {
             let dev_ref = metal_device().expect("Metal device required");
-            dev_ref.device.new_shared_event()
+            (
+                dev_ref.device.new_shared_event(),
+                Some(dev_ref.device.new_command_queue()),
+            )
         } else {
-            None
+            (None, None)
         };
 
         let mut me = Self {
@@ -1512,6 +1515,7 @@ impl MetalExecutable {
             pending_cmd_bufs: Vec::new(),
             shared_event,
             shared_event_val: std::cell::Cell::new(0),
+            exec_queue,
             active_extent: None,
             max_matmul_flops,
             has_bf16_matmul,

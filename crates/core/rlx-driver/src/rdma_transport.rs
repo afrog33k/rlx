@@ -27,7 +27,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 #[cfg(feature = "rdma")]
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1007,9 +1007,17 @@ struct RdmaInner {
     get_resps: Mutex<HashMap<u32, Vec<u8>>>,
     get_resps_cv: Condvar,
     shutdown: AtomicBool,
+    epoch: Instant,
+    last_activity_ns: AtomicU64,
 }
 
 impl RdmaInner {
+    #[inline]
+    fn touch_activity(&self) {
+        self.last_activity_ns
+            .store(self.epoch.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
     fn channel(&self, peer: u32) -> Result<&Arc<dyn RdmaChannel>, CollectiveError> {
         self.channels
             .get(peer as usize)
@@ -1048,6 +1056,7 @@ impl RdmaInner {
         }
         let total_chunks = chunks.len() as u16;
         let _tx_guard = self.tx_locks[peer as usize].lock().unwrap();
+        self.touch_activity();
         if chunks.len() == 1 {
             let chunk = chunks[0];
             let hdr = SlotHeader {
@@ -1146,6 +1155,17 @@ fn poller_spin_budget() -> u32 {
     })
 }
 
+fn poller_active_window_ns() -> u64 {
+    static WINDOW_NS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *WINDOW_NS.get_or_init(|| {
+        let ms = std::env::var("RLX_RDMA_ACTIVE_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(5);
+        ms.saturating_mul(1_000_000)
+    })
+}
+
 fn elevate_poller_qos() {
     #[cfg(target_os = "macos")]
     {
@@ -1167,11 +1187,13 @@ fn poller_loop(inner: Arc<RdmaInner>, peer: u32, ch: Arc<dyn RdmaChannel>) {
     let mut idle_spins: u32 = 0;
     let spin_budget = poller_spin_budget();
     let yield_budget = spin_budget.saturating_mul(2);
+    let active_window_ns = poller_active_window_ns();
 
     while !inner.shutdown.load(Ordering::Relaxed) {
         match ch.poll_recv_slot() {
             Ok(Some(raw)) => {
                 idle_spins = 0;
+                inner.touch_activity();
                 let Ok((hdr, slice)) = decode_slot(&raw) else {
                     continue;
                 };
@@ -1206,13 +1228,16 @@ fn poller_loop(inner: Arc<RdmaInner>, peer: u32, ch: Arc<dyn RdmaChannel>) {
                 }
             }
             Ok(None) => {
+                let now_ns = inner.epoch.elapsed().as_nanos() as u64;
+                let last_ns = inner.last_activity_ns.load(Ordering::Relaxed);
+                let since_ns = now_ns.saturating_sub(last_ns);
                 idle_spins = idle_spins.saturating_add(1);
-                if idle_spins < spin_budget {
+                if since_ns < active_window_ns || idle_spins < spin_budget {
                     std::hint::spin_loop();
                 } else if idle_spins < yield_budget {
                     thread::yield_now();
                 } else {
-                    thread::sleep(Duration::from_micros(50));
+                    thread::sleep(Duration::from_micros(500));
                 }
             }
             Err(_) => {
@@ -1262,6 +1287,8 @@ impl RdmaTransport {
             get_resps: Mutex::new(HashMap::new()),
             get_resps_cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
+            epoch: Instant::now(),
+            last_activity_ns: AtomicU64::new(0),
         });
         let mut pollers = Vec::new();
         for (peer_idx, opt) in inner.channels.iter().enumerate() {
