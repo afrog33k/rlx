@@ -89,6 +89,43 @@ pub fn verify_snapshot_checksum(payload: &[u8], expected: u64) -> Result<(), Col
 
 const WIRE_PREFIX: &str = "RLXRDMA1";
 
+/// Selected RDMA transport backend (`RLX_RDMA_BACKEND`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RdmaBackend {
+    /// Automatic backend selection (native Verbs).
+    #[default]
+    Auto,
+    /// Native `libibverbs` / `librdma` / MelonDMA backend.
+    Verbs,
+    /// Apple AQC113 Ring-1 poll-mode RoCEv2 (`libaqc_roce.dylib`) <-> Linux `libibv_roce_peer.so` ABI v2.
+    AqcSoftRoce,
+    /// Pure TCP baseline for apples-to-apples A/B benchmarking.
+    Tcp,
+}
+
+impl RdmaBackend {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "verbs" | "ibverbs" | "rdma" => Ok(Self::Verbs),
+            "aqc-softroce" | "aqc_softroce" | "aqc" | "softroce" => Ok(Self::AqcSoftRoce),
+            "tcp" => Ok(Self::Tcp),
+            other => Err(format!(
+                "invalid RLX_RDMA_BACKEND={other:?}; expected auto, verbs, aqc-softroce, or tcp"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Verbs => "verbs",
+            Self::AqcSoftRoce => "aqc-softroce",
+            Self::Tcp => "tcp",
+        }
+    }
+}
+
 /// RDMA queue-pair mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RdmaQpType {
@@ -129,6 +166,8 @@ pub struct RdmaConfig {
     pub slot_bytes: usize,
     /// Number of pre-posted RX and TX ring slots per peer QP.
     pub num_slots: u32,
+    /// Selected RDMA backend implementation.
+    pub backend: RdmaBackend,
 }
 
 impl Default for RdmaConfig {
@@ -141,6 +180,7 @@ impl Default for RdmaConfig {
             q_depth: 256,
             slot_bytes: DEFAULT_SLOT_BYTES,
             num_slots: 256,
+            backend: RdmaBackend::Auto,
         }
     }
 }
@@ -225,6 +265,11 @@ impl RdmaConfig {
                 .trim()
                 .parse()
                 .map_err(|_| format!("invalid RLX_RDMA_NUM_SLOTS: {v:?}"))?;
+        }
+        if let Ok(v) = rlx_ir::env::read("RLX_RDMA_BACKEND")
+            && !v.trim().is_empty()
+        {
+            cfg.backend = RdmaBackend::parse(&v)?;
         }
         cfg.validate()?;
         Ok(cfg)

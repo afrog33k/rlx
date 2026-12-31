@@ -47,6 +47,8 @@ pub mod mdns;
 pub mod mpi_transport;
 pub mod net;
 pub mod node;
+#[cfg(unix)]
+pub mod aqc_softroce;
 pub mod rdma_transport;
 pub mod rendezvous;
 pub mod stream;
@@ -75,8 +77,8 @@ pub use node::{
 #[cfg(feature = "rdma")]
 pub use rdma_transport::{NativeRdmaChannel, list_rdma_devices};
 pub use rdma_transport::{
-    InMemoryRdmaChannel, InMemoryRdmaFabric, RdmaChannel, RdmaConfig, RdmaQpType, RdmaTransport,
-    RdmaWireInfo,
+    InMemoryRdmaChannel, InMemoryRdmaFabric, RdmaBackend, RdmaChannel, RdmaConfig, RdmaQpType,
+    RdmaTransport, RdmaWireInfo,
 };
 pub use stream::{CommandStream, SyncStream};
 pub use symmetric::{
