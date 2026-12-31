@@ -466,8 +466,8 @@ impl P2pRankEndpoint {
             ));
         }
         let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32".to_string())?;
-        let slot_elems = u32::try_from(self.slot_bytes / 4)
-            .map_err(|_| "slot_elems exceeds u32".to_string())?;
+        let slot_elems =
+            u32::try_from(self.slot_bytes / 4).map_err(|_| "slot_elems exceeds u32".to_string())?;
         let chunks = n_u32.div_ceil(4);
         let grid_x = chunks.clamp(1, P2P_AR_MAX_WGS);
 
@@ -528,8 +528,8 @@ impl P2pRankEndpoint {
             ));
         }
         let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32".to_string())?;
-        let slot_elems = u32::try_from(self.slot_bytes / 2)
-            .map_err(|_| "slot_elems exceeds u32".to_string())?;
+        let slot_elems =
+            u32::try_from(self.slot_bytes / 2).map_err(|_| "slot_elems exceeds u32".to_string())?;
         let chunks = n_u32.div_ceil(8);
         let grid_x = chunks.clamp(1, P2P_AR_MAX_WGS);
 
@@ -598,8 +598,8 @@ impl P2pRankEndpoint {
         }
         let rows_u32 = u32::try_from(rows).map_err(|_| "rows exceeds u32".to_string())?;
         let hidden_u32 = u32::try_from(hidden).map_err(|_| "hidden exceeds u32".to_string())?;
-        let slot_elems = u32::try_from(self.slot_bytes / 4)
-            .map_err(|_| "slot_elems exceeds u32".to_string())?;
+        let slot_elems =
+            u32::try_from(self.slot_bytes / 4).map_err(|_| "slot_elems exceeds u32".to_string())?;
         let grid_x = rows_u32.clamp(1, P2P_AR_MAX_WGS);
 
         let mut gen_guard = self.launch_mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -1461,7 +1461,7 @@ pub(crate) fn decode_bootstrap_payload(
     let slot_bytes_u32 = u32::try_from(raw_slot_bytes)
         .map_err(|_| format!("bootstrap slot_bytes {raw_slot_bytes} exceeds u32::MAX"))?;
     let slot_bytes = slot_bytes_u32 as usize;
-    if slot_bytes < 4096 || slot_bytes % 16 != 0 {
+    if slot_bytes < 4096 || !slot_bytes.is_multiple_of(16) {
         return Err(format!(
             "bootstrap slot_bytes {slot_bytes} must be >= 4096 and 16-byte aligned"
         ));
