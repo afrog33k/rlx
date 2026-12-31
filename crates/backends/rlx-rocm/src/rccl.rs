@@ -144,9 +144,10 @@ pub fn register_p2p(group_id: u64, endpoint: Arc<crate::p2p_ar::P2pRankEndpoint>
 /// rank 0's 128-byte id around: rank 0 calls it with `Some(its id)`, the
 /// others with `None`, and every rank gets rank 0's id back.
 ///
-/// When `world == 2` and `RLX_ROCM_P2P_AR` is opted in
-/// (`exact|fused|wht6|exact_sdma|wht6_sdma`), attempts 2-rank P2P-BAR IPC initialization
-/// first and safely falls back to RCCL if P2P/IPC setup is unavailable or `world != 2`.
+/// When `world == 2` and `RLX_ROCM_P2P_AR` selects a supported 2-rank IPC mode (`exact|wht6`),
+/// attempts 2-rank P2P-BAR IPC initialization first and safely falls back to RCCL if P2P/IPC
+/// setup is unavailable. Unsupported modes (`fused`, `exact_sdma`, `wht6_sdma`) return an error
+/// rather than silently substituting Wave 2A polling.
 pub fn init_with_bootstrap(
     group_id: u64,
     rank: usize,
@@ -156,6 +157,12 @@ pub fn init_with_bootstrap(
     let ctx = crate::device::rocm_context().ok_or("no ROCm device")?;
     let p2p_mode = crate::p2p_ar::P2pArMode::from_env();
     if world == 2 && p2p_mode != crate::p2p_ar::P2pArMode::Off {
+        if !p2p_mode.is_ipc_all_reduce_supported() {
+            return Err(format!(
+                "rlx-rocm: RLX_ROCM_P2P_AR={} is not supported by IPC collective bootstrap (use exact or wht6, or P2pAllReduce2Rank in-process)",
+                p2p_mode.as_str()
+            ));
+        }
         if rank == 0 {
             let mut slot_share = Some(share);
             let p2p_res = crate::p2p_ar::P2pRankEndpoint::init_from_one_way_bootstrap(
@@ -314,40 +321,60 @@ pub fn try_collective_typed(
     };
     let stream = ctx.default_stream;
     let p2p_mode = crate::p2p_ar::P2pArMode::from_env();
-    if let Some(ref p2p) = comm.p2p
-        && comm.world == 2
-        && p2p_mode != crate::p2p_ar::P2pArMode::Off
-        && matches!(
+    if let Some(ref p2p) = comm.p2p {
+        let op_code = attrs.get(8).copied().unwrap_or(0);
+        let n = in_len.min(out_len);
+        let is_ar = matches!(
             name,
             "collective.all_reduce" | "collective.reduce_from_parallel"
-        )
-        && attrs.get(8).copied().unwrap_or(0) == 0
-    {
-        let n = in_len.min(out_len);
-        let in_ptr = base + (in_off * 4) as u64;
-        let out_ptr = base + (out_off * 4) as u64;
-        let p2p_res = match (dtype, p2p_mode) {
-            (
-                rlx_ir::DType::F32,
-                crate::p2p_ar::P2pArMode::Wht6 | crate::p2p_ar::P2pArMode::Wht6Sdma,
-            ) => p2p.all_reduce_wht6_f32(stream, in_ptr, out_ptr, n),
-            (rlx_ir::DType::F32, _) => p2p.all_reduce_f32(stream, in_ptr, out_ptr, n),
-            (rlx_ir::DType::BF16, _) => p2p.all_reduce_bf16(stream, in_ptr, out_ptr, n),
-            _ => Err("unsupported dtype for P2P AllReduce".to_string()),
-        };
-        match p2p_res {
-            Ok(()) => {
-                CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return true;
+        );
+        let payload_bytes = match (dtype, p2p_mode) {
+            (rlx_ir::DType::F32, crate::p2p_ar::P2pArMode::Wht6) => {
+                Some(crate::p2p_ar::wht6_slot_bytes(n))
             }
-            Err(e) => {
-                if comm.comm.is_null() {
-                    if rlx_ir::env::flag("RLX_VERBOSE") {
-                        eprintln!("rlx-rocm: P2P AR fallback to host ({e})");
+            (rlx_ir::DType::F32, crate::p2p_ar::P2pArMode::Exact) => Some(n.saturating_mul(4)),
+            (rlx_ir::DType::BF16, crate::p2p_ar::P2pArMode::Exact) => Some(n.saturating_mul(2)),
+            _ => None,
+        };
+        let p2p_eligible = comm.world == 2
+            && is_ar
+            && op_code == 0
+            && payload_bytes.is_some_and(|b| b <= p2p.slot_bytes());
+        if p2p_eligible {
+            let in_ptr = base + (in_off * 4) as u64;
+            let out_ptr = base + (out_off * 4) as u64;
+            let p2p_res = match (dtype, p2p_mode) {
+                (rlx_ir::DType::F32, crate::p2p_ar::P2pArMode::Wht6) => {
+                    p2p.all_reduce_wht6_f32(stream, in_ptr, out_ptr, n)
+                }
+                (rlx_ir::DType::F32, crate::p2p_ar::P2pArMode::Exact) => {
+                    p2p.all_reduce_f32(stream, in_ptr, out_ptr, n)
+                }
+                (rlx_ir::DType::BF16, crate::p2p_ar::P2pArMode::Exact) => {
+                    p2p.all_reduce_bf16(stream, in_ptr, out_ptr, n)
+                }
+                _ => unreachable!("p2p_eligible checked above"),
+            };
+            match p2p_res {
+                Ok(()) => {
+                    CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return true;
+                }
+                Err(e) => {
+                    if comm.comm.is_null() {
+                        panic!("rlx-rocm: P2P AllReduce failed: {e}");
                     }
-                    return false;
+                    if rlx_ir::env::flag("RLX_VERBOSE") {
+                        eprintln!("rlx-rocm: P2P AR fallback to RCCL ({e})");
+                    }
                 }
             }
+        } else if comm.comm.is_null() {
+            panic!(
+                "rlx-rocm: P2P-only communicator cannot execute {name} (dtype={dtype:?}, mode={}, op={op_code}, n={n}, slot_bytes={}); unset RLX_ROCM_P2P_AR to use RCCL",
+                p2p_mode.as_str(),
+                p2p.slot_bytes()
+            );
         }
     }
     if comm.comm.is_null() {

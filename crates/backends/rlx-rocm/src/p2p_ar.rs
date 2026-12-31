@@ -12,8 +12,8 @@
 //!   strictly via `hipEventRecord` / `hipStreamWaitEvent` (zero CU polling / zero PCIe BAR reads).
 
 use std::ptr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::hip::{
     HIP_DEVICE_MALLOC_FINEGRAINED, HIP_DEVICE_MALLOC_UNCACHED, HIP_EVENT_DISABLE_TIMING,
@@ -83,6 +83,11 @@ impl P2pArMode {
             Self::ExactSdma => "exact_sdma",
             Self::Wht6Sdma => "wht6_sdma",
         }
+    }
+
+    /// Modes supported by `P2pRankEndpoint` in multi-process IPC collective bootstrap.
+    pub fn is_ipc_all_reduce_supported(self) -> bool {
+        matches!(self, Self::Exact | Self::Wht6)
     }
 }
 
@@ -276,12 +281,49 @@ pub struct P2pRankEndpoint {
     local_flags: HipDeviceptr,
     peer_flags: HipDeviceptr,
     slot_bytes: usize,
-    generation: AtomicU32,
+    launch_mu: Mutex<u32>,
     kernels: P2pKernels,
 }
 
 unsafe impl Send for P2pRankEndpoint {}
 unsafe impl Sync for P2pRankEndpoint {}
+
+struct DeviceBufGuard<'a> {
+    rt: &'a HipRuntime,
+    device: i32,
+    ptr: HipDeviceptr,
+}
+
+impl<'a> DeviceBufGuard<'a> {
+    fn new(rt: &'a HipRuntime, device: i32, ptr: HipDeviceptr) -> Self {
+        Self { rt, device, ptr }
+    }
+
+    fn disarm(mut self) -> HipDeviceptr {
+        let p = self.ptr;
+        self.ptr = 0;
+        p
+    }
+}
+
+impl Drop for DeviceBufGuard<'_> {
+    fn drop(&mut self) {
+        if self.ptr != 0 {
+            let _ = self.rt.set_device(self.device);
+            unsafe {
+                let _ = (self.rt.hip_mem_free)(self.ptr);
+            }
+            self.ptr = 0;
+        }
+    }
+}
+
+fn align_slot_bytes(slot_bytes: usize) -> Result<usize, String> {
+    let aligned = slot_bytes.max(4096).next_multiple_of(16);
+    u32::try_from(aligned)
+        .map(|v| v as usize)
+        .map_err(|_| format!("p2p_ar slot_bytes {aligned} exceeds u32::MAX"))
+}
 
 impl Drop for P2pRankEndpoint {
     fn drop(&mut self) {
@@ -313,14 +355,7 @@ impl P2pRankEndpoint {
     }
 
     pub fn generation(&self) -> u32 {
-        self.generation.load(Ordering::Relaxed)
-    }
-
-    #[inline]
-    fn next_gen(&self) -> u32 {
-        self.generation
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1)
+        *self.launch_mu.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// One-way bootstrap (rank 0 exports a 64-byte `HipIpcMemHandle`, rank 1 opens it).
@@ -341,7 +376,7 @@ impl P2pRankEndpoint {
         if rank >= 2 {
             return Err(format!("invalid rank {rank} for 2-rank P2P AllReduce"));
         }
-        let slot_bytes = slot_bytes.max(4096);
+        let slot_bytes = align_slot_bytes(slot_bytes)?;
         let flags_bytes = (P2P_AR_MAX_WGS as usize) * 4;
         // Combined layout on rank 0:
         //   [0 .. 2*slot)               stage_0to1 (rank 0 writes, rank 1 reads)
@@ -353,25 +388,17 @@ impl P2pRankEndpoint {
         if rank == 0 {
             rt.set_device(device)
                 .map_err(|e| format!("hipSetDevice({device}): {e}"))?;
-            let base = alloc_finegrained_or_uncached(&rt, total_bytes)?;
-            if let Err(e) = rt.memset_zero(base, total_bytes) {
-                unsafe {
-                    let _ = (rt.hip_mem_free)(base);
-                }
-                return Err(format!("memset_zero P2P IPC buffer: {e}"));
-            }
-            let handle = match rt.ipc_get_mem_handle(base) {
-                Ok(h) => h,
-                Err(e) => {
-                    unsafe {
-                        let _ = (rt.hip_mem_free)(base);
-                    }
-                    return Err(format!("hipIpcGetMemHandle: {e}"));
-                }
-            };
+            let base_ptr = alloc_finegrained_or_uncached(&rt, total_bytes)?;
+            let base_guard = DeviceBufGuard::new(&rt, device, base_ptr);
+            rt.memset_zero(base_guard.ptr, total_bytes)
+                .map_err(|e| format!("memset_zero P2P IPC buffer: {e}"))?;
+            let handle = rt
+                .ipc_get_mem_handle(base_guard.ptr)
+                .map_err(|e| format!("hipIpcGetMemHandle: {e}"))?;
             let msg = encode_bootstrap_payload(&handle, slot_bytes);
             let _ = share(Some(msg))?;
             let kernels = P2pKernels::compile_for_device(&rt, device)?;
+            let base = base_guard.disarm();
             Ok(Self {
                 rt,
                 rank: 0,
@@ -383,7 +410,7 @@ impl P2pRankEndpoint {
                 local_flags: base + (4 * slot_bytes + flags_bytes) as u64,
                 peer_flags: base + (4 * slot_bytes) as u64,
                 slot_bytes,
-                generation: AtomicU32::new(0),
+                launch_mu: Mutex::new(0),
                 kernels,
             })
         } else {
@@ -412,13 +439,14 @@ impl P2pRankEndpoint {
                 local_flags: remote_base + (4 * remote_slot_bytes) as u64,
                 peer_flags: remote_base + (4 * remote_slot_bytes + flags_bytes) as u64,
                 slot_bytes: remote_slot_bytes,
-                generation: AtomicU32::new(0),
+                launch_mu: Mutex::new(0),
                 kernels,
             })
         }
     }
 
     /// Launch exact FP32 one-shot 2-rank P2P AllReduce on `stream` (`n` elements).
+    /// Callers must serialize all launches for this rank on the same `HipStream` (double-buffering).
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn all_reduce_f32(
         &self,
@@ -438,12 +466,16 @@ impl P2pRankEndpoint {
             ));
         }
         let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32".to_string())?;
-        let gen_val = self.next_gen();
-        let slot_elems = (self.slot_bytes / 4) as u32;
+        let slot_elems = u32::try_from(self.slot_bytes / 4)
+            .map_err(|_| "slot_elems exceeds u32".to_string())?;
         let chunks = n_u32.div_ceil(4);
         let grid_x = chunks.clamp(1, P2P_AR_MAX_WGS);
 
-        let _ = self.rt.set_device(self.device);
+        let mut gen_guard = self.launch_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let gen_val = gen_guard.wrapping_add(1);
+        self.rt
+            .set_device(self.device)
+            .map_err(|e| format!("hipSetDevice({}): {e}", self.device))?;
         let mut a_x = x_local;
         let mut a_out = out;
         let mut a_ls = self.local_stage;
@@ -470,11 +502,13 @@ impl P2pRankEndpoint {
                 .launch_checked(stream, (grid_x, 1, 1), (P2P_AR_BLOCK, 1, 1), 0, &mut params)
                 .map_err(|e| format!("rocm_p2p_oneshot_2rank_f32: {e}"))?;
         }
+        *gen_guard = gen_val;
         P2P_CALLS.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     /// Launch BF16 I/O, FP32 accumulate one-shot 2-rank P2P AllReduce on `stream`.
+    /// Callers must serialize all launches for this rank on the same `HipStream` (double-buffering).
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn all_reduce_bf16(
         &self,
@@ -494,12 +528,16 @@ impl P2pRankEndpoint {
             ));
         }
         let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32".to_string())?;
-        let gen_val = self.next_gen();
-        let slot_elems = (self.slot_bytes / 2) as u32;
+        let slot_elems = u32::try_from(self.slot_bytes / 2)
+            .map_err(|_| "slot_elems exceeds u32".to_string())?;
         let chunks = n_u32.div_ceil(8);
         let grid_x = chunks.clamp(1, P2P_AR_MAX_WGS);
 
-        let _ = self.rt.set_device(self.device);
+        let mut gen_guard = self.launch_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let gen_val = gen_guard.wrapping_add(1);
+        self.rt
+            .set_device(self.device)
+            .map_err(|e| format!("hipSetDevice({}): {e}", self.device))?;
         let mut a_x = x_local;
         let mut a_out = out;
         let mut a_ls = self.local_stage;
@@ -526,11 +564,13 @@ impl P2pRankEndpoint {
                 .launch_checked(stream, (grid_x, 1, 1), (P2P_AR_BLOCK, 1, 1), 0, &mut params)
                 .map_err(|e| format!("rocm_p2p_oneshot_2rank_bf16: {e}"))?;
         }
+        *gen_guard = gen_val;
         P2P_CALLS.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     /// Launch fused `AllReduce(x_local, x_peer) + residual + RMSNorm` in one kernel.
+    /// Callers must serialize all launches for this rank on the same `HipStream` (double-buffering).
     #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
     pub fn all_reduce_res_rmsnorm_f32(
         &self,
@@ -558,11 +598,15 @@ impl P2pRankEndpoint {
         }
         let rows_u32 = u32::try_from(rows).map_err(|_| "rows exceeds u32".to_string())?;
         let hidden_u32 = u32::try_from(hidden).map_err(|_| "hidden exceeds u32".to_string())?;
-        let gen_val = self.next_gen();
-        let slot_elems = (self.slot_bytes / 4) as u32;
+        let slot_elems = u32::try_from(self.slot_bytes / 4)
+            .map_err(|_| "slot_elems exceeds u32".to_string())?;
         let grid_x = rows_u32.clamp(1, P2P_AR_MAX_WGS);
 
-        let _ = self.rt.set_device(self.device);
+        let mut gen_guard = self.launch_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let gen_val = gen_guard.wrapping_add(1);
+        self.rt
+            .set_device(self.device)
+            .map_err(|e| format!("hipSetDevice({}): {e}", self.device))?;
         let mut a_x = x_local;
         let mut a_res = residual;
         let mut a_gamma = gamma;
@@ -601,11 +645,13 @@ impl P2pRankEndpoint {
                 .launch_checked(stream, (grid_x, 1, 1), (P2P_AR_BLOCK, 1, 1), 0, &mut params)
                 .map_err(|e| format!("rocm_p2p_ar_res_rmsnorm_2rank_f32: {e}"))?;
         }
+        *gen_guard = gen_val;
         P2P_CALLS.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     /// Launch 6-bit block-32 Walsh-Hadamard compressed 2-rank P2P AllReduce.
+    /// Callers must serialize all launches for this rank on the same `HipStream` (double-buffering).
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn all_reduce_wht6_f32(
         &self,
@@ -625,12 +671,16 @@ impl P2pRankEndpoint {
             ));
         }
         let n_u32 = u32::try_from(n).map_err(|_| "n exceeds u32".to_string())?;
-        let gen_val = self.next_gen();
-        let slot_bytes_u32 = self.slot_bytes as u32;
+        let slot_bytes_u32 =
+            u32::try_from(self.slot_bytes).map_err(|_| "slot_bytes exceeds u32".to_string())?;
         let blocks = n_u32.div_ceil(32);
         let grid_x = blocks.clamp(1, P2P_AR_MAX_WGS);
 
-        let _ = self.rt.set_device(self.device);
+        let mut gen_guard = self.launch_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let gen_val = gen_guard.wrapping_add(1);
+        self.rt
+            .set_device(self.device)
+            .map_err(|e| format!("hipSetDevice({}): {e}", self.device))?;
         let mut a_x = x_local;
         let mut a_out = out;
         let mut a_ls = self.local_stage;
@@ -657,6 +707,7 @@ impl P2pRankEndpoint {
                 .launch_checked(stream, (grid_x, 1, 1), (P2P_AR_BLOCK, 1, 1), 0, &mut params)
                 .map_err(|e| format!("rocm_p2p_oneshot_2rank_wht6_f32: {e}"))?;
         }
+        *gen_guard = gen_val;
         P2P_CALLS.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -767,7 +818,7 @@ pub struct P2pAllReduce2Rank {
     rank1: P2pRankEndpoint,
     sdma0: SdmaRankState,
     sdma1: SdmaRankState,
-    sdma_gen: AtomicU64,
+    sdma_mu: Mutex<u64>,
 }
 
 impl P2pAllReduce2Rank {
@@ -802,26 +853,30 @@ impl P2pAllReduce2Rank {
         rt.enable_peer_access(dev0)
             .map_err(|e| format!("hipDeviceEnablePeerAccess({dev1}->{dev0}): {e}"))?;
 
-        let slot_bytes = slot_bytes.max(4096);
+        let slot_bytes = align_slot_bytes(slot_bytes)?;
         let stage_bytes = slot_bytes * 2;
         let flags_bytes = (P2P_AR_MAX_WGS as usize) * 4;
 
         rt.set_device(dev0)
             .map_err(|e| format!("hipSetDevice({dev0}): {e}"))?;
-        let stage0 = alloc_finegrained_or_uncached(&rt, stage_bytes)?;
-        let flags0 = alloc_uncached_or_finegrained(&rt, flags_bytes)?;
-        rt.memset_zero(stage0, stage_bytes)
+        let stage0_guard =
+            DeviceBufGuard::new(&rt, dev0, alloc_finegrained_or_uncached(&rt, stage_bytes)?);
+        let flags0_guard =
+            DeviceBufGuard::new(&rt, dev0, alloc_uncached_or_finegrained(&rt, flags_bytes)?);
+        rt.memset_zero(stage0_guard.ptr, stage_bytes)
             .map_err(|e| format!("memset stage0: {e}"))?;
-        rt.memset_zero(flags0, flags_bytes)
+        rt.memset_zero(flags0_guard.ptr, flags_bytes)
             .map_err(|e| format!("memset flags0: {e}"))?;
 
         rt.set_device(dev1)
             .map_err(|e| format!("hipSetDevice({dev1}): {e}"))?;
-        let stage1 = alloc_finegrained_or_uncached(&rt, stage_bytes)?;
-        let flags1 = alloc_uncached_or_finegrained(&rt, flags_bytes)?;
-        rt.memset_zero(stage1, stage_bytes)
+        let stage1_guard =
+            DeviceBufGuard::new(&rt, dev1, alloc_finegrained_or_uncached(&rt, stage_bytes)?);
+        let flags1_guard =
+            DeviceBufGuard::new(&rt, dev1, alloc_uncached_or_finegrained(&rt, flags_bytes)?);
+        rt.memset_zero(stage1_guard.ptr, stage_bytes)
             .map_err(|e| format!("memset stage1: {e}"))?;
-        rt.memset_zero(flags1, flags_bytes)
+        rt.memset_zero(flags1_guard.ptr, flags_bytes)
             .map_err(|e| format!("memset flags1: {e}"))?;
 
         let k0 = P2pKernels::compile_for_device(&rt, dev0)?;
@@ -830,6 +885,11 @@ impl P2pAllReduce2Rank {
         let tx_slot_bytes = wht6_slot_bytes(slot_bytes / 4).max(4096);
         let sdma0 = SdmaRankState::new(rt.clone(), dev0, tx_slot_bytes, slot_bytes)?;
         let sdma1 = SdmaRankState::new(rt.clone(), dev1, tx_slot_bytes, slot_bytes)?;
+
+        let stage0 = stage0_guard.disarm();
+        let flags0 = flags0_guard.disarm();
+        let stage1 = stage1_guard.disarm();
+        let flags1 = flags1_guard.disarm();
 
         let rank0 = P2pRankEndpoint {
             rt: rt.clone(),
@@ -842,7 +902,7 @@ impl P2pAllReduce2Rank {
             local_flags: flags0,
             peer_flags: flags1,
             slot_bytes,
-            generation: AtomicU32::new(0),
+            launch_mu: Mutex::new(0),
             kernels: k0,
         };
         let rank1 = P2pRankEndpoint {
@@ -856,7 +916,7 @@ impl P2pAllReduce2Rank {
             local_flags: flags1,
             peer_flags: flags0,
             slot_bytes,
-            generation: AtomicU32::new(0),
+            launch_mu: Mutex::new(0),
             kernels: k1,
         };
         Ok(Self {
@@ -864,7 +924,7 @@ impl P2pAllReduce2Rank {
             rank1,
             sdma0,
             sdma1,
-            sdma_gen: AtomicU64::new(0),
+            sdma_mu: Mutex::new(0),
         })
     }
 
@@ -1131,7 +1191,8 @@ impl P2pAllReduce2Rank {
             }
         };
 
-        let gen_idx = self.sdma_gen.fetch_add(1, Ordering::Relaxed);
+        let mut gen_guard = self.sdma_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let gen_idx = *gen_guard;
         let slot = (gen_idx as usize) % P2P_SDMA_SLOTS;
         let slot_reused = gen_idx >= P2P_SDMA_SLOTS as u64;
         let rt = &self.rank0.rt;
@@ -1308,6 +1369,7 @@ impl P2pAllReduce2Rank {
         if wait_on_compute {
             self.wait_sdma_on_streams(stream0, stream1, slot)?;
         }
+        *gen_guard = gen_idx.wrapping_add(1);
         P2P_CALLS.fetch_add(2, Ordering::Relaxed);
         Ok(Some(slot))
     }
@@ -1340,24 +1402,41 @@ fn alloc_local_vram(rt: &HipRuntime, bytes: usize) -> Result<HipDeviceptr, Strin
     Ok(ptr)
 }
 
+fn alloc_ext_coherent(
+    rt: &HipRuntime,
+    bytes: usize,
+    primary_flag: u32,
+    secondary_flag: u32,
+) -> Result<HipDeviceptr, String> {
+    let e1 = match rt.ext_malloc_with_flags(bytes, primary_flag) {
+        Ok(p) => return Ok(p),
+        Err(e) => e,
+    };
+    let e2 = match rt.ext_malloc_with_flags(bytes, secondary_flag) {
+        Ok(p) => return Ok(p),
+        Err(e) => e,
+    };
+    Err(format!(
+        "hipExtMallocWithFlags coherent staging ({bytes} B) unavailable: primary={e1}, secondary={e2}"
+    ))
+}
+
 fn alloc_finegrained_or_uncached(rt: &HipRuntime, bytes: usize) -> Result<HipDeviceptr, String> {
-    if let Ok(p) = rt.ext_malloc_with_flags(bytes, HIP_DEVICE_MALLOC_FINEGRAINED) {
-        return Ok(p);
-    }
-    if let Ok(p) = rt.ext_malloc_with_flags(bytes, HIP_DEVICE_MALLOC_UNCACHED) {
-        return Ok(p);
-    }
-    let mut ptr: HipDeviceptr = 0;
-    unsafe { (rt.hip_mem_alloc)(&mut ptr, bytes.max(1)).ok() }
-        .map_err(|e| format!("alloc staging ({bytes} B): {e}"))?;
-    Ok(ptr)
+    alloc_ext_coherent(
+        rt,
+        bytes,
+        HIP_DEVICE_MALLOC_FINEGRAINED,
+        HIP_DEVICE_MALLOC_UNCACHED,
+    )
 }
 
 fn alloc_uncached_or_finegrained(rt: &HipRuntime, bytes: usize) -> Result<HipDeviceptr, String> {
-    if let Ok(p) = rt.ext_malloc_with_flags(bytes, HIP_DEVICE_MALLOC_UNCACHED) {
-        return Ok(p);
-    }
-    alloc_finegrained_or_uncached(rt, bytes)
+    alloc_ext_coherent(
+        rt,
+        bytes,
+        HIP_DEVICE_MALLOC_UNCACHED,
+        HIP_DEVICE_MALLOC_FINEGRAINED,
+    )
 }
 
 pub(crate) fn encode_bootstrap_payload(handle: &HipIpcMemHandle, slot_bytes: usize) -> [u8; 128] {
@@ -1378,7 +1457,15 @@ pub(crate) fn decode_bootstrap_payload(
     if !is_p2p_bootstrap_payload(bytes) {
         return Err("bootstrap payload does not carry RLXP2P01 magic".to_string());
     }
-    let slot_bytes = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+    let raw_slot_bytes = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let slot_bytes_u32 = u32::try_from(raw_slot_bytes)
+        .map_err(|_| format!("bootstrap slot_bytes {raw_slot_bytes} exceeds u32::MAX"))?;
+    let slot_bytes = slot_bytes_u32 as usize;
+    if slot_bytes < 4096 || slot_bytes % 16 != 0 {
+        return Err(format!(
+            "bootstrap slot_bytes {slot_bytes} must be >= 4096 and 16-byte aligned"
+        ));
+    }
     let mut reserved = [0u8; 64];
     reserved.copy_from_slice(&bytes[16..80]);
     Ok((HipIpcMemHandle { reserved }, slot_bytes))
@@ -1504,5 +1591,43 @@ mod tests {
             |_| unreachable!(),
         );
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn ipc_mode_support_matches_wave2a_only() {
+        assert!(!P2pArMode::Off.is_ipc_all_reduce_supported());
+        assert!(P2pArMode::Exact.is_ipc_all_reduce_supported());
+        assert!(!P2pArMode::Fused.is_ipc_all_reduce_supported());
+        assert!(P2pArMode::Wht6.is_ipc_all_reduce_supported());
+        assert!(!P2pArMode::ExactSdma.is_ipc_all_reduce_supported());
+        assert!(!P2pArMode::Wht6Sdma.is_ipc_all_reduce_supported());
+    }
+
+    #[test]
+    fn decode_bootstrap_rejects_unaligned_or_small_slot_bytes() {
+        let h = HipIpcMemHandle {
+            reserved: [0u8; 64],
+        };
+        for bad in [0usize, 2048, 4097, (u32::MAX as usize) + 16] {
+            let mut enc = [0u8; 128];
+            enc[0..8].copy_from_slice(&BOOTSTRAP_MAGIC);
+            enc[8..16].copy_from_slice(&(bad as u64).to_le_bytes());
+            assert!(
+                decode_bootstrap_payload(&enc).is_err(),
+                "expected Err for slot_bytes={bad}"
+            );
+        }
+        assert_eq!(
+            decode_bootstrap_payload(&encode_bootstrap_payload(&h, 4096))
+                .unwrap()
+                .1,
+            4096
+        );
+        assert_eq!(
+            decode_bootstrap_payload(&encode_bootstrap_payload(&h, DEFAULT_SLOT_BYTES))
+                .unwrap()
+                .1,
+            DEFAULT_SLOT_BYTES
+        );
     }
 }

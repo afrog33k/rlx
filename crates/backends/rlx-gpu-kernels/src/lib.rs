@@ -847,6 +847,34 @@ mod param_count_tests {
                 ),
                 Some(9)
             );
+            assert_eq!(
+                declared_param_count(
+                    super::rocm::ROCM_P2P_ALLREDUCE_CU,
+                    "rocm_p2p_wht6_pack_local_f32"
+                ),
+                Some(3)
+            );
+            assert_eq!(
+                declared_param_count(
+                    super::rocm::ROCM_P2P_ALLREDUCE_CU,
+                    "rocm_p2p_wht6_unpack_add_local_f32"
+                ),
+                Some(4)
+            );
+            assert_eq!(
+                declared_param_count(
+                    super::rocm::ROCM_P2P_ALLREDUCE_CU,
+                    "rocm_p2p_exact_add_local_f32"
+                ),
+                Some(4)
+            );
+            assert_eq!(
+                declared_param_count(
+                    super::rocm::ROCM_P2P_ALLREDUCE_CU,
+                    "rocm_p2p_exact_add_local_bf16"
+                ),
+                Some(4)
+            );
         }
     }
 
