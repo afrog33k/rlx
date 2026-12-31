@@ -122,6 +122,7 @@ pub struct IcbKernels {
     pub sdpa_verify_m8_combine_d256: ComputePipelineState,
     pub sdpa_decode_m1_partial_hd_256: ComputePipelineState,
     pub sdpa_decode_m1_combine_256: ComputePipelineState,
+    pub sdpa_prefill_hd256: ComputePipelineState,
 }
 
 unsafe impl Send for IcbKernels {}
@@ -192,6 +193,7 @@ impl IcbKernels {
             sdpa_verify_m8_combine_d256: make("sdpa_verify_m8_combine_d256"),
             sdpa_decode_m1_partial_hd_256: make("sdpa_decode_m1_partial_hd_256"),
             sdpa_decode_m1_combine_256: make("sdpa_decode_m1_combine_256"),
+            sdpa_prefill_hd256: make("sdpa_prefill_hd256"),
         }
     }
 }
@@ -1691,40 +1693,64 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
             dt,
             kv_f16,
             ..
-        } => ((crate::backend::encode::ops::sdpa_verify_m8_d256_ok(
-            *dt,
-            *kv_f16,
-            *batch,
-            *seq,
-            *kv_seq,
-            *heads,
-            *kv_heads,
-            *head_dim,
-            *v_head_dim,
-            *mask_kind,
-            *q,
-            *k,
-            *v,
-            *mask,
-            *out,
-        ) || crate::backend::encode::ops::sdpa_flash_decode_d256_icb_ok(
-            *dt,
-            *kv_f16,
-            *batch,
-            *seq,
-            *kv_seq,
-            *heads,
-            *kv_heads,
-            *head_dim,
-            *v_head_dim,
-            *mask_kind,
-            *q,
-            *k,
-            *v,
-            *mask,
-            *out,
-        )) && crate::kernels::kernels().sdpa_verify_scratch().is_ok())
-        .then_some(2),
+        } => {
+            if (crate::backend::encode::ops::sdpa_verify_m8_d256_ok(
+                *dt,
+                *kv_f16,
+                *batch,
+                *seq,
+                *kv_seq,
+                *heads,
+                *kv_heads,
+                *head_dim,
+                *v_head_dim,
+                *mask_kind,
+                *q,
+                *k,
+                *v,
+                *mask,
+                *out,
+            ) || crate::backend::encode::ops::sdpa_flash_decode_d256_icb_ok(
+                *dt,
+                *kv_f16,
+                *batch,
+                *seq,
+                *kv_seq,
+                *heads,
+                *kv_heads,
+                *head_dim,
+                *v_head_dim,
+                *mask_kind,
+                *q,
+                *k,
+                *v,
+                *mask,
+                *out,
+            )) && crate::kernels::kernels().sdpa_verify_scratch().is_ok()
+            {
+                Some(2)
+            } else if crate::backend::encode::ops::sdpa_prefill_hd256_icb_ok(
+                *dt,
+                *kv_f16,
+                *batch,
+                *seq,
+                *kv_seq,
+                *heads,
+                *kv_heads,
+                *head_dim,
+                *v_head_dim,
+                *mask_kind,
+                *q,
+                *k,
+                *v,
+                *mask,
+                *out,
+            ) {
+                Some(1)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -10227,6 +10253,127 @@ fn encode_thunk_into_icb(
             score_scale,
             attn_logit_softcap,
         } => {
+            if !crate::backend::encode::ops::sdpa_verify_m8_d256_ok(
+                *dt,
+                *kv_f16,
+                *batch,
+                *seq,
+                *kv_seq,
+                *heads,
+                *kv_heads,
+                *head_dim,
+                *v_head_dim,
+                *mask_kind,
+                *q,
+                *kk_off,
+                *v,
+                *mask,
+                *out,
+            ) && !crate::backend::encode::ops::sdpa_flash_decode_d256_icb_ok(
+                *dt,
+                *kv_f16,
+                *batch,
+                *seq,
+                *kv_seq,
+                *heads,
+                *kv_heads,
+                *head_dim,
+                *v_head_dim,
+                *mask_kind,
+                *q,
+                *kk_off,
+                *v,
+                *mask,
+                *out,
+            ) && crate::backend::encode::ops::sdpa_prefill_hd256_icb_ok(
+                *dt,
+                *kv_f16,
+                *batch,
+                *seq,
+                *kv_seq,
+                *heads,
+                *kv_heads,
+                *head_dim,
+                *v_head_dim,
+                *mask_kind,
+                *q,
+                *kk_off,
+                *v,
+                *mask,
+                *out,
+            ) {
+                let nkv = if *kv_heads == 0 || !heads.is_multiple_of(*kv_heads) {
+                    *heads
+                } else {
+                    *kv_heads
+                };
+                let vhd = if *v_head_dim == 0 {
+                    *head_dim
+                } else {
+                    *v_head_dim
+                };
+                let kv_v_pack: u64 = (nkv as u64) | ((vhd as u64) << 32);
+                let offs_pack: [u64; 6] = [
+                    *q as u64,
+                    *kk_off as u64,
+                    *v as u64,
+                    *mask as u64,
+                    *out as u64,
+                    kv_v_pack,
+                ];
+                let scalars_u32: [u32; 10] = [
+                    *batch,
+                    *seq,
+                    *heads,
+                    *head_dim,
+                    *seq,
+                    *mask_kind,
+                    *kv_seq,
+                    *kv_seq,
+                    *bhsd,
+                    *window,
+                ];
+                unsafe {
+                    let p = constants_buf.contents() as *mut u8;
+                    std::ptr::copy_nonoverlapping(
+                        offs_pack.as_ptr() as *const u8,
+                        p.add(cb_off),
+                        48,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        scalars_u32.as_ptr() as *const u8,
+                        p.add(cb_off + 48),
+                        40,
+                    );
+                    std::ptr::write_unaligned(p.add(cb_off + 88) as *mut f32, *score_scale);
+                    std::ptr::write_unaligned(p.add(cb_off + 92) as *mut f32, *attn_logit_softcap);
+                }
+                cmd.set_compute_pipeline_state(&k.sdpa_prefill_hd256);
+                for slot in 0..5u64 {
+                    cmd.set_kernel_buffer(slot, Some(&**arena), 0);
+                }
+                for (i, off) in (48..=92usize).step_by(4).enumerate() {
+                    cmd.set_kernel_buffer(
+                        5 + i as u64,
+                        Some(&**constants_buf),
+                        (cb_off + off) as u64,
+                    );
+                }
+                cmd.set_kernel_buffer(17, Some(&**constants_buf), cb_off as u64);
+                cmd.concurrent_dispatch_threadgroups(
+                    MTLSize {
+                        width: (*batch as u64) * (*heads as u64) * (*seq as u64),
+                        height: 1,
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 32,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+                return;
+            }
             let kk = crate::kernels::kernels();
             let scr = kk
                 .sdpa_verify_scratch()

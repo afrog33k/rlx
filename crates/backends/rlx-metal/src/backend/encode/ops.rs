@@ -2817,6 +2817,60 @@ pub(crate) fn sdpa_verify_m8_n_part(kv_seq: u32) -> u32 {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sdpa_prefill_hd256_icb_ok(
+    dt: crate::thunk::HalfFlag,
+    kv_f16: bool,
+    batch: u32,
+    seq: u32,
+    kv_seq: u32,
+    heads: u32,
+    kv_heads: u32,
+    head_dim: u32,
+    v_head_dim: u32,
+    mask_kind: u32,
+    q: usize,
+    k_off: usize,
+    v: usize,
+    mask: usize,
+    out: usize,
+) -> bool {
+    let vhd = if v_head_dim == 0 {
+        head_dim
+    } else {
+        v_head_dim
+    };
+    if !matches!(dt, crate::thunk::HalfFlag::F32)
+        || kv_f16
+        || seq <= 1
+        || seq >= 16
+        || batch == 0
+        || kv_seq == 0
+        || heads == 0
+        || head_dim <= 128
+        || head_dim > 512
+        || vhd == 0
+        || vhd > 512
+        || !head_dim.is_multiple_of(32)
+        || !vhd.is_multiple_of(32)
+        || mask_kind > 4
+        || rlx_ir::env::var("RLX_METAL_PREFILL_HD256").as_deref() == Some("0")
+    {
+        return false;
+    }
+    let nkv = if kv_heads == 0 { heads } else { kv_heads };
+    if nkv == 0 || !heads.is_multiple_of(nkv) {
+        return false;
+    }
+    if [q, k_off, v, mask, out]
+        .iter()
+        .any(|&o| crate::thunk::is_weight_off(o) || crate::thunk::is_shared_input_off(o))
+    {
+        return false;
+    }
+    q.is_multiple_of(16) && out.is_multiple_of(16) && k_off.is_multiple_of(16) && v.is_multiple_of(16)
+}
+
 pub(crate) fn sdpa_flash_decode_d256_icb_ok(
     dt: crate::thunk::HalfFlag,
     kv_f16: bool,
