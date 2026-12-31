@@ -998,8 +998,55 @@ fn run_prefill_ceiling_bench() -> Value {
     })
 }
 
+fn bench_grouped_moe_down_parity(m_tok: usize, unique_target: usize) -> f32 {
+    let (top_k, inter, out_n, e) = (8usize, 512usize, 2048usize, 256usize);
+    let m_rows = m_tok * top_k;
+    let (e_idx, _) = make_route_indices(m_tok, top_k, unique_target);
+    let wd = synth_q4k_experts(e, out_n, inter);
+    let x_data: Vec<f32> = (0..m_rows * inter)
+        .map(|i| ((i as f32) * 0.017).cos())
+        .collect();
+    let run = |coalesced: &str| -> Vec<f32> {
+        let _g = rlx_ir::env::scoped("RLX_METAL_MOE_SMALL_COALESCED", coalesced);
+        let mut g = Graph::new("moe_down_parity");
+        let x_in = g.input("x", Shape::new(&[m_rows, inter], DType::F32));
+        let e_in = g.input("e", Shape::new(&[m_rows], DType::F32));
+        let wd_p = g.param("wd", Shape::new(&[wd.len()], DType::U8));
+        let down = g.add_node(
+            Op::DequantGroupedMatMul {
+                scheme: QuantScheme::GgufQ4K,
+            },
+            vec![x_in, wd_p, e_in],
+            Shape::new(&[m_rows, out_n], DType::F32),
+        );
+        g.set_outputs(vec![down]);
+        let mut sess = Session::new(Device::Metal).compile(g);
+        sess.set_param_typed("wd", &wd, DType::U8);
+        sess.run(&[("x", x_data.as_slice()), ("e", e_idx.as_slice())])
+            .remove(0)
+    };
+    let ref_out = run("0");
+    let opt_out = run("1");
+    ref_out
+        .iter()
+        .zip(&opt_out)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--moe-parts") {
+        let mut rows = Vec::new();
+        for (m_tok, uniq) in [(4usize, 28usize), (8, 50), (8, 16), (32, 48)] {
+            let mut row = bench_grouped_moe_gguf_parts(m_tok, uniq, 4, 15);
+            let max_diff = bench_grouped_moe_down_parity(m_tok, uniq);
+            row["down_max_diff_vs_ref"] = json!(max_diff);
+            rows.push(row);
+        }
+        println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+        return;
+    }
     if args.iter().any(|a| a == "--prefill") {
         println!("{}", serde_json::to_string_pretty(&run_prefill_ceiling_bench()).unwrap());
         return;
