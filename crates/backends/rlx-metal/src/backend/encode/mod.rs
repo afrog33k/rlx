@@ -5472,8 +5472,9 @@ impl MetalExecutable {
                     ) && let Ok(scratch) = k.sdpa_verify_scratch()
                     {
                         if rlx_ir::env::flag("RLX_METAL_ATTN_TRACE") {
-                            let n_part =
-                                crate::backend::encode::ops::sdpa_verify_m8_n_part(kv_seq_eff);
+                            let n_part = crate::backend::encode::ops::sdpa_verify_m8_n_part(
+                                *batch, *heads, seq, kv_seq_eff,
+                            );
                             eprintln!(
                                 "[metal-attn] PATH=verify-m8-d256 seq={seq} kv_seq={kv_seq_eff} n_part={n_part} kv_f16={kv_f16}"
                             );

@@ -2812,8 +2812,19 @@ const _: () =
     assert!(std::mem::size_of::<SdpaVerifyM8Args>() <= crate::icb::CONSTANTS_BYTES_PER_CMD);
 
 #[inline]
-pub(crate) fn sdpa_verify_m8_n_part(kv_seq: u32) -> u32 {
-    (kv_seq / 64).clamp(1, 24)
+pub(crate) fn sdpa_verify_m8_n_part(batch: u32, heads: u32, seq: u32, kv_seq: u32) -> u32 {
+    let raw = (kv_seq / 64).clamp(1, 24);
+    let q_stride_part = (seq as usize).div_ceil(8) * 8;
+    let denom = (batch.max(1) as usize)
+        .saturating_mul(heads.max(1) as usize)
+        .saturating_mul(q_stride_part)
+        .saturating_mul(258)
+        .saturating_mul(std::mem::size_of::<f32>());
+    if denom == 0 {
+        return 1;
+    }
+    let max_fit = (crate::kernels::Kernels::SDPA_VERIFY_SCRATCH_BYTES / denom).max(1) as u32;
+    raw.min(max_fit)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2978,7 +2989,7 @@ pub(crate) fn sdpa_verify_m8_d256_ok(
     {
         return false;
     }
-    let n_part = sdpa_verify_m8_n_part(kv_seq) as usize;
+    let n_part = sdpa_verify_m8_n_part(batch, heads, seq, kv_seq) as usize;
     let q_stride_part = (seq as usize).div_ceil(8) * 8;
     let total_elems = (batch as usize)
         .checked_mul(heads as usize)
@@ -3028,7 +3039,7 @@ pub(crate) fn build_sdpa_verify_m8_args(
     } else {
         1
     };
-    let n_part = sdpa_verify_m8_n_part(kv_seq);
+    let n_part = sdpa_verify_m8_n_part(batch, heads, seq, kv_seq);
     let q_stride_part = seq.div_ceil(8) * 8;
     let ml_off_elems = (batch as u64) * (heads as u64) * (n_part as u64) * (q_stride_part as u64) * 256;
     let args = SdpaVerifyM8Args {
