@@ -989,20 +989,43 @@ impl AqcRoceLink {
         }
     }
 
-    fn recv_raw_msg(&mut self, max_len: usize, timeout_ms: u32) -> Result<(usize, u32), String> {
+    fn recv_raw_msg_inner(
+        &mut self,
+        max_len: usize,
+        timeout_ms: u32,
+    ) -> std::result::Result<(usize, u32), (u64, &'static str, AqcError)> {
         let seq = self.rx_seq;
-        self.rx_seq = self.rx_seq.wrapping_add(1).max(1);
         if self.recv_scratch.len() < max_len {
             self.recv_scratch.resize(max_len, 0);
         }
         let buf = &mut self.recv_scratch[..max_len];
-        match &self.endpoint {
-            AqcEndpoint::Mac(c) => c
-                .recv_msg(seq, buf, timeout_ms)
-                .map_err(|e| format!("aqc_roce_recv_msg(seq={seq}): {e}")),
-            AqcEndpoint::Linux(p) => p
-                .recv_msg(seq, buf, timeout_ms)
-                .map_err(|e| format!("ibv_peer_recv_msg(seq={seq}): {e}")),
+        let (fn_name, res) = match &self.endpoint {
+            AqcEndpoint::Mac(c) => ("aqc_roce_recv_msg", c.recv_msg(seq, buf, timeout_ms)),
+            AqcEndpoint::Linux(p) => ("ibv_peer_recv_msg", p.recv_msg(seq, buf, timeout_ms)),
+        };
+        match res {
+            Ok((n, tag)) => {
+                self.rx_seq = seq.wrapping_add(1).max(1);
+                Ok((n, tag))
+            }
+            Err(e) => Err((seq, fn_name, e)),
+        }
+    }
+
+    fn recv_raw_msg(&mut self, max_len: usize, timeout_ms: u32) -> Result<(usize, u32), String> {
+        self.recv_raw_msg_inner(max_len, timeout_ms)
+            .map_err(|(seq, fn_name, e)| format!("{fn_name}(seq={seq}): {e}"))
+    }
+
+    fn try_recv_raw_msg(
+        &mut self,
+        max_len: usize,
+        timeout_ms: u32,
+    ) -> Result<Option<(usize, u32)>, String> {
+        match self.recv_raw_msg_inner(max_len, timeout_ms) {
+            Ok(pair) => Ok(Some(pair)),
+            Err((_, _, AqcError::Timeout | AqcError::Again)) => Ok(None),
+            Err((seq, fn_name, e)) => Err(format!("{fn_name}(seq={seq}): {e}")),
         }
     }
 
@@ -1048,21 +1071,21 @@ impl AqcRoceLink {
         }
     }
 
-    /// Receive an arbitrary-length frame sent via [`Self::send_frame`] or [`Self::send_bulk_stream`].
-    pub fn recv_frame(
+    fn finish_recv_frame(
         &mut self,
+        first_n: usize,
+        first_tag: u32,
         dst: &mut Vec<u8>,
         max_len: usize,
         timeout_ms: u32,
     ) -> Result<u32, String> {
-        dst.clear();
         if let AqcEndpoint::Mac(_) = &self.endpoint {
-            let (n, wire_tag) = self.recv_raw_msg(AQC_MSG_MAX_PAYLOAD, timeout_ms)?;
-            if wire_tag == TAG_STREAM_FOLLOWS {
-                if n < 12 {
-                    return Err(format!("truncated TAG_STREAM_FOLLOWS on Mac: n={n}"));
+            if first_tag == TAG_STREAM_FOLLOWS {
+                if first_n < 12 {
+                    return Err(format!("truncated TAG_STREAM_FOLLOWS on Mac: n={first_n}"));
                 }
-                let total_len = u64::from_le_bytes(self.recv_scratch[0..8].try_into().unwrap()) as usize;
+                let total_len =
+                    u64::from_le_bytes(self.recv_scratch[0..8].try_into().unwrap()) as usize;
                 let user_tag = u32::from_le_bytes(self.recv_scratch[8..12].try_into().unwrap());
                 if total_len > max_len {
                     return Err(format!(
@@ -1078,26 +1101,27 @@ impl AqcRoceLink {
                 }
                 return Ok(user_tag);
             }
-            if wire_tag != TAG_FRAME_SINGLE {
-                return Err(format!("unexpected wire_tag={wire_tag} on Mac recv_frame"));
+            if first_tag != TAG_FRAME_SINGLE {
+                return Err(format!("unexpected wire_tag={first_tag} on Mac recv_frame"));
             }
-            if n < 4 {
-                return Err(format!("truncated frame on Mac recv_frame: n={n}"));
+            if first_n < 4 {
+                return Err(format!("truncated frame on Mac recv_frame: n={first_n}"));
             }
             let user_tag = u32::from_le_bytes(self.recv_scratch[..4].try_into().unwrap());
-            let payload_len = n - 4;
+            let payload_len = first_n - 4;
             if payload_len > max_len {
                 return Err(format!(
                     "received payload {payload_len} exceeds max_len {max_len}"
                 ));
             }
-            dst.extend_from_slice(&self.recv_scratch[4..n]);
+            dst.extend_from_slice(&self.recv_scratch[4..first_n]);
             return Ok(user_tag);
         }
 
         // Linux side: single or chunked Mac -> Linux frame.
+        let mut n = first_n;
+        let mut wire_tag = first_tag;
         loop {
-            let (n, wire_tag) = self.recv_raw_msg(AQC_MSG_MAX_PAYLOAD, timeout_ms)?;
             match wire_tag {
                 TAG_FRAME_SINGLE => {
                     if n < 4 {
@@ -1141,7 +1165,37 @@ impl AqcRoceLink {
                     return Err(format!("unexpected wire_tag={other} on Linux recv_frame"));
                 }
             }
+            let next = self.recv_raw_msg(AQC_MSG_MAX_PAYLOAD, timeout_ms)?;
+            n = next.0;
+            wire_tag = next.1;
         }
+    }
+
+    /// Poll for an incoming frame; returns `Ok(None)` on Timeout/Again without advancing `rx_seq`.
+    pub fn try_recv_frame(
+        &mut self,
+        dst: &mut Vec<u8>,
+        max_len: usize,
+        timeout_ms: u32,
+    ) -> Result<Option<u32>, String> {
+        dst.clear();
+        let Some((n, wire_tag)) = self.try_recv_raw_msg(AQC_MSG_MAX_PAYLOAD, timeout_ms)? else {
+            return Ok(None);
+        };
+        self.finish_recv_frame(n, wire_tag, dst, max_len, timeout_ms)
+            .map(Some)
+    }
+
+    /// Receive an arbitrary-length frame sent via [`Self::send_frame`] or [`Self::send_bulk_stream`].
+    pub fn recv_frame(
+        &mut self,
+        dst: &mut Vec<u8>,
+        max_len: usize,
+        timeout_ms: u32,
+    ) -> Result<u32, String> {
+        dst.clear();
+        let (n, wire_tag) = self.recv_raw_msg(AQC_MSG_MAX_PAYLOAD, timeout_ms)?;
+        self.finish_recv_frame(n, wire_tag, dst, max_len, timeout_ms)
     }
 
     /// Pipelined >7 MiB bulk stream (Linux `ibv_peer_send_stream` -> macOS `aqc_roce_recv_stream`).
@@ -1166,15 +1220,18 @@ impl AqcRoceLink {
         timeout_ms: u32,
     ) -> Result<(usize, u32), String> {
         let seq = self.rx_seq;
-        self.rx_seq = self.rx_seq.wrapping_add(1).max(1);
-        match &self.endpoint {
+        let res = match &self.endpoint {
             AqcEndpoint::Mac(c) => c
                 .recv_stream_into(seq, dst, timeout_ms)
                 .map_err(|e| format!("aqc_roce_recv_stream(seq={seq}, cap={}): {e}", dst.len())),
             AqcEndpoint::Linux(_) => Err(
                 "recv_bulk_stream_into is macOS RX only; Linux receives via recv_frame".to_string(),
             ),
+        };
+        if res.is_ok() {
+            self.rx_seq = seq.wrapping_add(1).max(1);
         }
+        res
     }
 }
 
