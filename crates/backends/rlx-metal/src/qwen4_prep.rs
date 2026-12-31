@@ -2041,10 +2041,10 @@ pub fn pure_ir_match(graph: &Graph) -> Qwen4PureIrMatches {
 /// when a graph contains `Op::GatedDeltaNet`, so `match_gdn_gate_alpha` sees the
 /// underlying `Add(MatMul(x, w), bias) -> Softplus` chain.
 fn unfuse_gdn_alpha_fmba(graph: Graph) -> Graph {
-    let has_gdn = graph
-        .nodes()
-        .iter()
-        .any(|n| matches!(n.op, Op::GatedDeltaNet { .. }));
+    let has_gdn = graph.nodes().iter().any(|n| {
+        matches!(n.op, Op::GatedDeltaNet { .. })
+            || matches!(&n.op, Op::Custom { name, .. } if name == OP_QWEN4_GDN_LAZY)
+    });
     if !has_gdn {
         return graph;
     }
