@@ -10267,7 +10267,7 @@ pub fn moe_small_max_m(scheme: rlx_ir::quant::QuantScheme) -> usize {
         return v;
     }
     match scheme {
-        rlx_ir::quant::QuantScheme::GgufIQ4XS | rlx_ir::quant::QuantScheme::GgufQ4K => 128,
+        rlx_ir::quant::QuantScheme::GgufIQ4XS | rlx_ir::quant::QuantScheme::GgufQ4K => 512,
         _ => 64,
     }
 }

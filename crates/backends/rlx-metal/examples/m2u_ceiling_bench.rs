@@ -1038,7 +1038,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--moe-parts") {
         let mut rows = Vec::new();
-        for (m_tok, uniq) in [(4usize, 28usize), (8, 50), (8, 16), (32, 48)] {
+        for (m_tok, uniq) in [(4usize, 28usize), (8, 50), (8, 16), (32, 48), (64, 64)] {
             let mut row = bench_grouped_moe_gguf_parts(m_tok, uniq, 4, 15);
             let max_diff = bench_grouped_moe_down_parity(m_tok, uniq);
             row["down_max_diff_vs_ref"] = json!(max_diff);

@@ -2827,8 +2827,6 @@ kernel void moe_small_route_u32(
     threadgroup atomic_uint tg_cnt[257];
     threadgroup uint        tg_off[258];
     threadgroup atomic_uint tg_cur[257];
-    threadgroup uint        tg_tiles[129];
-    threadgroup uint        tg_ntiles;
 
     device const float* idx = (device const float*)((device const char*)arena + idx_off);
     const uint nb = num_experts + 1u;
@@ -2838,8 +2836,8 @@ kernel void moe_small_route_u32(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (tid < m_dim) {
-        const uint e = uint(idx[tid]);
+    for (uint i = tid; i < m_dim; i += 256u) {
+        const uint e = uint(idx[i]);
         const uint b = (e < num_experts) ? e : num_experts;
         atomic_fetch_add_explicit(&tg_cnt[b], 1u, memory_order_relaxed);
     }
@@ -2853,23 +2851,19 @@ kernel void moe_small_route_u32(
             tg_off[e] = acc;
             for (uint off = 0u; off < c; off += 8u) {
                 const uint len = min(8u, c - off);
-                tg_tiles[nt_tot++] = (e << 16u) | ((acc + off) << 8u) | len;
+                route[tile_at + 1u + nt_tot++] = (e << 16u) | ((acc + off) << 4u) | len;
             }
             acc += c;
         }
-        tg_ntiles = nt_tot;
         route[tile_at] = nt_tot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (tid < m_dim) {
-        const uint e = uint(idx[tid]);
+    for (uint i = tid; i < m_dim; i += 256u) {
+        const uint e = uint(idx[i]);
         const uint b = (e < num_experts) ? e : num_experts;
         const uint slot = atomic_fetch_add_explicit(&tg_cur[b], 1u, memory_order_relaxed);
-        route[sorted_at + tg_off[b] + slot] = tid;
-    }
-    if (tid < tg_ntiles) {
-        route[tile_at + 1u + tid] = tg_tiles[tid];
+        route[sorted_at + tg_off[b] + slot] = i;
     }
 }
 
@@ -2899,8 +2893,8 @@ kernel void nvfp4_mm_grouped_m8_f16(
 
     const uint packed = route[tile_at + 1u + tgid.y];
     const uint expert = packed >> 16u;
-    const uint start  = (packed >> 8u) & 0xffu;
-    const uint len    = packed & 0xffu;
+    const uint start  = (packed >> 4u) & 0xfffu;
+    const uint len    = packed & 0x0fu;
     const uint col0   = tgid.x * 32u;
     const uint tix    = (uint)sgid * 32u + (uint)slid;
 
@@ -12128,8 +12122,8 @@ kernel void KNAME( \
     if (tgid.y >= nt) return; \
     const uint packed = route[tile_at + 1u + tgid.y]; \
     const uint expert = packed >> 16u; \
-    const uint start  = (packed >> 8u) & 0xffu; \
-    const uint len    = packed & 0xffu; \
+    const uint start  = (packed >> 4u) & 0xfffu; \
+    const uint len    = packed & 0x0fu; \
     const uint col0   = tgid.x * 32u; \
     const uint tix    = (uint)sgid * 32u + (uint)slid; \
     threadgroup uint rmap[8u]; \
@@ -12274,8 +12268,8 @@ kernel void iq4_xs_mm_grouped_m8_sg(
 
     const uint packed = route[tile_at + 1u + tgid.y];
     const uint expert = packed >> 16u;
-    const uint start  = (packed >> 8u) & 0xffu;
-    const uint len    = packed & 0xffu;
+    const uint start  = (packed >> 4u) & 0xfffu;
+    const uint len    = packed & 0x0fu;
     const uint tix    = (uint)sgid * 32u + (uint)slid;
 
     threadgroup char lut[16];
@@ -12532,8 +12526,8 @@ kernel void iq4_xs_mm_grouped_gate_up_swiglu_m8_sg(
 
     const uint packed = route[args.tile_at + 1u + tgid.y];
     const uint expert = packed >> 16u;
-    const uint start  = (packed >> 8u) & 0xffu;
-    const uint len    = packed & 0xffu;
+    const uint start  = (packed >> 4u) & 0xfffu;
+    const uint len    = packed & 0x0fu;
 
     const uint col_base = tgid.x * 4u + (uint)sgid;
     if (col_base >= args.n_dim || len == 0u) return;
@@ -12784,8 +12778,8 @@ kernel void q4k_mm_grouped_m8_sg(
 
     const uint packed = route[tile_at + 1u + tgid.y];
     const uint expert = packed >> 16u;
-    const uint start  = (packed >> 8u) & 0xffu;
-    const uint len    = packed & 0xffu;
+    const uint start  = (packed >> 4u) & 0xfffu;
+    const uint len    = packed & 0x0fu;
 
     const uint nb = k_dim / DQ_QK_K;
     const uint cols_per_sg = (nb <= 2u) ? 8u : 4u;
