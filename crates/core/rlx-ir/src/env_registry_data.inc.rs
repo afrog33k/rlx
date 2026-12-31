@@ -6572,6 +6572,15 @@
         layer: EnvLayer::Backend("rocm"),
     },
     EnvVarEntry {
+        name: "RLX_ROCM_P2P_AR",
+        group: "rocm",
+        summary: "ROCm 2-rank P2P/SDMA AllReduce mode: off | exact | fused | wht6 | exact_sdma | wht6_sdma",
+        kind: EnvKind::String,
+        stability: EnvStability::Internal,
+        aliases: &[],
+        layer: EnvLayer::Backend("rocm"),
+    },
+    EnvVarEntry {
         name: "RLX_ROCM_PARITY",
         group: "rocm",
         summary: "Tighten ROCm numerics for cross-backend parity",

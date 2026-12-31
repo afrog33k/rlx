@@ -578,6 +578,8 @@ pub mod rocm {
     /// Chunk-32 WY-parallel Wave32 WMMA GatedDeltaNet forward for RDNA3/RDNA4 (`gfx11*`/`gfx12*`).
     pub const GATED_DELTA_NET_CHUNK32_WMMA_HIP: &str =
         include_str!("../kernels/rocm/gated_delta_net_chunk32_wmma.hip");
+    /// Pure-userspace 2-rank P2P-BAR and Zero-CU Pull SDMA AllReduce kernels (exact F32/BF16, fused RMSNorm, WHT6).
+    pub const ROCM_P2P_ALLREDUCE_CU: &str = include_str!("../kernels/rocm_p2p_allreduce.cu");
 }
 
 /// Replace `//…` and `/*…*/` with spaces, preserving byte offsets is not
@@ -815,6 +817,37 @@ mod param_count_tests {
             declared_param_count(super::QWEN4_QSA_LONGCTX_CU, "qwen4_kv_attend_q8_split"),
             Some(20)
         );
+        #[cfg(feature = "rocm")]
+        {
+            assert_eq!(
+                declared_param_count(
+                    super::rocm::ROCM_P2P_ALLREDUCE_CU,
+                    "rocm_p2p_oneshot_2rank_f32"
+                ),
+                Some(9)
+            );
+            assert_eq!(
+                declared_param_count(
+                    super::rocm::ROCM_P2P_ALLREDUCE_CU,
+                    "rocm_p2p_oneshot_2rank_bf16"
+                ),
+                Some(9)
+            );
+            assert_eq!(
+                declared_param_count(
+                    super::rocm::ROCM_P2P_ALLREDUCE_CU,
+                    "rocm_p2p_ar_res_rmsnorm_2rank_f32"
+                ),
+                Some(15)
+            );
+            assert_eq!(
+                declared_param_count(
+                    super::rocm::ROCM_P2P_ALLREDUCE_CU,
+                    "rocm_p2p_oneshot_2rank_wht6_f32"
+                ),
+                Some(9)
+            );
+        }
     }
 
     #[test]

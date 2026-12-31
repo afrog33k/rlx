@@ -113,6 +113,7 @@ def check_cu(src: Path, name: str, arch: str, out_dir: Path) -> None:
                     "attention_warp",
                     "qwen4_qsa",
                     "qwen4_kv",
+                    "rocm_p2p_",
                 )
             )
             or spill > 0
@@ -150,6 +151,7 @@ def main() -> int:
         (KERNELS_DIR / "attention_warp.cu", "attention_warp"),
         (KERNELS_DIR / "dequant_gguf.cu", "dequant_gguf"),
         (KERNELS_DIR / "dequant_matmul_gguf.cu", "dequant_matmul_gguf"),
+        (KERNELS_DIR / "rocm_p2p_allreduce.cu", "rocm_p2p_allreduce"),
     ]
     for arch in archs:
         for src, name in targets:

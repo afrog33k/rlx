@@ -49,11 +49,11 @@ pub mod iq_grid;
 pub mod im2col_host {
     pub use super::host_ops::run_im2col;
 }
-pub mod hc_sinkhorn_gate;
 pub mod fused_ops_hook;
 pub mod gqa_attn_hook;
-pub mod kreg_hook;
+pub mod hc_sinkhorn_gate;
 pub mod kernels;
+pub mod kreg_hook;
 pub mod launch;
 pub mod rocm_gpu_kernels;
 pub mod vmath;
@@ -80,14 +80,15 @@ pub mod rnn_gpu;
 pub mod mamba2_host {
     pub use super::host_ops::run_mamba2;
 }
+pub mod concat_fold;
 pub mod fp8_native;
 pub mod mamba2_gpu;
 pub mod miopen;
-pub mod concat_fold;
-pub mod vmem;
 mod numa_guard;
+pub mod p2p_ar;
 #[cfg(feature = "rccl")]
 pub mod rccl;
+pub mod vmem;
 pub mod ms_deform_attn_host {
     pub use super::host_ops::run_ms_deform_attn;
 }
