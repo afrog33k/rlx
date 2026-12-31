@@ -5241,7 +5241,7 @@ impl ThunkSchedule {
                             ring_slots: spec.ring_slots as u32,
                             has_pad: u32::from(spec.has_pad),
                             eps: spec.eps,
-                            _pad: 0,
+                            batch: spec.batch.max(1) as u32,
                         },
                     }
                 }

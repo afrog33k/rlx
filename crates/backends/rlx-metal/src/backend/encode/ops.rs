@@ -11648,7 +11648,7 @@ pub(crate) fn encode_qwen4_gdn_lazy_ring_fused3(
     enc.dispatch_thread_groups(
         crate::mtl::MTLSize {
             width: args.nv as u64 * tiles_per_head,
-            height: 1,
+            height: args.batch.max(1) as u64,
             depth: 1,
         },
         crate::mtl::MTLSize {

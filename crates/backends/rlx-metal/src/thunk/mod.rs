@@ -4494,17 +4494,18 @@ pub(crate) fn hazard_io(
         return Some((reads, writes));
     }
     if let Thunk::Qwen4GdnLazyRingFused3 { args } = t {
+        let batch = (args.batch as usize).max(1);
         let n_state = crate::qwen4_prep::QWEN4_GDN_STATE_SIZE;
         let conv_dim = (2 * args.nk as usize + args.nv as usize) * n_state;
-        let x_bytes = args.seq as usize * conv_dim * 4;
+        let x_bytes = batch * args.seq as usize * conv_dim * 4;
         let conv_w_bytes = conv_dim * 4 * 4;
-        let gb_bytes = args.seq as usize * args.nv as usize * 4;
+        let gb_bytes = batch * args.seq as usize * args.nv as usize * 4;
         let nv_bytes = args.nv as usize * 4;
-        let conv_ring_bytes = args.conv_ring_slots as usize * conv_dim * 4;
-        let st_bytes = args.nv as usize * n_state * n_state * 4;
+        let conv_ring_bytes = batch * args.conv_ring_slots as usize * conv_dim * 4;
+        let st_bytes = batch * args.nv as usize * n_state * n_state * 4;
         let ring_stride = 2 * args.nv as usize * n_state + args.nv as usize;
-        let ring_bytes = args.ring_slots as usize * ring_stride * 4;
-        let dst_bytes = args.seq as usize * args.nv as usize * n_state * 4;
+        let ring_bytes = batch * args.ring_slots as usize * ring_stride * 4;
+        let dst_bytes = batch * args.seq as usize * args.nv as usize * n_state * 4;
         let mut reads = vec![
             ByteRange::new(args.x_off as usize * 4, x_bytes),
             ByteRange::new(args.conv_w_off as usize * 4, conv_w_bytes),
@@ -4515,12 +4516,12 @@ pub(crate) fn hazard_io(
             ByteRange::new(args.conv_ring_off as usize * 4, conv_ring_bytes),
             ByteRange::new(args.state_off as usize * 4, st_bytes),
             ByteRange::new(args.ring_off as usize * 4, ring_bytes),
-            ByteRange::new(args.ctrl_off as usize * 4, 5 * 4),
+            ByteRange::new(args.ctrl_off as usize * 4, batch * 5 * 4),
         ];
         if args.has_pad != 0 {
             reads.push(ByteRange::new(
                 args.pad_off as usize * 4,
-                args.seq as usize * 4,
+                batch * args.seq as usize * 4,
             ));
         }
         let writes = vec![

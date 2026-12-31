@@ -900,8 +900,8 @@ pub(crate) fn icb_cmd_count(t: &Thunk, has_weight: bool) -> Option<u64> {
                 && args.seq == 1
                 && crate::qwen4_prep::Qwen4MetalKernelKind::GdnBatchedFused3.is_apple8_safe()))
         .then_some(1),
-        Thunk::Qwen4GdnLazyRingFused3 { args } => ((args.seq as usize)
-            <= crate::qwen4_prep::QWEN4_GDN_FUSED3_MAX_SEQ
+        Thunk::Qwen4GdnLazyRingFused3 { args } => (args.batch >= 1
+            && (args.seq as usize) <= crate::qwen4_prep::QWEN4_GDN_FUSED3_MAX_SEQ
             && args.conv_ring_slots > 0
             && args.ring_slots > 0
             && crate::qwen4_prep::Qwen4MetalKernelKind::GdnLazyRingFused3.is_apple8_safe())
@@ -5135,7 +5135,7 @@ fn encode_thunk_into_icb(
             cmd.concurrent_dispatch_threadgroups(
                 MTLSize {
                     width: args.nv as u64 * tiles_per_head,
-                    height: 1,
+                    height: args.batch.max(1) as u64,
                     depth: 1,
                 },
                 MTLSize {

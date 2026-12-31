@@ -11211,3 +11211,421 @@ fn wave61a_gdn_batched_fused3_parity() {
         }
     }
 }
+
+#[test]
+fn wave61b_gdn_lazy_ring_batched_parity() {
+    let _guard = lock_env();
+    if rlx_ir::env::skip_unless_device(
+        "metal",
+        cfg!(target_os = "macos"),
+        rlx_runtime::is_available(Device::Metal),
+    ) {
+        eprintln!("skip: Metal unavailable");
+        return;
+    }
+
+    let _wsplit = rlx_ir::env::scoped("RLX_METAL_WEIGHT_SPLIT_MIN", "16384");
+    let f = DType::F32;
+    let batch = 4usize;
+    let seq = 4usize;
+    let nk = 2usize;
+    let nv = 6usize;
+    let n = 128usize;
+    let key_dim = nk * n;
+    let val_dim = nv * n;
+    let conv_dim = 2 * key_dim + val_dim;
+    let conv_ring_slots = 16usize;
+    let ring_slots = 24usize;
+    let ring_stride = 2 * nv * n + nv;
+
+    let build_graph = |b: usize| -> Graph {
+        let mut g = Graph::new(if b == 1 {
+            "wave61b_gdn_lazy_ring_ref1"
+        } else {
+            "wave61b_gdn_lazy_ring_batched"
+        });
+        let x = g.input("x", Shape::new(&[b, seq, conv_dim], f));
+        let alpha = g.input("alpha", Shape::new(&[b * seq, nv], f));
+        let beta_pre = g.input("beta", Shape::new(&[b * seq, nv], f));
+        let pad_mask = g.input("pad_mask", Shape::new(&[b, seq], f));
+        let ctrl = g.input("gdn_ring_ctrl", Shape::new(&[b * 5], f));
+
+        let conv_w = g.param("conv_w", Shape::new(&[conv_dim, 4], f));
+        let conv_ring = g.param("conv_ring", Shape::new(&[b, conv_ring_slots, conv_dim], f));
+        let ssm_a = g.param("ssm_a", Shape::new(&[nv], f));
+        let dt_bias = g.param("dt_bias", Shape::new(&[nv], f));
+        let scan_st = g.param("scan_state", Shape::new(&[b, nv, n, n], f));
+        let gdn_ring = g.param("gdn_ring", Shape::new(&[b, ring_slots, ring_stride], f));
+        let ones = g.param("l2_ones", Shape::new(&[n], f));
+        let zb = g.param("l2_zeros", Shape::new(&[n], f));
+        let inv = g.add_node(
+            Op::Constant {
+                data: (1.0f32 / (n as f32).sqrt()).to_le_bytes().to_vec(),
+            },
+            vec![],
+            Shape::new(&[1], f),
+        );
+
+        let keep = g.add_node(
+            Op::Reshape {
+                new_shape: vec![(b * seq) as i64, 1],
+            },
+            vec![pad_mask],
+            Shape::new(&[b * seq, 1], f),
+        );
+        let biased = g.add_node(
+            Op::Binary(BinaryOp::Add),
+            vec![alpha, dt_bias],
+            Shape::new(&[b * seq, nv], f),
+        );
+        let sp = g.add_node(
+            Op::Activation(Activation::Softplus),
+            vec![biased],
+            Shape::new(&[b * seq, nv], f),
+        );
+        let g_raw = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![ssm_a, sp],
+            Shape::new(&[b * seq, nv], f),
+        );
+        let g_masked = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![g_raw, keep],
+            Shape::new(&[b * seq, nv], f),
+        );
+        let gate_g = g.add_node(
+            Op::Reshape {
+                new_shape: vec![b as i64, seq as i64, nv as i64],
+            },
+            vec![g_masked],
+            Shape::new(&[b, seq, nv], f),
+        );
+        let sig = g.add_node(
+            Op::Activation(Activation::Sigmoid),
+            vec![beta_pre],
+            Shape::new(&[b * seq, nv], f),
+        );
+        let b_masked = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![sig, keep],
+            Shape::new(&[b * seq, nv], f),
+        );
+        let beta = g.add_node(
+            Op::Reshape {
+                new_shape: vec![b as i64, seq as i64, nv as i64],
+            },
+            vec![b_masked],
+            Shape::new(&[b, seq, nv], f),
+        );
+
+        let mut conv_attrs = Vec::with_capacity(24);
+        for v in [seq, conv_dim, 4usize, 1usize, 0usize, conv_ring_slots] {
+            conv_attrs.extend_from_slice(&(v as u32).to_le_bytes());
+        }
+        let conv_raw = g.add_node(
+            Op::Custom {
+                name: rlx_metal::qwen4_prep::OP_QWEN4_CARRIED_CONV1D_RING.to_string(),
+                num_inputs: 4,
+                attrs: conv_attrs,
+            },
+            vec![x, conv_ring, conv_w, ctrl],
+            Shape::new(&[b, seq, conv_dim], f),
+        );
+        let silu = g.add_node(
+            Op::Activation(Activation::Silu),
+            vec![conv_raw],
+            Shape::new(&[b, seq, conv_dim], f),
+        );
+        let q_part = g.add_node(
+            Op::Narrow {
+                axis: 2,
+                start: 0,
+                len: key_dim,
+            },
+            vec![silu],
+            Shape::new(&[b, seq, key_dim], f),
+        );
+        let k_part = g.add_node(
+            Op::Narrow {
+                axis: 2,
+                start: key_dim,
+                len: key_dim,
+            },
+            vec![silu],
+            Shape::new(&[b, seq, key_dim], f),
+        );
+        let v_part = g.add_node(
+            Op::Narrow {
+                axis: 2,
+                start: 2 * key_dim,
+                len: val_dim,
+            },
+            vec![silu],
+            Shape::new(&[b, seq, val_dim], f),
+        );
+        let q4 = g.add_node(
+            Op::Reshape {
+                new_shape: vec![b as i64, seq as i64, nk as i64, n as i64],
+            },
+            vec![q_part],
+            Shape::new(&[b, seq, nk, n], f),
+        );
+        let k4 = g.add_node(
+            Op::Reshape {
+                new_shape: vec![b as i64, seq as i64, nk as i64, n as i64],
+            },
+            vec![k_part],
+            Shape::new(&[b, seq, nk, n], f),
+        );
+        let v4 = g.add_node(
+            Op::Reshape {
+                new_shape: vec![b as i64, seq as i64, nv as i64, n as i64],
+            },
+            vec![v_part],
+            Shape::new(&[b, seq, nv, n], f),
+        );
+        let q_n = g.add_node(
+            Op::RmsNorm {
+                axis: -1,
+                eps: 1e-6 / n as f32,
+            },
+            vec![q4, ones, zb],
+            Shape::new(&[b, seq, nk, n], f),
+        );
+        let k_n = g.add_node(
+            Op::RmsNorm {
+                axis: -1,
+                eps: 1e-6 / n as f32,
+            },
+            vec![k4, ones, zb],
+            Shape::new(&[b, seq, nk, n], f),
+        );
+        let q_l2 = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![q_n, inv],
+            Shape::new(&[b, seq, nk, n], f),
+        );
+        let k_l2 = g.add_node(
+            Op::Binary(BinaryOp::Mul),
+            vec![k_n, inv],
+            Shape::new(&[b, seq, nk, n], f),
+        );
+        // nv = 6, nk = 2 -> tile factor 3
+        let q_rep = g.add_node(
+            Op::Concat { axis: 2 },
+            vec![q_l2, q_l2, q_l2],
+            Shape::new(&[b, seq, nv, n], f),
+        );
+        let k_rep = g.add_node(
+            Op::Concat { axis: 2 },
+            vec![k_l2, k_l2, k_l2],
+            Shape::new(&[b, seq, nv, n], f),
+        );
+        let mut gdn_attrs = Vec::with_capacity(12);
+        for v in [n, conv_ring_slots, ring_slots] {
+            gdn_attrs.extend_from_slice(&(v as u32).to_le_bytes());
+        }
+        let y = g.add_node(
+            Op::Custom {
+                name: rlx_metal::qwen4_prep::OP_QWEN4_GDN_LAZY.to_string(),
+                num_inputs: 8,
+                attrs: gdn_attrs,
+            },
+            vec![q_rep, k_rep, v4, gate_g, beta, scan_st, gdn_ring, ctrl],
+            Shape::new(&[b, seq, nv, n], f),
+        );
+        g.set_outputs(vec![y]);
+        g
+    };
+
+    let g_ref = build_graph(1);
+    let g_bat = build_graph(batch);
+    let m_bat = rlx_metal::qwen4_prep::pure_ir_match_gdn_lazy_ring_fused3(&g_bat);
+    assert_eq!(m_bat.len(), 1, "expected 1 batched lazy-ring fused3 match");
+    assert_eq!(m_bat[0].spec.batch, batch);
+    assert_eq!(m_bat[0].spec.seq, seq);
+    assert!(m_bat[0].spec.has_pad);
+
+    let cw_v: Vec<f32> = (0..conv_dim * 4)
+        .map(|i| (((i * 5 + 2) % 29) as f32 - 14.0) * 0.04)
+        .collect();
+    let ssm_a_v: Vec<f32> = (0..nv).map(|i| -0.07 * (i as f32 + 1.0)).collect();
+    let dt_b_v: Vec<f32> = (0..nv).map(|i| 0.09 * (i as f32 - 2.0)).collect();
+    let ones_v = vec![1.0f32; n];
+    let zb_v = vec![0.0f32; n];
+
+    let conv_slot = conv_ring_slots * conv_dim;
+    let ring_slot = ring_slots * ring_stride;
+    let scan_slot = nv * n * n;
+
+    let conv_init: Vec<f32> = (0..batch * conv_slot)
+        .map(|i| (((i * 11 + 3) % 37) as f32 - 18.0) * 0.025)
+        .collect();
+    let scan_init: Vec<f32> = (0..batch * scan_slot)
+        .map(|i| (((i * 3 + 1) % 53) as f32 - 26.0) * 0.004)
+        .collect();
+    let ring_init = vec![0.0f32; batch * ring_slot];
+
+    // 3 rounds with staggered per-slot accepted lengths, rollback, flush, and 1 idle slot (slot 2).
+    let round_ctrls: [[ [f32; 5]; 4 ]; 3] = [
+        // round 0: replay=0, staggered conv_write, slot 3 flushes immediately
+        [
+            [0.0, 0.0, 0.0, 0.0, 3.0],
+            [0.0, 0.0, 2.0, 0.0, 5.0],
+            [0.0, 0.0, 0.0, 0.0, 4.0], // idle slot (pad all 0)
+            [0.0, 0.0, 1.0, 1.0, 7.0],
+        ],
+        // round 1: partial accept & rollback ([1, 3, 0, 2]), slot 1 flushes
+        [
+            [0.0, 1.0, 1.0, 0.0, 4.0],
+            [2.0, 3.0, 5.0, 1.0, 8.0],
+            [0.0, 0.0, 0.0, 0.0, 4.0],
+            [1.0, 2.0, 3.0, 0.0, 9.0],
+        ],
+        // round 2: wraparound write + flush on slot 0
+        [
+            [0.0, 3.0, 3.0, 1.0, 6.0],
+            [5.0, 2.0, 7.0, 0.0, 10.0],
+            [0.0, 0.0, 0.0, 0.0, 4.0],
+            [1.0, 4.0, 5.0, 1.0, 11.0],
+        ],
+    ];
+    let round_pads: [[ [f32; 4]; 4 ]; 3] = [
+        [
+            [1.0, 1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0, 0.0],
+        ],
+        [
+            [1.0, 1.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0, 1.0],
+        ],
+        [
+            [1.0, 1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0, 1.0],
+        ],
+    ];
+    let xs: Vec<Vec<f32>> = (0..3)
+        .map(|r| {
+            (0..batch * seq * conv_dim)
+                .map(|i| (((i * (7 + r * 2) + 3 + r) % 41) as f32 - 20.0) * 0.03)
+                .collect()
+        })
+        .collect();
+    let alphas: Vec<Vec<f32>> = (0..3)
+        .map(|r| {
+            (0..batch * seq * nv)
+                .map(|i| (((i * (13 + r) + 5) % 31) as f32 - 15.0) * 0.05)
+                .collect()
+        })
+        .collect();
+    let betas: Vec<Vec<f32>> = (0..3)
+        .map(|r| {
+            (0..batch * seq * nv)
+                .map(|i| (((i * (17 + r) + 9) % 23) as f32 - 11.0) * 0.06)
+                .collect()
+        })
+        .collect();
+
+    // Run 4 independent batch=1 Metal reference graphs (ICB=0).
+    let mut ref_ys = vec![vec![0.0f32; batch * seq * nv * n]; 3];
+    let mut ref_convs = vec![0.0f32; batch * conv_slot];
+    let mut ref_rings = vec![0.0f32; batch * ring_slot];
+    let mut ref_scans = vec![0.0f32; batch * scan_slot];
+    {
+        let _icb = rlx_ir::env::scoped("RLX_USE_ICB", "0");
+        for b in 0..batch {
+            let mut c = Session::new(Device::Metal).compile(g_ref.clone());
+            c.set_param("conv_w", &cw_v);
+            c.set_param("ssm_a", &ssm_a_v);
+            c.set_param("dt_bias", &dt_b_v);
+            c.set_param("l2_ones", &ones_v);
+            c.set_param("l2_zeros", &zb_v);
+            c.set_param("conv_ring", &conv_init[b * conv_slot..(b + 1) * conv_slot]);
+            c.set_param("scan_state", &scan_init[b * scan_slot..(b + 1) * scan_slot]);
+            c.set_param("gdn_ring", &ring_init[b * ring_slot..(b + 1) * ring_slot]);
+            for r in 0..3 {
+                let x_b = &xs[r][b * seq * conv_dim..(b + 1) * seq * conv_dim];
+                let a_b = &alphas[r][b * seq * nv..(b + 1) * seq * nv];
+                let bt_b = &betas[r][b * seq * nv..(b + 1) * seq * nv];
+                let p_b = &round_pads[r][b];
+                let ct_b = &round_ctrls[r][b];
+                let outs = c.run(&[
+                    ("x", x_b),
+                    ("alpha", a_b),
+                    ("beta", bt_b),
+                    ("pad_mask", p_b),
+                    ("gdn_ring_ctrl", ct_b),
+                ]);
+                let y_slot = seq * nv * n;
+                ref_ys[r][b * y_slot..(b + 1) * y_slot].copy_from_slice(&outs[0]);
+            }
+            ref_convs[b * conv_slot..(b + 1) * conv_slot]
+                .copy_from_slice(&c.read_gpu_handle("conv_ring").expect("conv_ring"));
+            ref_rings[b * ring_slot..(b + 1) * ring_slot]
+                .copy_from_slice(&c.read_gpu_handle("gdn_ring").expect("gdn_ring"));
+            ref_scans[b * scan_slot..(b + 1) * scan_slot]
+                .copy_from_slice(&c.read_gpu_handle("scan_state").expect("scan_state"));
+        }
+    }
+
+    for (mode_name, icb_mode, use_icb) in [
+        ("direct", "off", Some("0")),
+        ("icb_on", "on", None),
+    ] {
+        let _m = rlx_ir::env::scoped("RLX_METAL_ICB_MODE", icb_mode);
+        let _u = use_icb.map(|v| rlx_ir::env::scoped("RLX_USE_ICB", v));
+        let mut c = Session::new(Device::Metal).compile(g_bat.clone());
+        c.set_param("conv_w", &cw_v);
+        c.set_param("ssm_a", &ssm_a_v);
+        c.set_param("dt_bias", &dt_b_v);
+        c.set_param("l2_ones", &ones_v);
+        c.set_param("l2_zeros", &zb_v);
+        c.set_param("conv_ring", &conv_init);
+        c.set_param("scan_state", &scan_init);
+        c.set_param("gdn_ring", &ring_init);
+        for r in 0..3 {
+            let pads_flat: Vec<f32> = round_pads[r].iter().flat_map(|p| p.iter().copied()).collect();
+            let ctrl_flat: Vec<f32> = round_ctrls[r].iter().flat_map(|ct| ct.iter().copied()).collect();
+            let outs = c.run(&[
+                ("x", &xs[r]),
+                ("alpha", &alphas[r]),
+                ("beta", &betas[r]),
+                ("pad_mask", &pads_flat),
+                ("gdn_ring_ctrl", &ctrl_flat),
+            ]);
+            let y_err = ref_ys[r]
+                .iter()
+                .zip(&outs[0])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                y_err < 1e-4,
+                "wave61b lazy_ring batched y mismatch mode={mode_name} round={r}: max_abs={y_err:.3e}"
+            );
+        }
+        let got_conv = c.read_gpu_handle("conv_ring").expect("conv_ring");
+        let got_ring = c.read_gpu_handle("gdn_ring").expect("gdn_ring");
+        let got_scan = c.read_gpu_handle("scan_state").expect("scan_state");
+        for (label, got, want) in [
+            ("conv_ring", &got_conv, &ref_convs),
+            ("gdn_ring", &got_ring, &ref_rings),
+            ("scan_state", &got_scan, &ref_scans),
+        ] {
+            let err = want
+                .iter()
+                .zip(got.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                err < 1e-4,
+                "wave61b lazy_ring batched {label} mismatch mode={mode_name}: max_abs={err:.3e}"
+            );
+        }
+    }
+}

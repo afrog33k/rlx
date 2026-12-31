@@ -52,7 +52,7 @@ struct Qwen4GdnLazyRingFused3Args {
     uint ring_slots;
     uint has_pad;
     float eps;
-    uint _pad;
+    uint batch;
 };
 
 struct Qwen4GdnGatedRmsNormArgs {
@@ -1023,6 +1023,9 @@ static inline void qwen4_gdn_lazy_ring_fused3_body(
     const uint conv_ring_slots = args.conv_ring_slots;
     const uint ring_slots = args.ring_slots;
     const uint n = Q4M_GDN_MAX_N;
+    const uint batch = max(args.batch, 1u);
+    const uint bi = (batch > 1u) ? tgpig.y : 0u;
+    if (bi >= batch) return;
     if (seq == 0u || seq > max_chunk || heads == 0u || nk == 0u || (heads % nk) != 0u) return;
     if (conv_ring_slots == 0u || ring_slots == 0u) return;
 
@@ -1032,18 +1035,27 @@ static inline void qwen4_gdn_lazy_ring_fused3_body(
     const uint tile = tgpig.x % tiles_per_head;
     if (hi >= heads) return;
 
-    const uint replay_start = uint(arena[args.ctrl_off + 0ul]);
-    const uint replay_count = min(uint(arena[args.ctrl_off + 1ul]), ring_slots);
-    const uint write_start  = uint(arena[args.ctrl_off + 2ul]);
-    const uint flush_flag   = uint(arena[args.ctrl_off + 3ul]);
-    const uint conv_write   = uint(arena[args.ctrl_off + 4ul]);
-
     const float scale = rsqrt(float(n));
     const uint key_dim = nk * n;
     const uint conv_dim = 2u * key_dim + heads * n;
     const uint kh = hi % nk;
     const uint hs_n = heads * n;
     const ulong slot_stride = 2ul * ulong(hs_n) + ulong(heads);
+
+    const ulong ctrl_base = args.ctrl_off + ulong(bi) * 5ul;
+    const ulong conv_ring_base = args.conv_ring_off + ulong(bi) * ulong(conv_ring_slots) * ulong(conv_dim);
+    const ulong x_base = args.x_off + ulong(bi) * ulong(seq) * ulong(conv_dim);
+    const ulong alpha_base = args.alpha_off + ulong(bi) * ulong(seq) * ulong(heads);
+    const ulong beta_base = args.beta_off + ulong(bi) * ulong(seq) * ulong(heads);
+    const ulong pad_base = args.pad_off + ulong(bi) * ulong(seq);
+    const ulong ring_base = args.ring_off + ulong(bi) * ulong(ring_slots) * slot_stride;
+    const ulong dst_base = args.dst_off + ulong(bi) * ulong(seq) * ulong(hs_n);
+
+    const uint replay_start = uint(arena[ctrl_base + 0ul]);
+    const uint replay_count = min(uint(arena[ctrl_base + 1ul]), ring_slots);
+    const uint write_start  = uint(arena[ctrl_base + 2ul]);
+    const uint flush_flag   = uint(arena[ctrl_base + 3ul]);
+    const uint conv_write   = uint(arena[ctrl_base + 4ul]);
 
     uint r_slots[3];
     #pragma unroll
@@ -1069,15 +1081,15 @@ static inline void qwen4_gdn_lazy_ring_fused3_body(
                     const uint p_t = jj + row;
                     float pv;
                     if (p_t < 3u) {
-                        pv = arena[args.conv_ring_off + ulong(r_slots[2u - p_t]) * conv_dim + c];
+                        pv = arena[conv_ring_base + ulong(r_slots[2u - p_t]) * conv_dim + c];
                     } else {
-                        pv = arena[args.x_off + ulong(p_t - 3u) * conv_dim + c];
+                        pv = arena[x_base + ulong(p_t - 3u) * conv_dim + c];
                     }
                     if (jj == 3u) x_cur = pv;
                     conv_val = fma(pv, arena[args.conv_w_off + ulong(c) * 4ul + jj], conv_val);
                 }
                 if (hi < nk && tile == 0u) {
-                    arena[args.conv_ring_off + ulong(w_slot) * conv_dim + c] = x_cur;
+                    arena[conv_ring_base + ulong(w_slot) * conv_dim + c] = x_cur;
                 }
                 const float nx = clamp(-conv_val, -88.0f, 88.0f);
                 val[m] = conv_val / (1.0f + exp(nx));
@@ -1106,15 +1118,15 @@ static inline void qwen4_gdn_lazy_ring_fused3_body(
                     const uint p_t = jj + row;
                     float pv;
                     if (p_t < 3u) {
-                        pv = arena[args.conv_ring_off + ulong(r_slots[2u - p_t]) * conv_dim + c];
+                        pv = arena[conv_ring_base + ulong(r_slots[2u - p_t]) * conv_dim + c];
                     } else {
-                        pv = arena[args.x_off + ulong(p_t - 3u) * conv_dim + c];
+                        pv = arena[x_base + ulong(p_t - 3u) * conv_dim + c];
                     }
                     if (jj == 3u) x_cur = pv;
                     conv_val = fma(pv, arena[args.conv_w_off + ulong(c) * 4ul + jj], conv_val);
                 }
                 if (hi < nk && tile == 0u) {
-                    arena[args.conv_ring_off + ulong(w_slot) * conv_dim + c] = x_cur;
+                    arena[conv_ring_base + ulong(w_slot) * conv_dim + c] = x_cur;
                 }
                 const float nx = clamp(-conv_val, -88.0f, 88.0f);
                 val[m] = conv_val / (1.0f + exp(nx));
@@ -1141,15 +1153,15 @@ static inline void qwen4_gdn_lazy_ring_fused3_body(
                     const uint p_t = jj + row;
                     float pv;
                     if (p_t < 3u) {
-                        pv = arena[args.conv_ring_off + ulong(r_slots[2u - p_t]) * conv_dim + c];
+                        pv = arena[conv_ring_base + ulong(r_slots[2u - p_t]) * conv_dim + c];
                     } else {
-                        pv = arena[args.x_off + ulong(p_t - 3u) * conv_dim + c];
+                        pv = arena[x_base + ulong(p_t - 3u) * conv_dim + c];
                     }
                     if (jj == 3u) x_cur = pv;
                     conv_val = fma(pv, arena[args.conv_w_off + ulong(c) * 4ul + jj], conv_val);
                 }
                 if (tile == 0u) {
-                    arena[args.conv_ring_off + ulong(w_slot) * conv_dim + c] = x_cur;
+                    arena[conv_ring_base + ulong(w_slot) * conv_dim + c] = x_cur;
                 }
                 const float nx = clamp(-conv_val, -88.0f, 88.0f);
                 v_sh[row * Q4M_GDN_MAX_N + idx] = conv_val / (1.0f + exp(nx));
@@ -1158,15 +1170,15 @@ static inline void qwen4_gdn_lazy_ring_fused3_body(
     } else if (sgid == 3u && uint(lane) < seq) {
         const uint ti = uint(lane);
         const uint gb_idx = ti * heads + hi;
-        const float a = arena[args.alpha_off + gb_idx] + arena[args.dt_bias_off + hi];
+        const float a = arena[alpha_base + gb_idx] + arena[args.dt_bias_off + hi];
         const float sp = (a > 20.0f) ? a : log(1.0f + exp(a));
         float g_val = arena[args.ssm_a_off + hi] * sp;
-        const float bv = arena[args.beta_off + gb_idx];
+        const float bv = arena[beta_base + gb_idx];
         const float nx = clamp(-bv, -88.0f, 88.0f);
         float b_val = 1.0f / (1.0f + exp(nx));
         float keep = 1.0f;
         if (args.has_pad != 0u) {
-            keep = arena[args.pad_off + ti];
+            keep = arena[pad_base + ti];
             g_val *= keep;
             b_val *= keep;
         }
@@ -1177,9 +1189,9 @@ static inline void qwen4_gdn_lazy_ring_fused3_body(
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const ulong state_base = args.state_off + ulong(hi) * n * n;
+    const ulong state_base = args.state_off + ulong(bi) * ulong(heads) * n * n + ulong(hi) * n * n;
     device float* state_rw = arena + state_base;
-    device float* out_dst = arena + args.dst_off;
+    device float* out_dst = arena + dst_base;
 
     if (tiles_per_head == 4u) {
         const uint r_g = uint(lane) >> 2u;
@@ -1202,7 +1214,7 @@ static inline void qwen4_gdn_lazy_ring_fused3_body(
 
         for (uint p = 0u; p < replay_count; ++p) {
             uint slot = (replay_start + p) % ring_slots;
-            const ulong slot_base = args.ring_off + ulong(slot) * slot_stride;
+            const ulong slot_base = ring_base + ulong(slot) * slot_stride;
             const ulong k_slot = slot_base + ulong(hi) * n;
             const ulong d_slot = slot_base + ulong(hs_n) + ulong(hi) * n;
             const ulong g_slot = slot_base + 2ul * ulong(hs_n) + ulong(hi);
@@ -1256,7 +1268,7 @@ static inline void qwen4_gdn_lazy_ring_fused3_body(
             threadgroup const float* k_ptr = k_sh + ti * Q4M_GDN_MAX_N;
             threadgroup const float* q_ptr = q_sh + ti * Q4M_GDN_MAX_N;
             uint w_slot = (write_start + ti) % ring_slots;
-            const ulong w_base = args.ring_off + ulong(w_slot) * slot_stride;
+            const ulong w_base = ring_base + ulong(w_slot) * slot_stride;
             const ulong wk_slot = w_base + ulong(hi) * n;
             const ulong wd_slot = w_base + ulong(hs_n) + ulong(hi) * n;
             const ulong wg_slot = w_base + 2ul * ulong(hs_n) + ulong(hi);
@@ -1334,7 +1346,7 @@ static inline void qwen4_gdn_lazy_ring_fused3_body(
 
         for (uint p = 0u; p < replay_count; ++p) {
             uint slot = (replay_start + p) % ring_slots;
-            const ulong slot_base = args.ring_off + ulong(slot) * slot_stride;
+            const ulong slot_base = ring_base + ulong(slot) * slot_stride;
             const ulong k_slot = slot_base + ulong(hi) * n;
             const ulong d_slot = slot_base + ulong(hs_n) + ulong(hi) * n;
             const ulong g_slot = slot_base + 2ul * ulong(hs_n) + ulong(hi);
@@ -1387,7 +1399,7 @@ static inline void qwen4_gdn_lazy_ring_fused3_body(
             threadgroup const float* k_ptr = k_sh + ti * Q4M_GDN_MAX_N;
             threadgroup const float* q_ptr = q_sh + ti * Q4M_GDN_MAX_N;
             uint w_slot = (write_start + ti) % ring_slots;
-            const ulong w_base = args.ring_off + ulong(w_slot) * slot_stride;
+            const ulong w_base = ring_base + ulong(w_slot) * slot_stride;
             const ulong wk_slot = w_base + ulong(hi) * n;
             const ulong wd_slot = w_base + ulong(hs_n) + ulong(hi) * n;
             const ulong wg_slot = w_base + 2ul * ulong(hs_n) + ulong(hi);

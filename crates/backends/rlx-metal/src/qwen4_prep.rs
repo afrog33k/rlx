@@ -103,7 +103,7 @@ pub struct Qwen4GdnLazyRingFused3Args {
     pub ring_slots: u32,
     pub has_pad: u32,
     pub eps: f32,
-    pub _pad: u32,
+    pub batch: u32,
 }
 
 /// Packed argument buffer matching `struct Qwen4GdnGatedRmsNormArgs` in `qwen4_kernels.msl`.
@@ -409,6 +409,7 @@ pub struct GdnLazyFused3Spec {
 /// Metadata decoded from `OP_METAL_GDN_LAZY_RING_FUSED3` attributes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GdnLazyRingFused3Spec {
+    pub batch: usize,
     pub seq: usize,
     pub nk: usize,
     pub nv: usize,
@@ -420,7 +421,7 @@ pub struct GdnLazyRingFused3Spec {
 
 impl GdnLazyRingFused3Spec {
     pub fn to_attrs(self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(28);
+        let mut out = Vec::with_capacity(32);
         out.extend_from_slice(&(self.seq as u32).to_le_bytes());
         out.extend_from_slice(&(self.nk as u32).to_le_bytes());
         out.extend_from_slice(&(self.nv as u32).to_le_bytes());
@@ -428,16 +429,23 @@ impl GdnLazyRingFused3Spec {
         out.extend_from_slice(&(self.ring_slots as u32).to_le_bytes());
         out.extend_from_slice(&u32::from(self.has_pad).to_le_bytes());
         out.extend_from_slice(&self.eps.to_le_bytes());
+        out.extend_from_slice(&(self.batch.max(1) as u32).to_le_bytes());
         out
     }
 
     pub fn from_attrs(attrs: &[u8]) -> Option<Self> {
-        if attrs.len() != 28 {
+        if attrs.len() != 28 && attrs.len() != 32 {
             return None;
         }
         let u = |off: usize| u32::from_le_bytes(attrs[off..off + 4].try_into().unwrap());
         let f = |off: usize| f32::from_le_bytes(attrs[off..off + 4].try_into().unwrap());
+        let batch = if attrs.len() == 32 {
+            u(28) as usize
+        } else {
+            1
+        };
         Some(Self {
+            batch: batch.max(1),
             seq: u(0) as usize,
             nk: u(4) as usize,
             nv: u(8) as usize,
@@ -1333,7 +1341,7 @@ pub fn pure_ir_match_gdn_lazy_ring_fused3(graph: &Graph) -> Vec<GdnLazyRingFused
         let Some(q_dims) = static_dims(graph.shape(node.inputs[0])) else {
             continue;
         };
-        if q_dims.len() != 4 || q_dims[0] != 1 || q_dims[3] != QWEN4_GDN_STATE_SIZE {
+        if q_dims.len() != 4 || q_dims[0] == 0 || q_dims[3] != QWEN4_GDN_STATE_SIZE {
             continue;
         }
         if !matches!(graph.shape(node.inputs[0]).dtype(), DType::F32)
@@ -1341,12 +1349,13 @@ pub fn pure_ir_match_gdn_lazy_ring_fused3(graph: &Graph) -> Vec<GdnLazyRingFused
         {
             continue;
         }
+        let batch = q_dims[0];
         let seq = q_dims[1];
         let nv = q_dims[2];
         if !(1..=QWEN4_GDN_FUSED3_MAX_SEQ).contains(&seq) || nv == 0 {
             continue;
         }
-        if static_dims(&node.shape).as_deref() != Some(&[1, seq, nv, QWEN4_GDN_STATE_SIZE]) {
+        if static_dims(&node.shape).as_deref() != Some(&[batch, seq, nv, QWEN4_GDN_STATE_SIZE]) {
             continue;
         }
         let (q_in, k_in, v_in, g_in, beta_in, scan_state, gdn_ring, ctrl) = (
@@ -1440,6 +1449,7 @@ pub fn pure_ir_match_gdn_lazy_ring_fused3(graph: &Graph) -> Vec<GdnLazyRingFused
             gdn_ring,
             pad_mask,
             spec: GdnLazyRingFused3Spec {
+                batch,
                 seq,
                 nk,
                 nv,
