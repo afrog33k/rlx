@@ -71,4 +71,5 @@ fn main() {
     )
     .expect("write $OUT_DIR/double_single.cu");
     println!("cargo:rerun-if-changed=kernels/double_single.cu");
+    println!("cargo:rerun-if-changed=kernels/rocm_p2p_allreduce.cu");
 }

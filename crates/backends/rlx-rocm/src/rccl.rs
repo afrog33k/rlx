@@ -102,10 +102,11 @@ fn check(r: &Rccl, code: c_int, what: &str) -> Result<(), String> {
     Err(format!("rccl {what}: {msg} ({code})"))
 }
 
-/// A registered RCCL communicator.
+/// A registered RCCL (or 2-rank P2P-BAR) communicator.
 pub struct RcclComm {
     comm: Comm,
     world: usize,
+    p2p: Option<Arc<crate::p2p_ar::P2pRankEndpoint>>,
 }
 
 unsafe impl Send for RcclComm {}
@@ -113,7 +114,9 @@ unsafe impl Sync for RcclComm {}
 
 impl Drop for RcclComm {
     fn drop(&mut self) {
-        if let Ok(r) = rccl() {
+        if !self.comm.is_null()
+            && let Ok(r) = rccl()
+        {
             unsafe {
                 let _ = (r.comm_destroy)(self.comm);
             }
@@ -126,10 +129,90 @@ fn comms() -> &'static RwLock<HashMap<u64, Arc<RcclComm>>> {
     C.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+/// Register an already-constructed 2-rank P2P endpoint under `group_id`.
+pub fn register_p2p(group_id: u64, endpoint: Arc<crate::p2p_ar::P2pRankEndpoint>) -> Arc<RcclComm> {
+    let c = Arc::new(RcclComm {
+        comm: std::ptr::null_mut(),
+        world: 2,
+        p2p: Some(endpoint),
+    });
+    comms().write().unwrap().insert(group_id, c.clone());
+    c
+}
+
 /// Build and register this rank's communicator for `group_id`. `share` hands
 /// rank 0's 128-byte id around: rank 0 calls it with `Some(its id)`, the
 /// others with `None`, and every rank gets rank 0's id back.
+///
+/// When `world == 2` and `RLX_ROCM_P2P_AR` selects a supported 2-rank IPC mode (`exact|wht6`),
+/// attempts 2-rank P2P-BAR IPC initialization first and safely falls back to RCCL if P2P/IPC
+/// setup is unavailable. Unsupported modes (`fused`, `exact_sdma`, `wht6_sdma`) return an error
+/// rather than silently substituting Wave 2A polling.
 pub fn init_with_bootstrap(
+    group_id: u64,
+    rank: usize,
+    world: usize,
+    share: impl FnOnce(Option<[u8; 128]>) -> Result<[u8; 128], String>,
+) -> Result<Arc<RcclComm>, String> {
+    let ctx = crate::device::rocm_context().ok_or("no ROCm device")?;
+    let p2p_mode = crate::p2p_ar::P2pArMode::from_env();
+    if world == 2 && p2p_mode != crate::p2p_ar::P2pArMode::Off {
+        if !p2p_mode.is_ipc_all_reduce_supported() {
+            return Err(format!(
+                "rlx-rocm: RLX_ROCM_P2P_AR={} is not supported by IPC collective bootstrap (use exact or wht6, or P2pAllReduce2Rank in-process)",
+                p2p_mode.as_str()
+            ));
+        }
+        if rank == 0 {
+            let mut slot_share = Some(share);
+            let p2p_res = crate::p2p_ar::P2pRankEndpoint::init_from_one_way_bootstrap(
+                ctx.runtime.clone(),
+                ctx.ordinal,
+                rank,
+                world,
+                crate::p2p_ar::DEFAULT_SLOT_BYTES,
+                |mine| {
+                    let s = slot_share.take().unwrap();
+                    s(mine)
+                },
+            );
+            match p2p_res {
+                Ok(ep) => {
+                    return Ok(register_p2p(group_id, Arc::new(ep)));
+                }
+                Err(e) => {
+                    // If `share` was already consumed, propagate the transport error;
+                    // otherwise fall back to standard RCCL below.
+                    if slot_share.is_none() {
+                        return Err(e);
+                    }
+                    if rlx_ir::env::flag("RLX_VERBOSE") {
+                        eprintln!("rlx-rocm: P2P AR init skipped ({e}); falling back to RCCL");
+                    }
+                    let share = slot_share.take().unwrap();
+                    return init_rccl_only(group_id, rank, world, share);
+                }
+            }
+        } else {
+            let bytes = share(None)?;
+            if crate::p2p_ar::is_p2p_bootstrap_payload(&bytes) {
+                let ep = crate::p2p_ar::P2pRankEndpoint::init_from_one_way_bootstrap(
+                    ctx.runtime.clone(),
+                    ctx.ordinal,
+                    rank,
+                    world,
+                    crate::p2p_ar::DEFAULT_SLOT_BYTES,
+                    |_| Ok(bytes),
+                )?;
+                return Ok(register_p2p(group_id, Arc::new(ep)));
+            }
+            return init_rccl_from_bytes(group_id, rank, world, bytes);
+        }
+    }
+    init_rccl_only(group_id, rank, world, share)
+}
+
+fn init_rccl_only(
     group_id: u64,
     rank: usize,
     world: usize,
@@ -145,6 +228,16 @@ pub fn init_with_bootstrap(
         None
     };
     let bytes = share(mine)?;
+    init_rccl_from_bytes(group_id, rank, world, bytes)
+}
+
+fn init_rccl_from_bytes(
+    group_id: u64,
+    rank: usize,
+    world: usize,
+    bytes: [u8; 128],
+) -> Result<Arc<RcclComm>, String> {
+    let r = rccl()?;
     let id = UniqueId {
         internal: bytes.map(|b| b as c_char),
     };
@@ -154,7 +247,11 @@ pub fn init_with_bootstrap(
         unsafe { (r.comm_init_rank)(&mut comm, world as c_int, id, rank as c_int) },
         "ncclCommInitRank",
     )?;
-    let c = Arc::new(RcclComm { comm, world });
+    let c = Arc::new(RcclComm {
+        comm,
+        world,
+        p2p: None,
+    });
     comms().write().unwrap().insert(group_id, c.clone());
     Ok(c)
 }
@@ -222,12 +319,72 @@ pub fn try_collective_typed(
     let Some(comm) = lookup(attrs) else {
         return false;
     };
+    let stream = ctx.default_stream;
+    let p2p_mode = crate::p2p_ar::P2pArMode::from_env();
+    if let Some(ref p2p) = comm.p2p {
+        let op_code = attrs.get(8).copied().unwrap_or(0);
+        let n = in_len.min(out_len);
+        let is_ar = matches!(
+            name,
+            "collective.all_reduce" | "collective.reduce_from_parallel"
+        );
+        let payload_bytes = match (dtype, p2p_mode) {
+            (rlx_ir::DType::F32, crate::p2p_ar::P2pArMode::Wht6) => {
+                Some(crate::p2p_ar::wht6_slot_bytes(n))
+            }
+            (rlx_ir::DType::F32, crate::p2p_ar::P2pArMode::Exact) => Some(n.saturating_mul(4)),
+            (rlx_ir::DType::BF16, crate::p2p_ar::P2pArMode::Exact) => Some(n.saturating_mul(2)),
+            _ => None,
+        };
+        let p2p_eligible = comm.world == 2
+            && is_ar
+            && op_code == 0
+            && payload_bytes.is_some_and(|b| b <= p2p.slot_bytes());
+        if p2p_eligible {
+            let in_ptr = base + (in_off * 4) as u64;
+            let out_ptr = base + (out_off * 4) as u64;
+            let p2p_res = match (dtype, p2p_mode) {
+                (rlx_ir::DType::F32, crate::p2p_ar::P2pArMode::Wht6) => {
+                    p2p.all_reduce_wht6_f32(stream, in_ptr, out_ptr, n)
+                }
+                (rlx_ir::DType::F32, crate::p2p_ar::P2pArMode::Exact) => {
+                    p2p.all_reduce_f32(stream, in_ptr, out_ptr, n)
+                }
+                (rlx_ir::DType::BF16, crate::p2p_ar::P2pArMode::Exact) => {
+                    p2p.all_reduce_bf16(stream, in_ptr, out_ptr, n)
+                }
+                _ => unreachable!("p2p_eligible checked above"),
+            };
+            match p2p_res {
+                Ok(()) => {
+                    CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return true;
+                }
+                Err(e) => {
+                    if comm.comm.is_null() {
+                        panic!("rlx-rocm: P2P AllReduce failed: {e}");
+                    }
+                    if rlx_ir::env::flag("RLX_VERBOSE") {
+                        eprintln!("rlx-rocm: P2P AR fallback to RCCL ({e})");
+                    }
+                }
+            }
+        } else if comm.comm.is_null() {
+            panic!(
+                "rlx-rocm: P2P-only communicator cannot execute {name} (dtype={dtype:?}, mode={}, op={op_code}, n={n}, slot_bytes={}); unset RLX_ROCM_P2P_AR to use RCCL",
+                p2p_mode.as_str(),
+                p2p.slot_bytes()
+            );
+        }
+    }
+    if comm.comm.is_null() {
+        return false;
+    }
     let Ok(r) = rccl() else {
         return false;
     };
     let dt = nccl_dtype(dtype);
     let at = |off: usize| (base + (off * 4) as u64) as *mut c_void;
-    let stream = ctx.default_stream;
     let res = match name {
         "collective.all_reduce" | "collective.reduce_from_parallel" => {
             let op = match attrs.get(8).copied().unwrap_or(0) {
@@ -239,9 +396,7 @@ pub fn try_collective_typed(
             let n = in_len.min(out_len);
             check(
                 r,
-                unsafe {
-                    (r.all_reduce)(at(in_off), at(out_off), n, dt, op, comm.comm, stream)
-                },
+                unsafe { (r.all_reduce)(at(in_off), at(out_off), n, dt, op, comm.comm, stream) },
                 "ncclAllReduce",
             )
         }
@@ -257,13 +412,10 @@ pub fn try_collective_typed(
             let staged = crate::hip::HipBuffer::<u8>::alloc_zeros(&ctx.runtime, bytes.max(1))
                 .unwrap_or_else(|e| panic!("rlx-rocm: RCCL all_gather staging: {e:?}"));
             unsafe {
-                let _ = (ctx.runtime.hip_memcpy_dtod)(
-                    staged.ptr,
-                    base + (in_off * 4) as u64,
-                    bytes,
-                );
+                let _ =
+                    (ctx.runtime.hip_memcpy_dtod)(staged.ptr, base + (in_off * 4) as u64, bytes);
             }
-            let res = check(
+            check(
                 r,
                 unsafe {
                     (r.all_gather)(
@@ -276,8 +428,7 @@ pub fn try_collective_typed(
                     )
                 },
                 "ncclAllGather",
-            );
-            res
+            )
         }
         _ => return false,
     };

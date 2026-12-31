@@ -142,8 +142,7 @@ type FnHipGraphInstantiate = unsafe extern "C" fn(
 type FnHipGraphLaunch = unsafe extern "C" fn(HipGraphExec, HipStream) -> HipError;
 type FnHipGraphDestroy = unsafe extern "C" fn(HipGraph) -> HipError;
 type FnHipGraphExecDestroy = unsafe extern "C" fn(HipGraphExec) -> HipError;
-type FnHipGraphGetNodes =
-    unsafe extern "C" fn(HipGraph, *mut *mut c_void, *mut usize) -> HipError;
+type FnHipGraphGetNodes = unsafe extern "C" fn(HipGraph, *mut *mut c_void, *mut usize) -> HipError;
 type FnHipStreamIsCapturing = unsafe extern "C" fn(HipStream, *mut c_int) -> HipError;
 
 #[repr(C)]
@@ -153,11 +152,8 @@ pub struct HipGraphInstantiateParams {
     pub result: i32,
     pub upload_stream: HipStream,
 }
-type FnHipGraphInstantiateWithParams = unsafe extern "C" fn(
-    *mut HipGraphExec,
-    HipGraph,
-    *mut HipGraphInstantiateParams,
-) -> HipError;
+type FnHipGraphInstantiateWithParams =
+    unsafe extern "C" fn(*mut HipGraphExec, HipGraph, *mut HipGraphInstantiateParams) -> HipError;
 type FnHipGraphUpload = unsafe extern "C" fn(HipGraphExec, HipStream) -> HipError;
 type FnHipStreamQuery = unsafe extern "C" fn(HipStream) -> HipError;
 
@@ -195,13 +191,8 @@ pub struct HipMemAccessDesc {
     pub flags: u32,
 }
 
-type FnHipMemAddressReserve = unsafe extern "C" fn(
-    *mut HipDeviceptr,
-    c_size_t,
-    c_size_t,
-    *mut c_void,
-    u64,
-) -> HipError;
+type FnHipMemAddressReserve =
+    unsafe extern "C" fn(*mut HipDeviceptr, c_size_t, c_size_t, *mut c_void, u64) -> HipError;
 type FnHipMemAddressFree = unsafe extern "C" fn(HipDeviceptr, c_size_t) -> HipError;
 type FnHipMemCreate = unsafe extern "C" fn(
     *mut HipMemGenericAllocationHandle,
@@ -226,6 +217,35 @@ type FnHipGetDevice = unsafe extern "C" fn(*mut c_int) -> HipError;
 type FnHipGetDevicePropertiesR0600 = unsafe extern "C" fn(*mut c_void, c_int) -> HipError;
 type FnHipDeviceGetPCIBusId = unsafe extern "C" fn(*mut c_char, c_int, c_int) -> HipError;
 type FnHipMemGetInfo = unsafe extern "C" fn(*mut c_size_t, *mut c_size_t) -> HipError;
+
+// P2P / fine-grained memory / IPC / stream-flag extensions (`p2p_ar`).
+pub const HIP_DEVICE_MALLOC_DEFAULT: c_uint = 0x0;
+pub const HIP_DEVICE_MALLOC_FINEGRAINED: c_uint = 0x1;
+pub const HIP_DEVICE_MALLOC_UNCACHED: c_uint = 0x3;
+pub const HIP_IPC_MEM_LAZY_ENABLE_PEER_ACCESS: c_uint = 0x01;
+pub const HIP_ERROR_PEER_ACCESS_ALREADY_ENABLED: c_int = 704;
+pub const HIP_STREAM_NON_BLOCKING: c_uint = 0x01;
+pub const HIP_EVENT_DEFAULT: c_uint = 0x00;
+pub const HIP_EVENT_DISABLE_TIMING: c_uint = 0x02;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HipIpcMemHandle {
+    pub reserved: [u8; 64],
+}
+
+type FnHipExtMallocWithFlags =
+    unsafe extern "C" fn(*mut HipDeviceptr, c_size_t, c_uint) -> HipError;
+type FnHipDeviceCanAccessPeer = unsafe extern "C" fn(*mut c_int, c_int, c_int) -> HipError;
+type FnHipDeviceEnablePeerAccess = unsafe extern "C" fn(c_int, c_uint) -> HipError;
+type FnHipIpcGetMemHandle = unsafe extern "C" fn(*mut HipIpcMemHandle, HipDeviceptr) -> HipError;
+type FnHipIpcOpenMemHandle =
+    unsafe extern "C" fn(*mut HipDeviceptr, HipIpcMemHandle, c_uint) -> HipError;
+type FnHipIpcCloseMemHandle = unsafe extern "C" fn(HipDeviceptr) -> HipError;
+type FnHipStreamCreateWithFlags = unsafe extern "C" fn(*mut HipStream, c_uint) -> HipError;
+type FnHipEventElapsedTime = unsafe extern "C" fn(*mut f32, HipEvent, HipEvent) -> HipError;
+type FnHipMemcpyPeerAsync =
+    unsafe extern "C" fn(HipDeviceptr, c_int, HipDeviceptr, c_int, c_size_t, HipStream) -> HipError;
 
 type FnHiprtcCreate = unsafe extern "C" fn(
     *mut HiprtcProgram,
@@ -305,6 +325,15 @@ pub struct HipRuntime {
     pub hip_get_device_properties_r0600: Option<FnHipGetDevicePropertiesR0600>,
     pub hip_device_get_pci_bus_id: Option<FnHipDeviceGetPCIBusId>,
     pub hip_mem_get_info: Option<FnHipMemGetInfo>,
+    pub hip_ext_malloc_with_flags: Option<FnHipExtMallocWithFlags>,
+    pub hip_device_can_access_peer: Option<FnHipDeviceCanAccessPeer>,
+    pub hip_device_enable_peer_access: Option<FnHipDeviceEnablePeerAccess>,
+    pub hip_ipc_get_mem_handle: Option<FnHipIpcGetMemHandle>,
+    pub hip_ipc_open_mem_handle: Option<FnHipIpcOpenMemHandle>,
+    pub hip_ipc_close_mem_handle: Option<FnHipIpcCloseMemHandle>,
+    pub hip_stream_create_with_flags: Option<FnHipStreamCreateWithFlags>,
+    pub hip_event_elapsed_time: Option<FnHipEventElapsedTime>,
+    pub hip_memcpy_peer_async: Option<FnHipMemcpyPeerAsync>,
 
     // hipRTC
     pub hiprtc_create: FnHiprtcCreate,
@@ -425,6 +454,43 @@ impl HipRuntime {
                     FnHipDeviceGetPCIBusId
                 ),
                 hip_mem_get_info: sym_opt!(hip, b"hipMemGetInfo", FnHipMemGetInfo),
+                hip_ext_malloc_with_flags: sym_opt!(
+                    hip,
+                    b"hipExtMallocWithFlags",
+                    FnHipExtMallocWithFlags
+                ),
+                hip_device_can_access_peer: sym_opt!(
+                    hip,
+                    b"hipDeviceCanAccessPeer",
+                    FnHipDeviceCanAccessPeer
+                ),
+                hip_device_enable_peer_access: sym_opt!(
+                    hip,
+                    b"hipDeviceEnablePeerAccess",
+                    FnHipDeviceEnablePeerAccess
+                ),
+                hip_ipc_get_mem_handle: sym_opt!(hip, b"hipIpcGetMemHandle", FnHipIpcGetMemHandle),
+                hip_ipc_open_mem_handle: sym_opt!(
+                    hip,
+                    b"hipIpcOpenMemHandle",
+                    FnHipIpcOpenMemHandle
+                ),
+                hip_ipc_close_mem_handle: sym_opt!(
+                    hip,
+                    b"hipIpcCloseMemHandle",
+                    FnHipIpcCloseMemHandle
+                ),
+                hip_stream_create_with_flags: sym_opt!(
+                    hip,
+                    b"hipStreamCreateWithFlags",
+                    FnHipStreamCreateWithFlags
+                ),
+                hip_event_elapsed_time: sym_opt!(
+                    hip,
+                    b"hipEventElapsedTime",
+                    FnHipEventElapsedTime
+                ),
+                hip_memcpy_peer_async: sym_opt!(hip, b"hipMemcpyPeerAsync", FnHipMemcpyPeerAsync),
 
                 hiprtc_create: sym!(hiprtc, b"hiprtcCreateProgram", FnHiprtcCreate),
                 hiprtc_compile: sym!(hiprtc, b"hiprtcCompileProgram", FnHiprtcCompile),
@@ -500,6 +566,147 @@ impl HipRuntime {
         let mut total: c_size_t = 0;
         let rc = unsafe { f(&mut free, &mut total) };
         rc.ok().ok().map(|()| (free, total))
+    }
+
+    /// Select active HIP device for the calling thread.
+    pub fn set_device(&self, ordinal: i32) -> Result<(), HipError> {
+        let f = self.hip_set_device.ok_or(HipError(999))?;
+        unsafe { f(ordinal).ok() }
+    }
+
+    /// Query whether `dev` can directly access `peer` memory over P2P BAR.
+    pub fn can_access_peer(&self, dev: i32, peer: i32) -> Result<bool, HipError> {
+        let f = self.hip_device_can_access_peer.ok_or(HipError(999))?;
+        let mut can: c_int = 0;
+        unsafe { f(&mut can, dev, peer).ok()? };
+        Ok(can != 0)
+    }
+
+    /// Enable direct P2P access from the current device to `peer` (idempotent).
+    pub fn enable_peer_access(&self, peer: i32) -> Result<(), HipError> {
+        let f = self.hip_device_enable_peer_access.ok_or(HipError(999))?;
+        let rc = unsafe { f(peer, 0) };
+        if rc.0 == 0 || rc.0 == HIP_ERROR_PEER_ACCESS_ALREADY_ENABLED {
+            Ok(())
+        } else {
+            Err(rc)
+        }
+    }
+
+    /// Allocate device memory with HIP flags (`HIP_DEVICE_MALLOC_FINEGRAINED`, etc.).
+    pub fn ext_malloc_with_flags(
+        &self,
+        bytes: usize,
+        flags: u32,
+    ) -> Result<HipDeviceptr, HipError> {
+        let f = self.hip_ext_malloc_with_flags.ok_or(HipError(999))?;
+        let mut ptr: HipDeviceptr = 0;
+        unsafe { f(&mut ptr, bytes.max(1), flags).ok()? };
+        Ok(ptr)
+    }
+
+    /// Export a 64-byte IPC memory handle for `ptr`.
+    pub fn ipc_get_mem_handle(&self, ptr: HipDeviceptr) -> Result<HipIpcMemHandle, HipError> {
+        let f = self.hip_ipc_get_mem_handle.ok_or(HipError(999))?;
+        let mut handle = HipIpcMemHandle {
+            reserved: [0u8; 64],
+        };
+        unsafe { f(&mut handle, ptr).ok()? };
+        Ok(handle)
+    }
+
+    /// Map a peer IPC memory handle into the current device's address space.
+    pub fn ipc_open_mem_handle(&self, handle: HipIpcMemHandle) -> Result<HipDeviceptr, HipError> {
+        let f = self.hip_ipc_open_mem_handle.ok_or(HipError(999))?;
+        let mut ptr: HipDeviceptr = 0;
+        unsafe { f(&mut ptr, handle, HIP_IPC_MEM_LAZY_ENABLE_PEER_ACCESS).ok()? };
+        Ok(ptr)
+    }
+
+    /// Unmap an IPC-imported device pointer.
+    pub fn ipc_close_mem_handle(&self, ptr: HipDeviceptr) -> Result<(), HipError> {
+        let f = self.hip_ipc_close_mem_handle.ok_or(HipError(999))?;
+        unsafe { f(ptr).ok() }
+    }
+
+    /// Create a stream with flags (e.g. `HIP_STREAM_NON_BLOCKING`), falling back to `hipStreamCreate`.
+    pub fn stream_create_with_flags(&self, flags: u32) -> Result<HipStream, HipError> {
+        let mut s: HipStream = ptr::null_mut();
+        if let Some(f) = self.hip_stream_create_with_flags {
+            unsafe { f(&mut s, flags).ok()? };
+        } else {
+            unsafe { (self.hip_stream_create)(&mut s).ok()? };
+        }
+        Ok(s)
+    }
+
+    /// Destroy a HIP stream.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn stream_destroy(&self, stream: HipStream) -> Result<(), HipError> {
+        unsafe { (self.hip_stream_destroy)(stream).ok() }
+    }
+
+    /// Block the host thread until all work on `stream` has completed.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn stream_sync(&self, stream: HipStream) -> Result<(), HipError> {
+        unsafe { (self.hip_stream_sync)(stream).ok() }
+    }
+
+    /// Create an event with flags (e.g. `HIP_EVENT_DISABLE_TIMING`).
+    pub fn event_create_with_flags(&self, flags: u32) -> Result<HipEvent, HipError> {
+        let mut ev: HipEvent = ptr::null_mut();
+        unsafe { (self.hip_event_create)(&mut ev, flags).ok()? };
+        Ok(ev)
+    }
+
+    /// Destroy a HIP event.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn event_destroy(&self, event: HipEvent) -> Result<(), HipError> {
+        unsafe { (self.hip_event_destroy)(event).ok() }
+    }
+
+    /// Record `event` on `stream`.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn event_record(&self, event: HipEvent, stream: HipStream) -> Result<(), HipError> {
+        unsafe { (self.hip_event_record)(event, stream).ok() }
+    }
+
+    /// Make `stream` wait on `event` on the device without stalling the host.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn stream_wait_event(
+        &self,
+        stream: HipStream,
+        event: HipEvent,
+        flags: u32,
+    ) -> Result<(), HipError> {
+        unsafe { (self.hip_stream_wait_event)(stream, event, flags).ok() }
+    }
+
+    /// Asynchronously copy `bytes` from `src` on `src_device` to `dst` on `dst_device` over SDMA.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn memcpy_peer_async(
+        &self,
+        dst: HipDeviceptr,
+        dst_device: i32,
+        src: HipDeviceptr,
+        src_device: i32,
+        bytes: usize,
+        stream: HipStream,
+    ) -> Result<(), HipError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let f = self.hip_memcpy_peer_async.ok_or(HipError(999))?;
+        unsafe { f(dst, dst_device, src, src_device, bytes, stream).ok() }
+    }
+
+    /// Elapsed milliseconds between two recorded HIP events.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn event_elapsed_ms(&self, start: HipEvent, stop: HipEvent) -> Result<f32, HipError> {
+        let f = self.hip_event_elapsed_time.ok_or(HipError(999))?;
+        let mut ms: f32 = 0.0;
+        unsafe { f(&mut ms, start, stop).ok()? };
+        Ok(ms)
     }
 
     /// Compile a kernel source string to a `.hsaco` binary blob.
