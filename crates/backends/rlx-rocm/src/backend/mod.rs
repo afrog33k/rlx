@@ -1490,7 +1490,23 @@ impl RocmExecutable {
             };
             return read.is_ok().then_some(host);
         }
-        self.gpu_handles.get(name).cloned()
+        if let Some(v) = self.gpu_handles.get(name) {
+            return Some(v.clone());
+        }
+        // In-place mutable params (e.g. GDN scan state) live in `param_offsets`.
+        if let Some(&id) = self.param_offsets.get(name)
+            && self.arena.has(id)
+            && self.graph.node(id).shape.dtype() == rlx_ir::DType::F32
+        {
+            let mut host = vec![0f32; self.graph.node(id).shape.num_elements()?];
+            let src = self.arena.buffer.ptr + self.arena.offset(id) as u64;
+            let bytes = std::mem::size_of_val(host.as_slice());
+            let read = unsafe {
+                (self.ctx.runtime.hip_memcpy_dtoh)(host.as_mut_ptr() as *mut _, src, bytes).ok()
+            };
+            return read.is_ok().then_some(host);
+        }
+        None
     }
 
     /// Clone into an independent executable (recompiles from the stored graph).
