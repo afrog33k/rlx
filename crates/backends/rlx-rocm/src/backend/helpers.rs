@@ -392,6 +392,136 @@ pub(crate) fn try_mixed_precision_gemm_rocm(
     true
 }
 
+/// Returns `true` when an F32 `Step::Matmul` is eligible for F16 cast + `hipblasGemmEx(R16F, R16F -> R32F)`.
+pub(crate) fn f32_as_f16_gemm_eligible(m: u32, k: u32, n: u32, batch: u32) -> bool {
+    batch == 1
+        && m >= 16
+        && (m as u64)
+            .saturating_mul(k as u64)
+            .saturating_mul(n as u64)
+            >= 1_000_000
+        && crate::gguf_gpu::rocm_wmma_arch_supported()
+        && !rlx_ir::env::flag("RLX_ROCM_PARITY")
+        && !rlx_ir::env::flag("RLX_ROCM_NO_TF32")
+        && rlx_ir::env::var("RLX_ROCM_F32_MATMUL_F16").as_deref() != Some("0")
+}
+
+/// Total `u16` scratch elements needed for casting `A (m x k)` and `B (k x n)` to FP16,
+/// capped at 128 MiB (`64 * 1024 * 1024` `u16` elements).
+pub(crate) fn f32_as_f16_scratch_u16(m: u32, k: u32, n: u32) -> Option<usize> {
+    let a_aligned = ((m as usize).checked_mul(k as usize)?).next_multiple_of(128);
+    let b_elems = (k as usize).checked_mul(n as usize)?;
+    let need = a_aligned.checked_add(b_elems)?;
+    (need <= 64 * 1024 * 1024).then_some(need)
+}
+
+/// Cast F32 `A` and `B` to FP16 in `half_act_scratch` and run `hipblasGemmEx(R16F, R16F -> R32F)`
+/// using `HipblasComputeType::F32` (matches `gguf_gpu.rs`).
+#[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) fn try_f32_as_f16_gemm_rocm(
+    ctx: &Arc<RocmContext>,
+    stream: crate::hip::HipStream,
+    arena_base: u64,
+    half_act_scratch: &mut Option<HipBuffer<u16>>,
+    blas: Option<&Arc<Mutex<HipblasContext>>>,
+    m: u32,
+    k: u32,
+    n: u32,
+    batch: u32,
+    a_off_f32: u32,
+    b_off_f32: u32,
+    c_off_f32: u32,
+) -> bool {
+    if !f32_as_f16_gemm_eligible(m, k, n, batch) {
+        return false;
+    }
+    let Some(need) = f32_as_f16_scratch_u16(m, k, n) else {
+        return false;
+    };
+    let Some(blas) = blas else {
+        return false;
+    };
+    let mut cap_status: i32 = 0;
+    let capturing = unsafe {
+        (ctx.runtime.hip_stream_is_capturing)(stream, &mut cap_status)
+            .ok()
+            .is_ok()
+            && cap_status != 0
+    };
+    if half_act_scratch.as_ref().is_none_or(|s| s.len < need) {
+        if capturing {
+            return false;
+        }
+        *half_act_scratch = HipBuffer::<u16>::alloc_zeros(&ctx.runtime, need.max(4)).ok();
+        if half_act_scratch.is_none() {
+            return false;
+        }
+    }
+
+    let a_elems = m.saturating_mul(k);
+    let a_aligned = (a_elems as usize).next_multiple_of(128) as u64;
+    let b_elems = k.saturating_mul(n);
+    let scratch_ptr = half_act_scratch.as_ref().unwrap().ptr;
+    let a_f16_ptr = scratch_ptr;
+    let b_f16_ptr = scratch_ptr + a_aligned * 2;
+
+    let kernel = crate::kernels::cast_f32_to_half_kernel(ctx);
+    let dtype_id: u32 = 0; // F16
+    let mut a_src = arena_base + (a_off_f32 as u64) * 4;
+    let mut a_dst = a_f16_ptr;
+    crate::launch_kernel!(
+        kernel,
+        stream,
+        (a_elems.div_ceil(256), 1, 1),
+        (256, 1, 1),
+        [&mut a_src, &mut a_dst, &a_elems, &dtype_id]
+    );
+    let mut b_src = arena_base + (b_off_f32 as u64) * 4;
+    let mut b_dst = b_f16_ptr;
+    crate::launch_kernel!(
+        kernel,
+        stream,
+        (b_elems.div_ceil(256), 1, 1),
+        (256, 1, 1),
+        [&mut b_src, &mut b_dst, &b_elems, &dtype_id]
+    );
+
+    let c_dev = arena_base + (c_off_f32 as u64) * 4;
+    let alpha: f32 = 1.0;
+    let beta: f32 = 0.0;
+    let blas = blas.lock().unwrap();
+    let res = unsafe {
+        let _ = blas.set_stream(stream);
+        (blas.runtime.gemm_ex)(
+            blas.handle,
+            HipblasOperation::N,
+            HipblasOperation::N,
+            n as i32,
+            m as i32,
+            k as i32,
+            &alpha as *const f32 as *const core::ffi::c_void,
+            b_f16_ptr as *const core::ffi::c_void,
+            HipblasDatatype::R16F,
+            n as i32,
+            a_f16_ptr as *const core::ffi::c_void,
+            HipblasDatatype::R16F,
+            k as i32,
+            &beta as *const f32 as *const core::ffi::c_void,
+            c_dev as *mut core::ffi::c_void,
+            HipblasDatatype::R32F,
+            n as i32,
+            HipblasComputeType::F32,
+            hipblas_gemm_default(),
+        )
+        .ok()
+    };
+    if let Err(e) = res {
+        log_fallback("matmul.hipblasGemmEx (f32->f16)", e);
+        return false;
+    }
+    true
+}
+
 pub(crate) fn im2col_use_gpu(n: u32, exec_mode: ExecMode) -> bool {
     if rlx_ir::env::var("RLX_ROCM_IM2COL_HOST").is_some() {
         return false;

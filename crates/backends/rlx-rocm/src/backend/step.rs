@@ -7158,6 +7158,7 @@ impl Step {
                 | Step::DequantGroupedMatmulRideQ8Gguf { .. }
                 | Step::DequantLmHeadQ4ScreenArgmaxGguf { .. }
                 | Step::Qwen4HcCombineRmsNormMixQ8Gguf { .. }
+                | Step::Qwen4SwiGlu2 { .. }
                 | Step::Qwen4GdnGatedRmsNormMatmulQ8Gguf { .. }
                 | Step::Qwen4CarriedConv1dGdnPrep { .. }
                 | Step::Qwen4CarriedConv1dRingGdnPrep { .. }

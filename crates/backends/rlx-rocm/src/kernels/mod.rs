@@ -1970,6 +1970,10 @@ pub fn gguf_cast_f32_to_f16_vec_kernel(ctx: &Arc<RocmContext>) -> &'static HipKe
     gguf_wmma_specialized_kernel(ctx, 8, 0, "gguf_cast_f32_to_f16_vec")
 }
 
+pub fn dequant_matmul_gguf_q8_0_skinny_n_kernel(ctx: &Arc<RocmContext>) -> &'static HipKernel {
+    gguf_wmma_specialized_kernel(ctx, 8, 0, "dequant_matmul_gguf_q8_0_skinny_n")
+}
+
 /// Wave32 WMMA FlashAttention-2 prefill kernel specialized for `head_dim` in `{64, 128, 256}`.
 pub fn attention_wmma_prefill_kernel(ctx: &Arc<RocmContext>, head_dim: u32) -> &'static HipKernel {
     use std::collections::HashMap;

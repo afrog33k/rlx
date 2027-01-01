@@ -218,9 +218,10 @@ extern "C" __global__ void qwen4_swiglu2(
 ) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    float g = arena[gate_off + i];
-    float u = arena[up_off + i];
-    arena[out_off + i] = (g / (1.0f + expf(-g))) * u;
+    unsigned long long idx = (unsigned long long)i;
+    float g = arena[(unsigned long long)gate_off + idx];
+    float u = arena[(unsigned long long)up_off + idx];
+    arena[(unsigned long long)out_off + idx] = (g / (1.0f + expf(-g))) * u;
 }
 
 // MoE combine: sum_k(down_3d[s, k, d] * top_probs[s, k]) + shared[s, d] * sigmoid(sgate[s, 1]).

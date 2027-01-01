@@ -1919,4 +1919,291 @@ extern "C" __global__ void __launch_bounds__(256) gguf_cast_f32_to_f16_vec(
     }
 }
 
+// Direct coalesced Q8_0 skinny-N GEMM (N <= 32, M >= 17, zero scratch).
+// 4 Wave32 warps/block (4 rows/WG), each warp holds up to 8 output columns in registers.
+// Q8_0 blocks are 34 bytes (2-byte aligned): strictly u16 scale + signed char loads.
+extern "C" __global__ void __launch_bounds__(128) dequant_matmul_gguf_q8_0_skinny_n(
+    float* __restrict__ arena,
+    unsigned long long x_f32_off,
+    unsigned long long w_byte_off,
+    unsigned long long out_f32_off,
+    unsigned int M,
+    unsigned int K,
+    unsigned int N
+) {
+    unsigned int warp = threadIdx.x >> 5u;
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int row = blockIdx.x * 4u + warp;
+    unsigned int n0 = blockIdx.y * 8u;
+    if (row >= M || n0 >= N) return;
+    unsigned int ncols = (N - n0) < 8u ? (N - n0) : 8u;
+    unsigned int nb = K >> 5u;
+    unsigned long long row_bytes = (unsigned long long)nb * 34ull;
+    const float* x_row = arena + x_f32_off + (unsigned long long)row * (unsigned long long)K;
+    const unsigned char* w_base =
+        reinterpret_cast<const unsigned char*>(arena) + w_byte_off + (unsigned long long)n0 * row_bytes;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (unsigned int b = 0u; b < nb; ++b) {
+        float xv = x_row[(unsigned long long)b * 32ull + lane];
+        unsigned long long b_off = (unsigned long long)b * 34ull;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            if ((unsigned int)c < ncols) {
+                const unsigned char* blk = w_base + (unsigned long long)c * row_bytes + b_off;
+                unsigned short d_bits = *reinterpret_cast<const unsigned short*>(blk);
+                float d = bits_to_f16_f32(d_bits);
+                signed char q = reinterpret_cast<const signed char*>(blk + 2u)[lane];
+                acc[c] = fmaf(xv, d * (float)q, acc[c]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        if ((unsigned int)c < ncols) {
+            float v = acc[c];
+            v += __shfl_xor(v, 16, 32);
+            v += __shfl_xor(v, 8, 32);
+            v += __shfl_xor(v, 4, 32);
+            v += __shfl_xor(v, 2, 32);
+            v += __shfl_xor(v, 1, 32);
+            if (lane == 0u) {
+                arena[out_f32_off + (unsigned long long)row * (unsigned long long)N + (unsigned long long)(n0 + (unsigned int)c)] = v;
+            }
+        }
+    }
+}
+
+#elif GMMA_BUILD_MODE == 9
+
+extern "C" __global__ void __launch_bounds__(256) gguf_grouped_wmma_f16_bm64_s(
+    float* arena,
+    const unsigned int* plan_buf,
+    unsigned long long x_f32_off,
+    unsigned long long w_byte_off,
+    unsigned long long out_f32_off,
+    unsigned int m,
+    unsigned int K,
+    unsigned int N,
+    unsigned int E,
+    unsigned int nt,
+    unsigned int x_row_div
+) {
+    unsigned int task = blockIdx.x / nt;
+    unsigned int ntile = blockIdx.x - task * nt;
+
+    unsigned int max_tasks = E + (m + 63u) / 64u;
+    unsigned int ntask = plan_buf[0];
+    if (task >= ntask || task >= max_tasks) return;
+
+    const unsigned int* plan_off = plan_buf + 1u;
+    const unsigned int* plan_perm = plan_off + (E + 1u);
+    const unsigned int* task_e = plan_perm + m;
+    const unsigned int* task_base = task_e + max_tasks;
+
+    unsigned int e = task_e[task];
+    if (e >= E) return;
+    unsigned int base = task_base[task];
+    unsigned int end = plan_off[e + 1u];
+    unsigned int n0 = ntile * GMMA_BN;
+    if (n0 >= N || base >= end || end > m) return;
+
+    const unsigned char* w_bytes = reinterpret_cast<const unsigned char*>(arena) + w_byte_off;
+    unsigned long long e_w_row_base = (unsigned long long)e * (unsigned long long)N;
+    gguf_wmma_tile_coop<GMMA_SCHEME, 64, 64, 256, true, false>(
+        arena, x_f32_off, w_bytes, e_w_row_base, out_f32_off, plan_perm, base, end, n0, K, N, x_row_div
+    );
+}
+
+#elif GMMA_BUILD_MODE == 10
+
+// Dual-wing split-warp fused grouped MoE SwiGLU WMMA (BM=64, BN=32, BK=64, MT=2, 256 threads).
+// s_au.a[64][72] = 9,216 B (unioned with u_ep[64][32] = 8,192 B), s_b[2][32][72] = 9,216 B -> 18.4 KiB LDS.
+template <int SCHEME, bool IS_GROUPED>
+__device__ __forceinline__ void gguf_wmma_swiglu_tile_dual64_bm64(
+    float* __restrict__ arena,
+    unsigned long long x_f32_off,
+    const unsigned char* __restrict__ wg_bytes,
+    const unsigned char* __restrict__ wu_bytes,
+    unsigned long long e_w_row_base,
+    unsigned long long out_f32_off,
+    const unsigned int* __restrict__ plan_perm,
+    unsigned int base,
+    unsigned int end,
+    unsigned int n0,
+    unsigned int K,
+    unsigned int N,
+    unsigned int x_row_div
+) {
+#if defined(__gfx1200__) || defined(__gfx1201__) \
+    || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) \
+    || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
+    __shared__ __attribute__((aligned(16))) union {
+        _Float16 a[64][GMMA_BK_PAD];
+        float u_ep[64][32];
+    } s_au;
+    __shared__ __attribute__((aligned(16))) _Float16 s_b[2][32][GMMA_BK_PAD];
+    __shared__ unsigned int s_pair[IS_GROUPED ? 64 : 1];
+    __shared__ unsigned int s_xrow[IS_GROUPED ? 64 : 1];
+
+    unsigned int t = threadIdx.x;
+    unsigned int warp = t >> 5u;       // 0..7
+    unsigned int lane = t & 31u;
+    unsigned int is_up = warp >> 2u;   // 0 = gate wing, 1 = up wing
+    unsigned int w_in = warp & 3u;     // 0..3
+    unsigned int mw = w_in >> 1u;      // 0..1
+    unsigned int nw = w_in & 1u;       // 0..1
+    unsigned int r16 = lane & 15u;
+    unsigned int parity = lane >> 4u;
+    const unsigned char* w_wing = (is_up == 0u) ? wg_bytes : wu_bytes;
+    unsigned int t_wing = t & 127u;
+
+    if constexpr (IS_GROUPED) {
+        if (t < 64u) {
+            unsigned int slot = base + t;
+            if (slot < end) {
+                unsigned int pair = plan_perm[slot];
+                s_pair[t] = pair;
+                s_xrow[t] = (x_row_div > 1u) ? (pair / x_row_div) : pair;
+            } else {
+                s_pair[t] = 0u;
+                s_xrow[t] = 0u;
+            }
+        }
+        __syncthreads();
+    }
+
+    unsigned long long row_b = gmma_row_bytes<SCHEME>(K);
+    wmma_float8 acc[2];
+    acc[0] = wmma_float8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    acc[1] = wmma_float8{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    unsigned int ncols = N - n0;
+    unsigned int ksteps = K / GMMA_BK;
+    unsigned int m_rows_tile = end - base;
+    if (m_rows_tile > 64u) m_rows_tile = 64u;
+    unsigned int bn_base = nw * 16u;
+    bool active = (mw * 32u < m_rows_tile) && (bn_base < ncols);
+    bool x_aligned = ((x_f32_off & 3ull) == 0ull);
+
+    for (unsigned int kb = 0u; kb < ksteps; ++kb) {
+        gmma_load_b_f16_tile<SCHEME, 32, 128, false>(
+            s_b[is_up], w_wing, e_w_row_base, n0, ncols, row_b, kb, t_wing
+        );
+
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            unsigned int idx = t + (unsigned int)(j * 256);
+            unsigned int arow = idx >> 4u;
+            unsigned int chunk = idx & 15u;
+            wmma_half4 ah = {(_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f};
+            if (arow < m_rows_tile) {
+                unsigned int xrow = IS_GROUPED ? s_xrow[arow] : (base + arow);
+                const float* xp = arena + x_f32_off
+                    + (unsigned long long)xrow * (unsigned long long)K
+                    + (unsigned long long)kb * 64ull
+                    + (unsigned long long)(chunk * 4u);
+                if (x_aligned) {
+                    float4 xv = *reinterpret_cast<const float4*>(xp);
+                    ah = wmma_half4{(_Float16)xv.x, (_Float16)xv.y, (_Float16)xv.z, (_Float16)xv.w};
+                } else {
+                    ah = wmma_half4{(_Float16)xp[0], (_Float16)xp[1], (_Float16)xp[2], (_Float16)xp[3]};
+                }
+            }
+            *reinterpret_cast<wmma_half4*>(&s_au.a[arow][chunk * 4u]) = ah;
+        }
+        __syncthreads();
+
+        if (active) {
+            #pragma unroll
+            for (unsigned int kk = 0u; kk < GMMA_BK; kk += 16u) {
+                gmma_wmma_frag_t b_frag = gmma_load_frag(
+                    &s_b[is_up][bn_base][kk], GMMA_BK_PAD, r16, parity
+                );
+                #pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    gmma_wmma_frag_t a_frag = gmma_load_frag(
+                        &s_au.a[mw * 32u + (unsigned int)mt * 16u][kk],
+                        GMMA_BK_PAD, r16, parity
+                    );
+                    acc[mt] = gmma_wmma_mma(a_frag, b_frag, acc[mt]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (active && is_up == 1u) {
+        #pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                unsigned int local_m = mw * 32u + (unsigned int)mt * 16u + gmma_wmma_row(parity, e);
+                s_au.u_ep[local_m][bn_base + r16] = acc[mt][e];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (active && is_up == 0u) {
+        unsigned int cn = n0 + bn_base + r16;
+        if (cn < N) {
+            #pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    unsigned int local_m = mw * 32u + (unsigned int)mt * 16u + gmma_wmma_row(parity, e);
+                    if (local_m < m_rows_tile) {
+                        unsigned int pair = IS_GROUPED ? s_pair[local_m] : (base + local_m);
+                        float u_val = s_au.u_ep[local_m][bn_base + r16];
+                        arena[out_f32_off + (unsigned long long)pair * (unsigned long long)N + (unsigned long long)cn] =
+                            gmma_silu(acc[mt][e]) * u_val;
+                    }
+                }
+            }
+        }
+    }
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(256) gguf_grouped_swiglu_wmma_f16_bm64_s(
+    float* arena,
+    const unsigned int* plan_buf,
+    unsigned long long x_f32_off,
+    unsigned long long wg_byte_off,
+    unsigned long long wu_byte_off,
+    unsigned long long out_f32_off,
+    unsigned int m,
+    unsigned int K,
+    unsigned int N,
+    unsigned int E,
+    unsigned int nt,
+    unsigned int x_row_div
+) {
+    unsigned int task = blockIdx.x / nt;
+    unsigned int ntile = blockIdx.x - task * nt;
+
+    unsigned int max_tasks = E + (m + 63u) / 64u;
+    unsigned int ntask = plan_buf[0];
+    if (task >= ntask || task >= max_tasks) return;
+
+    const unsigned int* plan_off = plan_buf + 1u;
+    const unsigned int* plan_perm = plan_off + (E + 1u);
+    const unsigned int* task_e = plan_perm + m;
+    const unsigned int* task_base = task_e + max_tasks;
+
+    unsigned int e = task_e[task];
+    if (e >= E) return;
+    unsigned int base = task_base[task];
+    unsigned int end = plan_off[e + 1u];
+    unsigned int n0 = ntile * 32u;
+    if (n0 >= N || base >= end || end > m) return;
+
+    const unsigned char* wg_bytes = reinterpret_cast<const unsigned char*>(arena) + wg_byte_off;
+    const unsigned char* wu_bytes = reinterpret_cast<const unsigned char*>(arena) + wu_byte_off;
+    unsigned long long e_w_row_base = (unsigned long long)e * (unsigned long long)N;
+    gguf_wmma_swiglu_tile_dual64_bm64<GMMA_SCHEME, true>(
+        arena, x_f32_off, wg_bytes, wu_bytes, e_w_row_base, out_f32_off, plan_perm, base, end, n0, K, N, x_row_div
+    );
+}
+
 #endif

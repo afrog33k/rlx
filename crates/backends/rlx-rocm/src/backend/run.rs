@@ -2610,6 +2610,51 @@ impl RocmExecutable {
                         continue;
                     }
 
+                    // Tier 0.9: Cast F32 A & B -> FP16 and run hipblasGemmEx(R16F, R16F -> R32F).
+                    if !no_vendor
+                        && crate::backend::helpers::try_f32_as_f16_gemm_rocm(
+                            &self.ctx,
+                            stream,
+                            self.arena.buffer.ptr,
+                            &mut self.half_act_scratch,
+                            self.blas.as_ref(),
+                            *m,
+                            *k,
+                            *n,
+                            *batch,
+                            *a_off_f32,
+                            *b_off_f32,
+                            *c_off_f32,
+                        )
+                    {
+                        if profile_steps {
+                            if let Some(p) = prof_prev.as_mut() {
+                                *p = format!("Matmul:f16ex:{m}x{k}x{n}:b{batch}");
+                            }
+                        }
+                        if *has_bias != 0 || *act_id != 0xFFFFu32 {
+                            let kernel = matmul_epilogue_kernel(&self.ctx);
+                            let total = m * n * batch;
+                            let (grid, block) = dispatch_grid_1d(total, 256);
+                            crate::launch_kernel!(
+                                kernel,
+                                stream,
+                                (grid, 1, 1),
+                                (block, 1, 1),
+                                [
+                                    &mut arena_ptr,
+                                    &total,
+                                    n,
+                                    c_off_f32,
+                                    has_bias,
+                                    bias_off_f32,
+                                    act_id
+                                ]
+                            );
+                        }
+                        continue;
+                    }
+
                     // Tier 1: hipBLASLt fused (matmul + bias + relu/gelu
                     // in one launch). Only when activation is one of
                     // the two natively fusable; other acts fall through
@@ -3486,6 +3531,25 @@ impl RocmExecutable {
                                 *x_byte_off as usize,
                                 *w_byte_off as usize,
                                 self.dequant_scratch_off,
+                                *out_byte_off as usize,
+                            );
+                        } else if !host_forced
+                            && crate::gguf_gpu::supports_q8_0_skinny_n(
+                                *scheme_id,
+                                *m as usize,
+                                *k as usize,
+                                *n as usize,
+                            )
+                        {
+                            crate::gguf_gpu::run_dequant_matmul_gguf_q8_0_skinny_n(
+                                &self.ctx,
+                                stream,
+                                &self.arena.buffer,
+                                *m as usize,
+                                *k as usize,
+                                *n as usize,
+                                *x_byte_off as usize,
+                                *w_byte_off as usize,
                                 *out_byte_off as usize,
                             );
                         } else if dense_f16_blas {

@@ -6926,6 +6926,24 @@ impl RocmExecutable {
             prewarm_schedule(&ctx, blas.as_ref(), &schedule);
         }
 
+        let max_f16_scratch = schedule
+            .iter()
+            .filter_map(|s| match s {
+                Step::Matmul { m, k, n, batch, .. }
+                    if super::helpers::f32_as_f16_gemm_eligible(*m, *k, *n, *batch) =>
+                {
+                    super::helpers::f32_as_f16_scratch_u16(*m, *k, *n)
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let half_act_scratch = if max_f16_scratch > 0 {
+            HipBuffer::<u16>::alloc_zeros(&ctx.runtime, max_f16_scratch).ok()
+        } else {
+            None
+        };
+
         Self {
             ctx,
             blas,
@@ -6945,7 +6963,7 @@ impl RocmExecutable {
             param_offsets,
             meta_buffers,
             exec_mode,
-            half_act_scratch: None,
+            half_act_scratch,
             captured_graph: None,
             capture_warm_done: false,
             streams,
@@ -7269,6 +7287,9 @@ fn prewarm_schedule(
                     let _ = matmul_f32_skinny_splitk_kernel(ctx);
                     let _ = matmul_f32_skinny_reduce_kernel(ctx);
                 }
+                if super::helpers::f32_as_f16_gemm_eligible(*m, *k, *n, *batch) {
+                    let _ = cast_f32_to_half_kernel(ctx);
+                }
             }
             Step::DequantMatmulGguf {
                 m,
@@ -7353,6 +7374,13 @@ fn prewarm_schedule(
                         }
                         _ => {}
                     }
+                } else if crate::gguf_gpu::supports_q8_0_skinny_n(
+                    *scheme_id,
+                    *m as usize,
+                    *k as usize,
+                    *n as usize,
+                ) {
+                    let _ = dequant_matmul_gguf_q8_0_skinny_n_kernel(ctx);
                 } else if crate::gguf_gpu::supports_gguf_dense_f16_blas(
                     *scheme_id,
                     *m as usize,
@@ -7449,12 +7477,21 @@ fn prewarm_schedule(
                     *num_experts as usize,
                 ) {
                     let _ = gguf_grouped_plan_buf_kernel(ctx);
-                    let _ = gguf_wmma_specialized_kernel(
-                        ctx,
-                        6,
-                        *scheme_id,
-                        "gguf_grouped_swiglu_wmma_f16_s",
-                    );
+                    if crate::gguf_gpu::moe_bm64_enabled() {
+                        let _ = gguf_wmma_specialized_kernel(
+                            ctx,
+                            10,
+                            *scheme_id,
+                            "gguf_grouped_swiglu_wmma_f16_bm64_s",
+                        );
+                    } else {
+                        let _ = gguf_wmma_specialized_kernel(
+                            ctx,
+                            6,
+                            *scheme_id,
+                            "gguf_grouped_swiglu_wmma_f16_s",
+                        );
+                    }
                     let plan_u32 = crate::gguf_gpu::grouped_wmma_scratch_bytes(
                         *m as usize,
                         *num_experts as usize,
@@ -7558,12 +7595,21 @@ fn prewarm_schedule(
                     *num_experts as usize,
                 ) {
                     let _ = gguf_grouped_plan_buf_kernel(ctx);
-                    let _ = gguf_wmma_specialized_kernel(
-                        ctx,
-                        5,
-                        *scheme_id,
-                        "gguf_grouped_wmma_f16_s",
-                    );
+                    if crate::gguf_gpu::moe_bm64_enabled() {
+                        let _ = gguf_wmma_specialized_kernel(
+                            ctx,
+                            9,
+                            *scheme_id,
+                            "gguf_grouped_wmma_f16_bm64_s",
+                        );
+                    } else {
+                        let _ = gguf_wmma_specialized_kernel(
+                            ctx,
+                            5,
+                            *scheme_id,
+                            "gguf_grouped_wmma_f16_s",
+                        );
+                    }
                     let plan_u32 = crate::gguf_gpu::grouped_wmma_scratch_bytes(
                         *m as usize,
                         *num_experts as usize,
