@@ -5446,7 +5446,11 @@ fn encode_thunk_into_icb(
                         MTLSize {
                             width: (args.n0 as u64).div_ceil(8) + (args.n1 as u64).div_ceil(8),
                             height: 8,
-                            depth: 1,
+                            depth: if args.m > 8 {
+                                (args.m as u64).div_ceil(8)
+                            } else {
+                                1
+                            },
                         },
                         MTLSize {
                             width: 128,

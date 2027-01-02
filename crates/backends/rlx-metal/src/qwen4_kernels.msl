@@ -2645,7 +2645,9 @@ kernel void qwen4_hc_mix_q8_0_m16_mma_sk(
     const uint q_off = 2u + grp * 8u;
     const ulong x_lane_off = ulong(b0_start * 32u + bi * 32u + grp * 8u);
 
-    for (uint r_base = 0u; r_base < m_u; r_base += 8u) {
+    const uint r_base = tgpig.z * 8u;
+    if (r_base >= m_u) return;
+    {
         const uint r_cnt = min(8u, m_u - r_base);
         device const float* x_base = arena + args.norm_out_off + ulong(r_base) * 8192ul + x_lane_off;
         const ulong scr_base = scr_base0 + ulong(r_base) * ulong(total_n);
