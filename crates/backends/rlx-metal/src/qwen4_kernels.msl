@@ -1818,7 +1818,7 @@ kernel void qwen4_hc_mix_q8_0_m8(
 ) {
     const uint j = tgpig.x;
     const uint total_n = args.n0 + args.n1;
-    if (j >= total_n || args.m == 0u || args.m > 16u) return;
+    if (j >= total_n || args.m == 0u || args.m > 64u) return;
 
     device const uchar* wb = wbuf0;
     ulong w_byte_off = args.w0_byte_off;
@@ -1881,50 +1881,56 @@ kernel void qwen4_hc_mix_q8_0_m8(
         return;
     }
 
-    float acc[16] = {
-        0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
-        0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
-    };
-    for (uint step = 0u; step < 8u; ++step) {
-        const uint blk = step * 32u + blk_base;
-        device const uchar* bp = w_row + ulong(blk) * 34ul;
-        const float d_scale = q4m_read_f16(bp, 0u);
-        const packed_char4 q0 = *(device const packed_char4*)(bp + 2u + grp * 8u);
-        const packed_char4 q1 = *(device const packed_char4*)(bp + 6u + grp * 8u);
-        const float4 w0 = float4(float(q0.x), float(q0.y), float(q0.z), float(q0.w));
-        const float4 w1 = float4(float(q1.x), float(q1.y), float(q1.z), float(q1.w));
+    threadgroup float red[4][16];
+    for (uint r_base = 0u; r_base < m_u; r_base += 16u) {
+        const uint r_cnt = min(16u, m_u - r_base);
+        float acc[16] = {
+            0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
+        };
+        for (uint step = 0u; step < 8u; ++step) {
+            const uint blk = step * 32u + blk_base;
+            device const uchar* bp = w_row + ulong(blk) * 34ul;
+            const float d_scale = q4m_read_f16(bp, 0u);
+            const packed_char4 q0 = *(device const packed_char4*)(bp + 2u + grp * 8u);
+            const packed_char4 q1 = *(device const packed_char4*)(bp + 6u + grp * 8u);
+            const float4 w0 = float4(float(q0.x), float(q0.y), float(q0.z), float(q0.w));
+            const float4 w1 = float4(float(q1.x), float(q1.y), float(q1.z), float(q1.w));
 
-        const ulong e_off = ulong(blk) * 32ul + ulong(grp) * 8ul;
+            const ulong e_off = ulong(blk) * 32ul + ulong(grp) * 8ul;
+            #pragma unroll
+            for (uint r = 0u; r < 16u; ++r) {
+                if (r < r_cnt) {
+                    device const float* xp = arena + args.norm_out_off + ulong(r_base + r) * 8192ul + e_off;
+                    const float4 x0 = *(device const float4*)(xp);
+                    const float4 x1 = *(device const float4*)(xp + 4u);
+                    acc[r] = fma(d_scale, dot(x0, w0) + dot(x1, w1), acc[r]);
+                }
+            }
+        }
+
         #pragma unroll
         for (uint r = 0u; r < 16u; ++r) {
-            if (r < args.m) {
-                device const float* xp = arena + args.norm_out_off + ulong(r) * 8192ul + e_off;
-                const float4 x0 = *(device const float4*)(xp);
-                const float4 x1 = *(device const float4*)(xp + 4u);
-                acc[r] = fma(d_scale, dot(x0, w0) + dot(x1, w1), acc[r]);
+            if (r < r_cnt) {
+                const float s = simd_sum(acc[r]);
+                if (ln == 0u) {
+                    red[sg][r] = s;
+                }
             }
         }
-    }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    threadgroup float red[4][16];
-    #pragma unroll
-    for (uint r = 0u; r < 16u; ++r) {
-        if (r < args.m) {
-            const float s = simd_sum(acc[r]);
-            if (ln == 0u) {
-                red[sg][r] = s;
+        if (sg == 0u && ln < r_cnt) {
+            float total = (red[0][ln] + red[1][ln]) + (red[2][ln] + red[3][ln]);
+            if (j < args.n0 && args.silu_scale0 != 0.0f) {
+                const float v = total * args.silu_scale0;
+                total = v / (1.0f + exp(-v));
             }
+            arena[out_off + ulong(r_base + ln) * out_stride + col] = total;
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg == 0u && ln < args.m) {
-        float total = (red[0][ln] + red[1][ln]) + (red[2][ln] + red[3][ln]);
-        if (j < args.n0 && args.silu_scale0 != 0.0f) {
-            const float v = total * args.silu_scale0;
-            total = v / (1.0f + exp(-v));
+        if (r_base + 16u < m_u) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        arena[out_off + ulong(ln) * out_stride + col] = total;
     }
 }
 
@@ -2618,7 +2624,7 @@ kernel void qwen4_hc_mix_q8_0_m16_mma_sk(
     const uint n_cur = in0 ? args.n0 : args.n1;
     const uint total_n = args.n0 + args.n1;
     const uint m_u = args.m;
-    if (s >= 8u || m_u == 0u || m_u > 16u || col0 >= n_cur || total_n == 0u) return;
+    if (s >= 8u || m_u == 0u || m_u > 64u || col0 >= n_cur || total_n == 0u) return;
 
     const uint c0 = col0 + uint(sgid) * 2u;
     if (c0 >= n_cur) return;

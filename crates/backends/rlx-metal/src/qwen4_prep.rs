@@ -29,7 +29,7 @@ pub const QWEN4_HC_COLLAPSE_MAX_M: usize = 16;
 /// Maximum `m` rows supported by tiled prefill `qwen4_hc_collapse_prefill_*`.
 pub const QWEN4_HC_COLLAPSE_PREFILL_MAX_M: usize = 4096;
 /// Maximum `m` rows supported by `qwen4_hc_combine_rms_norm_mix`.
-pub const QWEN4_HC_COMBINE_MAX_M: usize = 16;
+pub const QWEN4_HC_COMBINE_MAX_M: usize = 64;
 /// Fixed inner width `hc * lowrank` supported by `qwen4_hc_collapse_*`.
 pub const QWEN4_HC_COLLAPSE_K: usize = 256;
 
