@@ -10346,6 +10346,13 @@ pub(crate) struct Iq4XsGateUpArgs {
     pub tile_at: u32,
 }
 
+#[inline]
+pub(crate) fn moe_small_max_tiles(m: usize, num_experts: usize) -> u64 {
+    let m_u = m as u64;
+    let nb = num_experts as u64 + 1;
+    m_u.min((m_u + 7 * nb) / 8).max(1)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_moe_iq4xs_gate_up_swiglu(
     enc: &crate::mtl::ComputeCommandEncoderRef,
@@ -10429,8 +10436,8 @@ pub(crate) fn encode_moe_iq4xs_gate_up_swiglu(
     enc.set_buffer(5, Some(su_buf), 0);
     enc.dispatch_thread_groups(
         crate::mtl::MTLSize {
-            width: (n as u64).div_ceil(4),
-            height: m as u64,
+            width: (n as u64).div_ceil(8),
+            height: moe_small_max_tiles(m, num_experts),
             depth: 1,
         },
         crate::mtl::MTLSize {
@@ -10531,7 +10538,7 @@ pub(crate) fn encode_moe_small_grouped_mm(
     enc.dispatch_thread_groups(
         crate::mtl::MTLSize {
             width: (n as u64).div_ceil(cols_per_tg),
-            height: m as u64,
+            height: moe_small_max_tiles(m, num_experts),
             depth: 1,
         },
         crate::mtl::MTLSize {

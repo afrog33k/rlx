@@ -6903,7 +6903,10 @@ fn encode_thunk_into_icb(
                 c1.concurrent_dispatch_threadgroups(
                     MTLSize {
                         width: (*n as u64).div_ceil(cols_per_tg),
-                        height: *m as u64,
+                        height: crate::backend::encode::ops::moe_small_max_tiles(
+                            *m as usize,
+                            *num_experts as usize,
+                        ),
                         depth: 1,
                     },
                     MTLSize {
@@ -7453,8 +7456,11 @@ fn encode_thunk_into_icb(
             c1.set_kernel_buffer(5, Some(&**su_buf), 0);
             c1.concurrent_dispatch_threadgroups(
                 MTLSize {
-                    width: (*n as u64).div_ceil(4),
-                    height: *m as u64,
+                    width: (*n as u64).div_ceil(8),
+                    height: crate::backend::encode::ops::moe_small_max_tiles(
+                        *m as usize,
+                        *num_experts as usize,
+                    ),
                     depth: 1,
                 },
                 MTLSize {

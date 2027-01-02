@@ -12529,19 +12529,29 @@ kernel void iq4_xs_mm_grouped_gate_up_swiglu_m8_sg(
     const uint start  = (packed >> 4u) & 0xfffu;
     const uint len    = packed & 0x0fu;
 
-    const uint col_base = tgid.x * 4u + (uint)sgid;
-    if (col_base >= args.n_dim || len == 0u) return;
-
-    uint rmap[8];
-    for (uint rr = 0u; rr < len; ++rr) {
-        rmap[rr] = route[args.sorted_at + start + rr];
+    const uint tix = (uint)sgid * 32u + (uint)slid;
+    threadgroup char lut[16];
+    threadgroup uint rmap[8];
+    if (tix < 16u) {
+        lut[tix] = (char)kvalues_iq4nl_lut[tix];
     }
+    if (tix < len) {
+        rmap[tix] = route[args.sorted_at + start + tix];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint col0 = (tgid.x * 4u + (uint)sgid) * 2u;
+    if (col0 >= args.n_dim || len == 0u) return;
+    const uint col1 = col0 + 1u;
+    const bool ok1 = col1 < args.n_dim;
 
     device float* dst = (device float*)((device char*)arena + args.dst_off);
     if (expert >= args.num_experts) {
         if (slid == 0u) {
             for (uint rr = 0u; rr < len; ++rr) {
-                dst[(ulong)rmap[rr] * args.n_dim + col_base] = 0.0f;
+                const ulong dbase = (ulong)rmap[rr] * args.n_dim + col0;
+                dst[dbase] = 0.0f;
+                if (ok1) dst[dbase + 1ul] = 0.0f;
             }
         }
         return;
@@ -12554,29 +12564,44 @@ kernel void iq4_xs_mm_grouped_gate_up_swiglu_m8_sg(
     const uint ib = (uint)slid >> 2u;
     const uint j0 = 4u * ((uint)slid & 3u);
     device const float* x_base = (device const float*)((device char*)arena + args.x_off) + 32u * ib + j0;
-    device const uchar* wg_base = wbuf + args.w_gate_off + (ulong)expert * args.slab_bytes + (ulong)col_base * row_bytes;
-    device const uchar* wu_base = wbuf + args.w_up_off   + (ulong)expert * args.slab_bytes + (ulong)col_base * row_bytes;
+    device const uchar* wg_base0 = wbuf + args.w_gate_off + (ulong)expert * args.slab_bytes + (ulong)col0 * row_bytes;
+    device const uchar* wu_base0 = wbuf + args.w_up_off   + (ulong)expert * args.slab_bytes + (ulong)col0 * row_bytes;
+    device const uchar* wg_base1 = wg_base0 + (ok1 ? row_bytes : 0ul);
+    device const uchar* wu_base1 = wu_base0 + (ok1 ? row_bytes : 0ul);
 
     if (len == 1u) {
         const uint r0 = rmap[0];
         device const float* xb0 = x_base + (ulong)r0 * args.k_dim;
-        float sumg = 0.f;
-        float sumu = 0.f;
+        float sumg0 = 0.f, sumu0 = 0.f;
+        float sumg1 = 0.f, sumu1 = 0.f;
         for (uint b = 0u; b < nblocks; ++b) {
             const float4 yl = *(device const float4*)(xb0);
             const float4 yh = *(device const float4*)(xb0 + 16u);
+            const ulong boff = (ulong)b * 136ul;
             float4 wgl, wgh, wul, wuh;
-            const float dg = iq4_xs_dequant_lane_const(wg_base + (ulong)b * 136ul, ib, j0, wgl, wgh);
-            const float du = iq4_xs_dequant_lane_const(wu_base + (ulong)b * 136ul, ib, j0, wul, wuh);
-            sumg += dg * (dot(wgl, yl) + dot(wgh, yh));
-            sumu += du * (dot(wul, yl) + dot(wuh, yh));
+            const float dg0 = iq4_xs_dequant_lane(wg_base0 + boff, ib, j0, lut, wgl, wgh);
+            const float du0 = iq4_xs_dequant_lane(wu_base0 + boff, ib, j0, lut, wul, wuh);
+            sumg0 += dg0 * (dot(wgl, yl) + dot(wgh, yh));
+            sumu0 += du0 * (dot(wul, yl) + dot(wuh, yh));
+            if (ok1) {
+                const float dg1 = iq4_xs_dequant_lane(wg_base1 + boff, ib, j0, lut, wgl, wgh);
+                const float du1 = iq4_xs_dequant_lane(wu_base1 + boff, ib, j0, lut, wul, wuh);
+                sumg1 += dg1 * (dot(wgl, yl) + dot(wgh, yh));
+                sumu1 += du1 * (dot(wul, yl) + dot(wuh, yh));
+            }
             xb0 += DQ_QK_K;
         }
-        const float tg = simd_sum(sumg) * es_g;
-        const float tu = simd_sum(sumu) * es_u;
+        const float tg0 = simd_sum(sumg0) * es_g;
+        const float tu0 = simd_sum(sumu0) * es_u;
         if (slid == 0u) {
-            const float silu_g = tg / (1.0f + exp(clamp(-tg, -88.0f, 88.0f)));
-            dst[(ulong)r0 * args.n_dim + col_base] = silu_g * tu;
+            dst[(ulong)r0 * args.n_dim + col0] = (tg0 / (1.0f + exp(clamp(-tg0, -88.0f, 88.0f)))) * tu0;
+        }
+        if (ok1) {
+            const float tg1 = simd_sum(sumg1) * es_g;
+            const float tu1 = simd_sum(sumu1) * es_u;
+            if (slid == 0u) {
+                dst[(ulong)r0 * args.n_dim + col1] = (tg1 / (1.0f + exp(clamp(-tg1, -88.0f, 88.0f)))) * tu1;
+            }
         }
         return;
     }
@@ -12586,32 +12611,45 @@ kernel void iq4_xs_mm_grouped_gate_up_swiglu_m8_sg(
         const uint r1 = rmap[1];
         device const float* xb0 = x_base + (ulong)r0 * args.k_dim;
         device const float* xb1 = x_base + (ulong)r1 * args.k_dim;
-        float sumg0 = 0.f, sumg1 = 0.f;
-        float sumu0 = 0.f, sumu1 = 0.f;
+        float g00 = 0.f, g01 = 0.f, u00 = 0.f, u01 = 0.f;
+        float g10 = 0.f, g11 = 0.f, u10 = 0.f, u11 = 0.f;
         for (uint b = 0u; b < nblocks; ++b) {
             const float4 yl0 = *(device const float4*)(xb0);
             const float4 yh0 = *(device const float4*)(xb0 + 16u);
             const float4 yl1 = *(device const float4*)(xb1);
             const float4 yh1 = *(device const float4*)(xb1 + 16u);
+            const ulong boff = (ulong)b * 136ul;
             float4 wgl, wgh, wul, wuh;
-            const float dg = iq4_xs_dequant_lane_const(wg_base + (ulong)b * 136ul, ib, j0, wgl, wgh);
-            const float du = iq4_xs_dequant_lane_const(wu_base + (ulong)b * 136ul, ib, j0, wul, wuh);
-            sumg0 += dg * (dot(wgl, yl0) + dot(wgh, yh0));
-            sumg1 += dg * (dot(wgl, yl1) + dot(wgh, yh1));
-            sumu0 += du * (dot(wul, yl0) + dot(wuh, yh0));
-            sumu1 += du * (dot(wul, yl1) + dot(wuh, yh1));
+            const float dg0 = iq4_xs_dequant_lane(wg_base0 + boff, ib, j0, lut, wgl, wgh);
+            const float du0 = iq4_xs_dequant_lane(wu_base0 + boff, ib, j0, lut, wul, wuh);
+            g00 += dg0 * (dot(wgl, yl0) + dot(wgh, yh0));
+            g01 += dg0 * (dot(wgl, yl1) + dot(wgh, yh1));
+            u00 += du0 * (dot(wul, yl0) + dot(wuh, yh0));
+            u01 += du0 * (dot(wul, yl1) + dot(wuh, yh1));
+            if (ok1) {
+                const float dg1 = iq4_xs_dequant_lane(wg_base1 + boff, ib, j0, lut, wgl, wgh);
+                const float du1 = iq4_xs_dequant_lane(wu_base1 + boff, ib, j0, lut, wul, wuh);
+                g10 += dg1 * (dot(wgl, yl0) + dot(wgh, yh0));
+                g11 += dg1 * (dot(wgl, yl1) + dot(wgh, yh1));
+                u10 += du1 * (dot(wul, yl0) + dot(wuh, yh0));
+                u11 += du1 * (dot(wul, yl1) + dot(wuh, yh1));
+            }
             xb0 += DQ_QK_K;
             xb1 += DQ_QK_K;
         }
-        const float tg0 = simd_sum(sumg0) * es_g;
-        const float tg1 = simd_sum(sumg1) * es_g;
-        const float tu0 = simd_sum(sumu0) * es_u;
-        const float tu1 = simd_sum(sumu1) * es_u;
+        const float tg00 = simd_sum(g00) * es_g, tu00 = simd_sum(u00) * es_u;
+        const float tg01 = simd_sum(g01) * es_g, tu01 = simd_sum(u01) * es_u;
         if (slid == 0u) {
-            const float sg0 = tg0 / (1.0f + exp(clamp(-tg0, -88.0f, 88.0f)));
-            const float sg1 = tg1 / (1.0f + exp(clamp(-tg1, -88.0f, 88.0f)));
-            dst[(ulong)r0 * args.n_dim + col_base] = sg0 * tu0;
-            dst[(ulong)r1 * args.n_dim + col_base] = sg1 * tu1;
+            dst[(ulong)r0 * args.n_dim + col0] = (tg00 / (1.0f + exp(clamp(-tg00, -88.0f, 88.0f)))) * tu00;
+            dst[(ulong)r1 * args.n_dim + col0] = (tg01 / (1.0f + exp(clamp(-tg01, -88.0f, 88.0f)))) * tu01;
+        }
+        if (ok1) {
+            const float tg10 = simd_sum(g10) * es_g, tu10 = simd_sum(u10) * es_u;
+            const float tg11 = simd_sum(g11) * es_g, tu11 = simd_sum(u11) * es_u;
+            if (slid == 0u) {
+                dst[(ulong)r0 * args.n_dim + col1] = (tg10 / (1.0f + exp(clamp(-tg10, -88.0f, 88.0f)))) * tu10;
+                dst[(ulong)r1 * args.n_dim + col1] = (tg11 / (1.0f + exp(clamp(-tg11, -88.0f, 88.0f)))) * tu11;
+            }
         }
         return;
     }
@@ -12625,54 +12663,78 @@ kernel void iq4_xs_mm_grouped_gate_up_swiglu_m8_sg(
         device const float* xb1 = x_base + (ulong)r1 * args.k_dim;
         device const float* xb2 = x_base + (ulong)r2 * args.k_dim;
         device const float* xb3 = x_base + (ulong)r3 * args.k_dim;
-        float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f;
-        float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f;
+        float g00 = 0.f, g01 = 0.f, g02 = 0.f, g03 = 0.f;
+        float u00 = 0.f, u01 = 0.f, u02 = 0.f, u03 = 0.f;
+        float g10 = 0.f, g11 = 0.f, g12 = 0.f, g13 = 0.f;
+        float u10 = 0.f, u11 = 0.f, u12 = 0.f, u13 = 0.f;
         for (uint b = 0u; b < nblocks; ++b) {
-            float4 wgl, wgh, wul, wuh;
-            const float dg = iq4_xs_dequant_lane_const(wg_base + (ulong)b * 136ul, ib, j0, wgl, wgh);
-            const float du = iq4_xs_dequant_lane_const(wu_base + (ulong)b * 136ul, ib, j0, wul, wuh);
-            wgl *= dg; wgh *= dg;
-            wul *= du; wuh *= du;
             const float4 yl0 = *(device const float4*)(xb0);
             const float4 yh0 = *(device const float4*)(xb0 + 16u);
-            g0 += dot(wgl, yl0) + dot(wgh, yh0);
-            u0 += dot(wul, yl0) + dot(wuh, yh0);
             const float4 yl1 = *(device const float4*)(xb1);
             const float4 yh1 = *(device const float4*)(xb1 + 16u);
-            g1 += dot(wgl, yl1) + dot(wgh, yh1);
-            u1 += dot(wul, yl1) + dot(wuh, yh1);
             const float4 yl2 = *(device const float4*)(xb2);
             const float4 yh2 = *(device const float4*)(xb2 + 16u);
-            g2 += dot(wgl, yl2) + dot(wgh, yh2);
-            u2 += dot(wul, yl2) + dot(wuh, yh2);
+            const float4 yl3 = (len > 3u) ? *(device const float4*)(xb3) : float4(0.f);
+            const float4 yh3 = (len > 3u) ? *(device const float4*)(xb3 + 16u) : float4(0.f);
+            const ulong boff = (ulong)b * 136ul;
+            float4 wgl, wgh, wul, wuh;
+            const float dg0 = iq4_xs_dequant_lane(wg_base0 + boff, ib, j0, lut, wgl, wgh);
+            const float du0 = iq4_xs_dequant_lane(wu_base0 + boff, ib, j0, lut, wul, wuh);
+            wgl *= dg0; wgh *= dg0;
+            wul *= du0; wuh *= du0;
+            g00 += dot(wgl, yl0) + dot(wgh, yh0);
+            u00 += dot(wul, yl0) + dot(wuh, yh0);
+            g01 += dot(wgl, yl1) + dot(wgh, yh1);
+            u01 += dot(wul, yl1) + dot(wuh, yh1);
+            g02 += dot(wgl, yl2) + dot(wgh, yh2);
+            u02 += dot(wul, yl2) + dot(wuh, yh2);
             if (len > 3u) {
-                const float4 yl3 = *(device const float4*)(xb3);
-                const float4 yh3 = *(device const float4*)(xb3 + 16u);
-                g3 += dot(wgl, yl3) + dot(wgh, yh3);
-                u3 += dot(wul, yl3) + dot(wuh, yh3);
+                g03 += dot(wgl, yl3) + dot(wgh, yh3);
+                u03 += dot(wul, yl3) + dot(wuh, yh3);
+            }
+            if (ok1) {
+                const float dg1 = iq4_xs_dequant_lane(wg_base1 + boff, ib, j0, lut, wgl, wgh);
+                const float du1 = iq4_xs_dequant_lane(wu_base1 + boff, ib, j0, lut, wul, wuh);
+                wgl *= dg1; wgh *= dg1;
+                wul *= du1; wuh *= du1;
+                g10 += dot(wgl, yl0) + dot(wgh, yh0);
+                u10 += dot(wul, yl0) + dot(wuh, yh0);
+                g11 += dot(wgl, yl1) + dot(wgh, yh1);
+                u11 += dot(wul, yl1) + dot(wuh, yh1);
+                g12 += dot(wgl, yl2) + dot(wgh, yh2);
+                u12 += dot(wul, yl2) + dot(wuh, yh2);
+                if (len > 3u) {
+                    g13 += dot(wgl, yl3) + dot(wgh, yh3);
+                    u13 += dot(wul, yl3) + dot(wuh, yh3);
+                }
             }
             xb0 += DQ_QK_K;
             xb1 += DQ_QK_K;
             xb2 += DQ_QK_K;
             xb3 += DQ_QK_K;
         }
-        const float tg0 = simd_sum(g0) * es_g, tu0 = simd_sum(u0) * es_u;
-        const float tg1 = simd_sum(g1) * es_g, tu1 = simd_sum(u1) * es_u;
-        const float tg2 = simd_sum(g2) * es_g, tu2 = simd_sum(u2) * es_u;
-        if (slid == 0u) {
-            dst[(ulong)r0 * args.n_dim + col_base] = (tg0 / (1.0f + exp(clamp(-tg0, -88.0f, 88.0f)))) * tu0;
-            dst[(ulong)r1 * args.n_dim + col_base] = (tg1 / (1.0f + exp(clamp(-tg1, -88.0f, 88.0f)))) * tu1;
-            dst[(ulong)r2 * args.n_dim + col_base] = (tg2 / (1.0f + exp(clamp(-tg2, -88.0f, 88.0f)))) * tu2;
+        #define EMIT_SWIGLU_C(r_idx, c_idx, gv, uv) do { \
+            const float _tg = simd_sum(gv) * es_g; \
+            const float _tu = simd_sum(uv) * es_u; \
+            if (slid == 0u) { \
+                dst[(ulong)(r_idx) * args.n_dim + (c_idx)] = (_tg / (1.0f + exp(clamp(-_tg, -88.0f, 88.0f)))) * _tu; \
+            } \
+        } while (0)
+        EMIT_SWIGLU_C(r0, col0, g00, u00);
+        EMIT_SWIGLU_C(r1, col0, g01, u01);
+        EMIT_SWIGLU_C(r2, col0, g02, u02);
+        if (len > 3u) EMIT_SWIGLU_C(r3, col0, g03, u03);
+        if (ok1) {
+            EMIT_SWIGLU_C(r0, col1, g10, u10);
+            EMIT_SWIGLU_C(r1, col1, g11, u11);
+            EMIT_SWIGLU_C(r2, col1, g12, u12);
+            if (len > 3u) EMIT_SWIGLU_C(r3, col1, g13, u13);
         }
-        if (len > 3u) {
-            const float tg3 = simd_sum(g3) * es_g, tu3 = simd_sum(u3) * es_u;
-            if (slid == 0u) {
-                dst[(ulong)r3 * args.n_dim + col_base] = (tg3 / (1.0f + exp(clamp(-tg3, -88.0f, 88.0f)))) * tu3;
-            }
-        }
+        #undef EMIT_SWIGLU_C
         return;
     }
 
+    const uint n_cols = ok1 ? 2u : 1u;
     const uint r0 = rmap[0];
     const uint r1 = rmap[1];
     const uint r2 = rmap[2];
@@ -12681,63 +12743,68 @@ kernel void iq4_xs_mm_grouped_gate_up_swiglu_m8_sg(
     const uint r5 = (len > 5u) ? rmap[5] : r0;
     const uint r6 = (len > 6u) ? rmap[6] : r0;
     const uint r7 = (len > 7u) ? rmap[7] : r0;
-    device const float* xb0 = x_base + (ulong)r0 * args.k_dim;
-    device const float* xb1 = x_base + (ulong)r1 * args.k_dim;
-    device const float* xb2 = x_base + (ulong)r2 * args.k_dim;
-    device const float* xb3 = x_base + (ulong)r3 * args.k_dim;
-    device const float* xb4 = x_base + (ulong)r4 * args.k_dim;
-    device const float* xb5 = x_base + (ulong)r5 * args.k_dim;
-    device const float* xb6 = x_base + (ulong)r6 * args.k_dim;
-    device const float* xb7 = x_base + (ulong)r7 * args.k_dim;
-    float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f, g4 = 0.f, g5 = 0.f, g6 = 0.f, g7 = 0.f;
-    float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f, u4 = 0.f, u5 = 0.f, u6 = 0.f, u7 = 0.f;
-    for (uint b = 0u; b < nblocks; ++b) {
-        float4 wgl, wgh, wul, wuh;
-        const float dg = iq4_xs_dequant_lane_const(wg_base + (ulong)b * 136ul, ib, j0, wgl, wgh);
-        const float du = iq4_xs_dequant_lane_const(wu_base + (ulong)b * 136ul, ib, j0, wul, wuh);
-        wgl *= dg; wgh *= dg;
-        wul *= du; wuh *= du;
-        float4 yl, yh;
-        yl = *(device const float4*)(xb0); yh = *(device const float4*)(xb0 + 16u);
-        g0 += dot(wgl, yl) + dot(wgh, yh); u0 += dot(wul, yl) + dot(wuh, yh);
-        yl = *(device const float4*)(xb1); yh = *(device const float4*)(xb1 + 16u);
-        g1 += dot(wgl, yl) + dot(wgh, yh); u1 += dot(wul, yl) + dot(wuh, yh);
-        yl = *(device const float4*)(xb2); yh = *(device const float4*)(xb2 + 16u);
-        g2 += dot(wgl, yl) + dot(wgh, yh); u2 += dot(wul, yl) + dot(wuh, yh);
-        yl = *(device const float4*)(xb3); yh = *(device const float4*)(xb3 + 16u);
-        g3 += dot(wgl, yl) + dot(wgh, yh); u3 += dot(wul, yl) + dot(wuh, yh);
-        yl = *(device const float4*)(xb4); yh = *(device const float4*)(xb4 + 16u);
-        g4 += dot(wgl, yl) + dot(wgh, yh); u4 += dot(wul, yl) + dot(wuh, yh);
-        if (len > 5u) {
-            yl = *(device const float4*)(xb5); yh = *(device const float4*)(xb5 + 16u);
-            g5 += dot(wgl, yl) + dot(wgh, yh); u5 += dot(wul, yl) + dot(wuh, yh);
-        }
-        if (len > 6u) {
-            yl = *(device const float4*)(xb6); yh = *(device const float4*)(xb6 + 16u);
-            g6 += dot(wgl, yl) + dot(wgh, yh); u6 += dot(wul, yl) + dot(wuh, yh);
-        }
-        if (len > 7u) {
-            yl = *(device const float4*)(xb7); yh = *(device const float4*)(xb7 + 16u);
-            g7 += dot(wgl, yl) + dot(wgh, yh); u7 += dot(wul, yl) + dot(wuh, yh);
-        }
-        xb0 += DQ_QK_K; xb1 += DQ_QK_K; xb2 += DQ_QK_K; xb3 += DQ_QK_K;
-        xb4 += DQ_QK_K; xb5 += DQ_QK_K; xb6 += DQ_QK_K; xb7 += DQ_QK_K;
-    }
-    #define EMIT_SWIGLU_ROW(r_idx, gv, uv) do { \
+    #define EMIT_SWIGLU_ROW(r_idx, c_idx, gv, uv) do { \
         const float _tg = simd_sum(gv) * es_g; \
         const float _tu = simd_sum(uv) * es_u; \
         if (slid == 0u) { \
-            dst[(ulong)(r_idx) * args.n_dim + col_base] = (_tg / (1.0f + exp(clamp(-_tg, -88.0f, 88.0f)))) * _tu; \
+            dst[(ulong)(r_idx) * args.n_dim + (c_idx)] = (_tg / (1.0f + exp(clamp(-_tg, -88.0f, 88.0f)))) * _tu; \
         } \
     } while (0)
-    EMIT_SWIGLU_ROW(r0, g0, u0);
-    EMIT_SWIGLU_ROW(r1, g1, u1);
-    EMIT_SWIGLU_ROW(r2, g2, u2);
-    EMIT_SWIGLU_ROW(r3, g3, u3);
-    EMIT_SWIGLU_ROW(r4, g4, u4);
-    if (len > 5u) EMIT_SWIGLU_ROW(r5, g5, u5);
-    if (len > 6u) EMIT_SWIGLU_ROW(r6, g6, u6);
-    if (len > 7u) EMIT_SWIGLU_ROW(r7, g7, u7);
+    for (uint cc = 0u; cc < n_cols; ++cc) {
+        const uint col_c = col0 + cc;
+        device const uchar* wg_c = wg_base0 + (ulong)cc * row_bytes;
+        device const uchar* wu_c = wu_base0 + (ulong)cc * row_bytes;
+        device const float* xb0 = x_base + (ulong)r0 * args.k_dim;
+        device const float* xb1 = x_base + (ulong)r1 * args.k_dim;
+        device const float* xb2 = x_base + (ulong)r2 * args.k_dim;
+        device const float* xb3 = x_base + (ulong)r3 * args.k_dim;
+        device const float* xb4 = x_base + (ulong)r4 * args.k_dim;
+        device const float* xb5 = x_base + (ulong)r5 * args.k_dim;
+        device const float* xb6 = x_base + (ulong)r6 * args.k_dim;
+        device const float* xb7 = x_base + (ulong)r7 * args.k_dim;
+        float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f, g4 = 0.f, g5 = 0.f, g6 = 0.f, g7 = 0.f;
+        float u0 = 0.f, u1 = 0.f, u2 = 0.f, u3 = 0.f, u4 = 0.f, u5 = 0.f, u6 = 0.f, u7 = 0.f;
+        for (uint b = 0u; b < nblocks; ++b) {
+            float4 wgl, wgh, wul, wuh;
+            const float dg = iq4_xs_dequant_lane(wg_c + (ulong)b * 136ul, ib, j0, lut, wgl, wgh);
+            const float du = iq4_xs_dequant_lane(wu_c + (ulong)b * 136ul, ib, j0, lut, wul, wuh);
+            wgl *= dg; wgh *= dg;
+            wul *= du; wuh *= du;
+            float4 yl, yh;
+            yl = *(device const float4*)(xb0); yh = *(device const float4*)(xb0 + 16u);
+            g0 += dot(wgl, yl) + dot(wgh, yh); u0 += dot(wul, yl) + dot(wuh, yh);
+            yl = *(device const float4*)(xb1); yh = *(device const float4*)(xb1 + 16u);
+            g1 += dot(wgl, yl) + dot(wgh, yh); u1 += dot(wul, yl) + dot(wuh, yh);
+            yl = *(device const float4*)(xb2); yh = *(device const float4*)(xb2 + 16u);
+            g2 += dot(wgl, yl) + dot(wgh, yh); u2 += dot(wul, yl) + dot(wuh, yh);
+            yl = *(device const float4*)(xb3); yh = *(device const float4*)(xb3 + 16u);
+            g3 += dot(wgl, yl) + dot(wgh, yh); u3 += dot(wul, yl) + dot(wuh, yh);
+            yl = *(device const float4*)(xb4); yh = *(device const float4*)(xb4 + 16u);
+            g4 += dot(wgl, yl) + dot(wgh, yh); u4 += dot(wul, yl) + dot(wuh, yh);
+            if (len > 5u) {
+                yl = *(device const float4*)(xb5); yh = *(device const float4*)(xb5 + 16u);
+                g5 += dot(wgl, yl) + dot(wgh, yh); u5 += dot(wul, yl) + dot(wuh, yh);
+            }
+            if (len > 6u) {
+                yl = *(device const float4*)(xb6); yh = *(device const float4*)(xb6 + 16u);
+                g6 += dot(wgl, yl) + dot(wgh, yh); u6 += dot(wul, yl) + dot(wuh, yh);
+            }
+            if (len > 7u) {
+                yl = *(device const float4*)(xb7); yh = *(device const float4*)(xb7 + 16u);
+                g7 += dot(wgl, yl) + dot(wgh, yh); u7 += dot(wul, yl) + dot(wuh, yh);
+            }
+            xb0 += DQ_QK_K; xb1 += DQ_QK_K; xb2 += DQ_QK_K; xb3 += DQ_QK_K;
+            xb4 += DQ_QK_K; xb5 += DQ_QK_K; xb6 += DQ_QK_K; xb7 += DQ_QK_K;
+        }
+        EMIT_SWIGLU_ROW(r0, col_c, g0, u0);
+        EMIT_SWIGLU_ROW(r1, col_c, g1, u1);
+        EMIT_SWIGLU_ROW(r2, col_c, g2, u2);
+        EMIT_SWIGLU_ROW(r3, col_c, g3, u3);
+        EMIT_SWIGLU_ROW(r4, col_c, g4, u4);
+        if (len > 5u) EMIT_SWIGLU_ROW(r5, col_c, g5, u5);
+        if (len > 6u) EMIT_SWIGLU_ROW(r6, col_c, g6, u6);
+        if (len > 7u) EMIT_SWIGLU_ROW(r7, col_c, g7, u7);
+    }
     #undef EMIT_SWIGLU_ROW
 }
 
