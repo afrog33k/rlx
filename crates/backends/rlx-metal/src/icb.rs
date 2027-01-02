@@ -7447,7 +7447,13 @@ fn encode_thunk_into_icb(
                     args,
                 );
             }
-            c1.set_compute_pipeline_state(kk.iq4_xs_mm_grouped_gate_up_swiglu_m8_sg.icb());
+            let use_2col = *m > 128;
+            let (pipe, cols_per_tg) = if use_2col {
+                (kk.iq4_xs_mm_grouped_gate_up_swiglu_m8_sg_2col.icb(), 8u64)
+            } else {
+                (kk.iq4_xs_mm_grouped_gate_up_swiglu_m8_sg.icb(), 4u64)
+            };
+            c1.set_compute_pipeline_state(pipe);
             c1.set_kernel_buffer(0, Some(&**arena), 0);
             c1.set_kernel_buffer(1, Some(&**constants_buf), o1 as u64);
             c1.set_kernel_buffer(2, Some(&**w_buf), 0);
@@ -7456,7 +7462,7 @@ fn encode_thunk_into_icb(
             c1.set_kernel_buffer(5, Some(&**su_buf), 0);
             c1.concurrent_dispatch_threadgroups(
                 MTLSize {
-                    width: (*n as u64).div_ceil(8),
+                    width: (*n as u64).div_ceil(cols_per_tg),
                     height: crate::backend::encode::ops::moe_small_max_tiles(
                         *m as usize,
                         *num_experts as usize,

@@ -19943,6 +19943,7 @@ pub struct Kernels {
     pub q4k_mm_grouped_m8_f16: LazyPipeline,
     pub iq4_xs_mm_grouped_m8_sg: LazyPipeline,
     pub iq4_xs_mm_grouped_gate_up_swiglu_m8_sg: LazyPipeline,
+    pub iq4_xs_mm_grouped_gate_up_swiglu_m8_sg_2col: LazyPipeline,
     pub q4k_mm_grouped_m8_sg: LazyPipeline,
     pub q8_0_mm_grouped_f32_sg: LazyPipeline,
     pub nvfp4_mm_grouped_f32_sg: LazyPipeline,
@@ -21115,6 +21116,9 @@ impl Kernels {
             iq4_xs_mm_grouped_m8_sg: pipeline("iq4_xs_mm_grouped_m8_sg"),
             iq4_xs_mm_grouped_gate_up_swiglu_m8_sg: pipeline(
                 "iq4_xs_mm_grouped_gate_up_swiglu_m8_sg",
+            ),
+            iq4_xs_mm_grouped_gate_up_swiglu_m8_sg_2col: pipeline(
+                "iq4_xs_mm_grouped_gate_up_swiglu_m8_sg_2col",
             ),
             q4k_mm_grouped_m8_sg: pipeline("q4k_mm_grouped_m8_sg"),
             q8_0_mm_grouped_f32_sg: pipeline("q8_0_mm_grouped_f32_sg"),

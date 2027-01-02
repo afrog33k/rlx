@@ -10423,7 +10423,13 @@ pub(crate) fn encode_moe_iq4xs_gate_up_swiglu(
         sorted_at,
         tile_at,
     };
-    enc.set_compute_pipeline_state(&k.iq4_xs_mm_grouped_gate_up_swiglu_m8_sg);
+    let use_2col = m > 128;
+    let (pipe, cols_per_tg) = if use_2col {
+        (&k.iq4_xs_mm_grouped_gate_up_swiglu_m8_sg_2col, 8u64)
+    } else {
+        (&k.iq4_xs_mm_grouped_gate_up_swiglu_m8_sg, 4u64)
+    };
+    enc.set_compute_pipeline_state(pipe);
     enc.set_buffer(0, Some(buffer), 0);
     enc.set_bytes(
         1,
@@ -10436,7 +10442,7 @@ pub(crate) fn encode_moe_iq4xs_gate_up_swiglu(
     enc.set_buffer(5, Some(su_buf), 0);
     enc.dispatch_thread_groups(
         crate::mtl::MTLSize {
-            width: (n as u64).div_ceil(8),
+            width: (n as u64).div_ceil(cols_per_tg),
             height: moe_small_max_tiles(m, num_experts),
             depth: 1,
         },
