@@ -152,6 +152,8 @@ struct Qwen4KvQ8AttendArgs {
     uint is_int8;
     uint max_cells;
     uint scale_bits;
+    uint batch;
+    uint past_cap;
 };
 
 constant uint Q4M_GDN_MAX_N = 128u;
@@ -3513,7 +3515,7 @@ kernel void qwen4_kv_quantize_q8(
 template <int EPL>
 inline void rlx_qwen4_kv_attend_partial(
     device uchar* base,
-    constant Qwen4KvQ8AttendArgs& args,
+    thread const Qwen4KvQ8AttendArgs& args,
     float scale,
     uint row,
     uint lane,
@@ -3651,7 +3653,7 @@ inline void rlx_qwen4_kv_attend_partial(
 template <int EPL>
 inline void rlx_qwen4_kv_attend_row(
     device uchar* base,
-    constant Qwen4KvQ8AttendArgs& args,
+    thread const Qwen4KvQ8AttendArgs& args,
     float scale,
     uint row,
     uint lane
@@ -3675,7 +3677,7 @@ inline void rlx_qwen4_kv_attend_row(
 template <int EPL>
 inline void rlx_qwen4_kv_attend_split_row(
     device uchar* base,
-    constant Qwen4KvQ8AttendArgs& args,
+    thread const Qwen4KvQ8AttendArgs& args,
     float scale,
     uint row,
     uint group,
@@ -3746,7 +3748,7 @@ inline void rlx_qwen4_kv_attend_split_row(
 
 inline void rlx_qwen4_kv_attend_partial_hd256(
     device uchar* base,
-    constant Qwen4KvQ8AttendArgs& args,
+    thread const Qwen4KvQ8AttendArgs& args,
     float scale,
     uint row,
     uint lane,
@@ -3863,7 +3865,7 @@ inline void rlx_qwen4_kv_attend_partial_hd256(
 
 inline void rlx_qwen4_kv_attend_row_hd256(
     device uchar* base,
-    constant Qwen4KvQ8AttendArgs& args,
+    thread const Qwen4KvQ8AttendArgs& args,
     float scale,
     uint row,
     uint lane
@@ -3882,7 +3884,7 @@ inline void rlx_qwen4_kv_attend_row_hd256(
 
 inline void rlx_qwen4_kv_attend_split_row_hd256(
     device uchar* base,
-    constant Qwen4KvQ8AttendArgs& args,
+    thread const Qwen4KvQ8AttendArgs& args,
     float scale,
     uint row,
     uint group,
@@ -3950,7 +3952,7 @@ inline void rlx_qwen4_kv_attend_split_row_hd256(
 
 inline void rlx_qwen4_kv_attend_partial_hd256_gqa4(
     device uchar* base,
-    constant Qwen4KvQ8AttendArgs& args,
+    thread const Qwen4KvQ8AttendArgs& args,
     float scale,
     uint row4,
     uint lane,
@@ -4086,6 +4088,41 @@ inline void rlx_qwen4_kv_attend_partial_hd256_gqa4(
     }
 }
 
+inline Qwen4KvQ8AttendArgs rlx_qwen4_kv_attend_slice(
+    constant Qwen4KvQ8AttendArgs& args,
+    uint b
+) {
+    Qwen4KvQ8AttendArgs a = args;
+    if (b == 0u) return a;
+    const ulong q_slot = ulong(a.seq_q) * ulong(a.heads) * ulong(a.head_dim) * 4ul;
+    a.q_byte_off += ulong(b) * q_slot;
+    a.out_byte_off += ulong(b) * q_slot;
+    a.ctrl_byte_off += ulong(b) * 8ul;
+    if (a.has_qsa != 0u) {
+        a.sel_byte_off += ulong(b) * ulong(a.seq_q) * ulong(a.sel_stride) * 4ul;
+    }
+    if (a.is_int8 == 0u) {
+        const ulong kv_slot = ulong(a.past_cap) * ulong(a.n_kv) * ulong(a.head_dim) * 4ul;
+        const ulong new_slot = ulong(a.seq_q) * ulong(a.n_kv) * ulong(a.head_dim) * 4ul;
+        a.past_k_byte_off += ulong(b) * kv_slot;
+        a.past_v_byte_off += ulong(b) * kv_slot;
+        a.k_aux_byte_off += ulong(b) * new_slot;
+        a.v_aux_byte_off += ulong(b) * new_slot;
+    } else {
+        const ulong groups = ulong(a.head_dim) / max(1ul, ulong(a.group_size));
+        const ulong kv_q_slot = ulong(a.past_cap) * ulong(a.n_kv) * ulong(a.head_dim);
+        const ulong kv_s_slot = ulong(a.past_cap) * ulong(a.n_kv) * groups * 4ul;
+        const ulong q_blk = ((ulong(a.seq_q) * ulong(a.n_kv) * ulong(a.head_dim) + 15ul) / 16ul) * 16ul;
+        const ulong s_blk = ((ulong(a.seq_q) * ulong(a.n_kv) * groups * 2ul + 15ul) / 16ul) * 16ul;
+        a.past_k_byte_off += ulong(b) * kv_q_slot;
+        a.past_v_byte_off += ulong(b) * kv_q_slot;
+        a.k_aux_byte_off += ulong(b) * kv_s_slot;
+        a.v_aux_byte_off += ulong(b) * kv_s_slot;
+        a.stage_byte_off += ulong(b) * (2ul * q_blk + 2ul * s_blk);
+    }
+    return a;
+}
+
 kernel void qwen4_kv_attend_q8_warp(
     device uchar* arena                    [[buffer(0)]],
     constant Qwen4KvQ8AttendArgs& args     [[buffer(1)]],
@@ -4093,25 +4130,30 @@ kernel void qwen4_kv_attend_q8_warp(
     uint tid                               [[thread_index_in_threadgroup]],
     uint3 tgsize                           [[threads_per_threadgroup]]
 ) {
-    if (args.head_dim > 512u) {
+    const uint b = tgpig.y;
+    if (b >= max(1u, args.batch)) {
         return;
     }
-    float scale = as_type<float>(args.scale_bits);
+    const Qwen4KvQ8AttendArgs a = rlx_qwen4_kv_attend_slice(args, b);
+    if (a.head_dim > 512u) {
+        return;
+    }
+    float scale = as_type<float>(a.scale_bits);
     uint group = tid / QSA_LANES;
     uint lane = tid % QSA_LANES;
     uint groups_per_block = tgsize.x / QSA_LANES;
     uint row = tgpig.x * groups_per_block + group;
-    if (row >= args.heads * args.seq_q) {
+    if (row >= a.heads * a.seq_q) {
         return;
     }
 
-    if (args.head_dim == 256u && (args.is_int8 == 0u || args.group_size == 64u)) {
-        rlx_qwen4_kv_attend_row_hd256(arena, args, scale, row, lane);
-    } else if (args.head_dim <= 32u)  { rlx_qwen4_kv_attend_row<1>(arena, args, scale, row, lane); }
-    else if (args.head_dim <= 64u)  { rlx_qwen4_kv_attend_row<2>(arena, args, scale, row, lane); }
-    else if (args.head_dim <= 128u) { rlx_qwen4_kv_attend_row<4>(arena, args, scale, row, lane); }
-    else if (args.head_dim <= 256u) { rlx_qwen4_kv_attend_row<8>(arena, args, scale, row, lane); }
-    else                            { rlx_qwen4_kv_attend_row<16>(arena, args, scale, row, lane); }
+    if (a.head_dim == 256u && (a.is_int8 == 0u || a.group_size == 64u)) {
+        rlx_qwen4_kv_attend_row_hd256(arena, a, scale, row, lane);
+    } else if (a.head_dim <= 32u)  { rlx_qwen4_kv_attend_row<1>(arena, a, scale, row, lane); }
+    else if (a.head_dim <= 64u)  { rlx_qwen4_kv_attend_row<2>(arena, a, scale, row, lane); }
+    else if (a.head_dim <= 128u) { rlx_qwen4_kv_attend_row<4>(arena, a, scale, row, lane); }
+    else if (a.head_dim <= 256u) { rlx_qwen4_kv_attend_row<8>(arena, a, scale, row, lane); }
+    else                         { rlx_qwen4_kv_attend_row<16>(arena, a, scale, row, lane); }
 }
 
 kernel void qwen4_kv_attend_q8_split(
@@ -4122,25 +4164,30 @@ kernel void qwen4_kv_attend_q8_split(
     uint3 tgsize                           [[threads_per_threadgroup]]
 ) {
     threadgroup float smem[2064];
-    if (args.head_dim > 512u) {
+    const uint b = tgpig.y;
+    if (b >= max(1u, args.batch)) {
         return;
     }
-    float scale = as_type<float>(args.scale_bits);
+    const Qwen4KvQ8AttendArgs a = rlx_qwen4_kv_attend_slice(args, b);
+    if (a.head_dim > 512u) {
+        return;
+    }
+    float scale = as_type<float>(a.scale_bits);
     uint row = tgpig.x;
-    if (row >= args.heads * args.seq_q) {
+    if (row >= a.heads * a.seq_q) {
         return;
     }
     uint group = tid / QSA_LANES;
     uint lane = tid % QSA_LANES;
     uint groups = tgsize.x / QSA_LANES;
 
-    if (args.head_dim == 256u && (args.is_int8 == 0u || args.group_size == 64u)) {
-        rlx_qwen4_kv_attend_split_row_hd256(arena, args, scale, row, group, lane, groups, tid, tgsize.x, smem);
-    } else if (args.head_dim <= 32u)  { rlx_qwen4_kv_attend_split_row<1>(arena, args, scale, row, group, lane, groups, tid, tgsize.x, smem); }
-    else if (args.head_dim <= 64u)  { rlx_qwen4_kv_attend_split_row<2>(arena, args, scale, row, group, lane, groups, tid, tgsize.x, smem); }
-    else if (args.head_dim <= 128u) { rlx_qwen4_kv_attend_split_row<4>(arena, args, scale, row, group, lane, groups, tid, tgsize.x, smem); }
-    else if (args.head_dim <= 256u) { rlx_qwen4_kv_attend_split_row<8>(arena, args, scale, row, group, lane, groups, tid, tgsize.x, smem); }
-    else                            { rlx_qwen4_kv_attend_split_row<16>(arena, args, scale, row, group, lane, groups, tid, tgsize.x, smem); }
+    if (a.head_dim == 256u && (a.is_int8 == 0u || a.group_size == 64u)) {
+        rlx_qwen4_kv_attend_split_row_hd256(arena, a, scale, row, group, lane, groups, tid, tgsize.x, smem);
+    } else if (a.head_dim <= 32u)  { rlx_qwen4_kv_attend_split_row<1>(arena, a, scale, row, group, lane, groups, tid, tgsize.x, smem); }
+    else if (a.head_dim <= 64u)  { rlx_qwen4_kv_attend_split_row<2>(arena, a, scale, row, group, lane, groups, tid, tgsize.x, smem); }
+    else if (a.head_dim <= 128u) { rlx_qwen4_kv_attend_split_row<4>(arena, a, scale, row, group, lane, groups, tid, tgsize.x, smem); }
+    else if (a.head_dim <= 256u) { rlx_qwen4_kv_attend_split_row<8>(arena, a, scale, row, group, lane, groups, tid, tgsize.x, smem); }
+    else                         { rlx_qwen4_kv_attend_split_row<16>(arena, a, scale, row, group, lane, groups, tid, tgsize.x, smem); }
 }
 
 kernel void qwen4_kv_attend_q8_warp_gqa4(
@@ -4150,15 +4197,20 @@ kernel void qwen4_kv_attend_q8_warp_gqa4(
     uint tid                               [[thread_index_in_threadgroup]],
     uint3 tgsize                           [[threads_per_threadgroup]]
 ) {
-    if (args.head_dim != 256u || args.heads == 0u || (args.heads % 4u) != 0u) {
+    const uint b = tgpig.y;
+    if (b >= max(1u, args.batch)) {
         return;
     }
-    float scale = as_type<float>(args.scale_bits);
+    const Qwen4KvQ8AttendArgs a = rlx_qwen4_kv_attend_slice(args, b);
+    if (a.head_dim != 256u || a.heads == 0u || (a.heads % 4u) != 0u) {
+        return;
+    }
+    float scale = as_type<float>(a.scale_bits);
     uint group = tid / QSA_LANES;
     uint lane = tid % QSA_LANES;
     uint groups_per_block = tgsize.x / QSA_LANES;
     uint row4 = tgpig.x * groups_per_block + group;
-    if (row4 >= (args.heads / 4u) * args.seq_q) {
+    if (row4 >= (a.heads / 4u) * a.seq_q) {
         return;
     }
 
@@ -4166,14 +4218,14 @@ kernel void qwen4_kv_attend_q8_warp_gqa4(
     float m[4], l[4];
     uint qi, h_base;
     rlx_qwen4_kv_attend_partial_hd256_gqa4(
-        arena, args, scale, row4, lane, 0u, args.max_cells, o0, o1, m, l, qi, h_base
+        arena, a, scale, row4, lane, 0u, a.max_cells, o0, o1, m, l, qi, h_base
     );
 
     #pragma unroll
     for (uint qh = 0u; qh < 4u; ++qh) {
         float inv_l = (l[qh] > 0.0f) ? (1.0f / l[qh]) : 0.0f;
-        uint o_base = (qi * args.heads + h_base + qh) * 256u;
-        device packed_float4* out4 = (device packed_float4*)(arena + args.out_byte_off + ulong(o_base + lane * 8u) * 4ul);
+        uint o_base = (qi * a.heads + h_base + qh) * 256u;
+        device packed_float4* out4 = (device packed_float4*)(arena + a.out_byte_off + ulong(o_base + lane * 8u) * 4ul);
         out4[0] = packed_float4(o0[qh] * inv_l);
         out4[1] = packed_float4(o1[qh] * inv_l);
     }
@@ -4187,29 +4239,34 @@ kernel void qwen4_kv_attend_q8_split_gqa4(
     uint3 tgsize                           [[threads_per_threadgroup]]
 ) {
     threadgroup float smem[2064];
-    if (args.head_dim != 256u || args.heads == 0u || (args.heads % 4u) != 0u) {
+    const uint b = tgpig.y;
+    if (b >= max(1u, args.batch)) {
+        return;
+    }
+    const Qwen4KvQ8AttendArgs a = rlx_qwen4_kv_attend_slice(args, b);
+    if (a.head_dim != 256u || a.heads == 0u || (a.heads % 4u) != 0u) {
         return;
     }
     uint row4 = tgpig.x;
-    if (row4 >= (args.heads / 4u) * args.seq_q) {
+    if (row4 >= (a.heads / 4u) * a.seq_q) {
         return;
     }
-    float scale = as_type<float>(args.scale_bits);
+    float scale = as_type<float>(a.scale_bits);
     uint group = tid / QSA_LANES;
     uint lane = tid % QSA_LANES;
     uint groups = tgsize.x / QSA_LANES;
 
-    uint qi_ctrl = row4 % args.seq_q;
-    device const float* ctrl = (device const float*)(arena + args.ctrl_byte_off);
+    uint qi_ctrl = row4 % a.seq_q;
+    device const float* ctrl = (device const float*)(arena + a.ctrl_byte_off);
     uint pos_0 = uint(ctrl[0] + 0.5f);
     uint real_len = uint(ctrl[1] + 0.5f);
-    if (real_len > args.seq_q) {
-        real_len = args.seq_q;
+    if (real_len > a.seq_q) {
+        real_len = a.seq_q;
     }
-    device const uint* sel_row = (device const uint*)(arena + args.sel_byte_off) + qi_ctrl * args.sel_stride;
-    uint n_sel = (qi_ctrl < real_len) ? ((args.has_qsa != 0u) ? sel_row[0] : (pos_0 + qi_ctrl + 1u)) : 0u;
-    if (n_sel > args.max_cells) {
-        n_sel = args.max_cells;
+    device const uint* sel_row = (device const uint*)(arena + a.sel_byte_off) + qi_ctrl * a.sel_stride;
+    uint n_sel = (qi_ctrl < real_len) ? ((a.has_qsa != 0u) ? sel_row[0] : (pos_0 + qi_ctrl + 1u)) : 0u;
+    if (n_sel > a.max_cells) {
+        n_sel = a.max_cells;
     }
     uint chunk = (n_sel + groups - 1u) / groups;
     uint j_begin = min(group * chunk, n_sel);
@@ -4219,13 +4276,13 @@ kernel void qwen4_kv_attend_q8_split_gqa4(
     float m[4], l[4];
     uint qi, h_base;
     rlx_qwen4_kv_attend_partial_hd256_gqa4(
-        arena, args, scale, row4, lane, j_begin, j_end, o0, o1, m, l, qi, h_base
+        arena, a, scale, row4, lane, j_begin, j_end, o0, o1, m, l, qi, h_base
     );
 
     threadgroup float* s_m = smem;
     threadgroup float* s_l = smem + groups;
     threadgroup float* s_o = smem + 2u * groups;
-    device float* out_f32 = (device float*)(arena + args.out_byte_off);
+    device float* out_f32 = (device float*)(arena + a.out_byte_off);
 
     for (uint qh = 0u; qh < 4u; ++qh) {
         if (lane == 0u) {
@@ -4246,7 +4303,7 @@ kernel void qwen4_kv_attend_q8_split_gqa4(
             l_all += w * s_l[g];
         }
         float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
-        uint o_base = (qi * args.heads + h_base + qh) * 256u;
+        uint o_base = (qi * a.heads + h_base + qh) * 256u;
         for (uint d = tid; d < 256u; d += tgsize.x) {
             float acc = 0.0f;
             for (uint g = 0u; g < groups; ++g) {

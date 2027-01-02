@@ -221,6 +221,8 @@ pub struct Qwen4KvQ8AttendArgs {
     pub is_int8: u32,
     pub max_cells: u32,
     pub scale_bits: u32,
+    pub batch: u32,
+    pub past_cap: u32,
 }
 
 /// Select `qwen4_kv_attend_q8_split` over `qwen4_kv_attend_q8_warp` for long-context decode/verify.

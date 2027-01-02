@@ -5625,6 +5625,7 @@ fn encode_thunk_into_icb(
                 args.group_size,
                 args.is_int8,
             );
+            let batch_h = args.batch.max(1) as u64;
             if use_split && use_gqa4 && args.seq_q >= 4 {
                 let total_rows4 = (args.heads / 4) * args.seq_q;
                 cmd.set_compute_pipeline_state(&k.qwen4_kv_attend_q8_split_gqa4);
@@ -5633,7 +5634,7 @@ fn encode_thunk_into_icb(
                 cmd.concurrent_dispatch_threadgroups(
                     MTLSize {
                         width: total_rows4 as u64,
-                        height: 1,
+                        height: batch_h,
                         depth: 1,
                     },
                     MTLSize {
@@ -5650,7 +5651,7 @@ fn encode_thunk_into_icb(
                 cmd.concurrent_dispatch_threadgroups(
                     MTLSize {
                         width: total_rows as u64,
-                        height: 1,
+                        height: batch_h,
                         depth: 1,
                     },
                     MTLSize {
@@ -5667,7 +5668,7 @@ fn encode_thunk_into_icb(
                 cmd.concurrent_dispatch_threadgroups(
                     MTLSize {
                         width: (total_rows4 as u64).div_ceil(4),
-                        height: 1,
+                        height: batch_h,
                         depth: 1,
                     },
                     MTLSize {
@@ -5683,7 +5684,7 @@ fn encode_thunk_into_icb(
                 cmd.concurrent_dispatch_threadgroups(
                     MTLSize {
                         width: (total_rows as u64).div_ceil(4),
-                        height: 1,
+                        height: batch_h,
                         depth: 1,
                     },
                     MTLSize {

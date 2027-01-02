@@ -4601,7 +4601,8 @@ pub(crate) fn hazard_io(
         stage_bytes,
     } = t
     {
-        let q_bytes = args.seq_q as usize * args.heads as usize * args.head_dim as usize * 4;
+        let batch = args.batch.max(1) as usize;
+        let q_bytes = batch * args.seq_q as usize * args.heads as usize * args.head_dim as usize * 4;
         let o_bytes = q_bytes;
         let mut reads = vec![
             ByteRange::new(args.q_byte_off as usize, q_bytes),
@@ -4609,7 +4610,7 @@ pub(crate) fn hazard_io(
             ByteRange::new(args.past_v_byte_off as usize, *past_kv_bytes),
             ByteRange::new(args.k_aux_byte_off as usize, *aux_bytes),
             ByteRange::new(args.v_aux_byte_off as usize, *aux_bytes),
-            ByteRange::new(args.ctrl_byte_off as usize, 16),
+            ByteRange::new(args.ctrl_byte_off as usize, (batch * 8).max(16)),
         ];
         if args.is_int8 != 0 && *stage_bytes > 0 {
             reads.push(ByteRange::new(args.stage_byte_off as usize, *stage_bytes));
@@ -4617,7 +4618,7 @@ pub(crate) fn hazard_io(
         if args.has_qsa != 0 {
             reads.push(ByteRange::new(
                 args.sel_byte_off as usize,
-                args.seq_q as usize * args.sel_stride as usize * 4,
+                batch * args.seq_q as usize * args.sel_stride as usize * 4,
             ));
         }
         return Some((

@@ -5421,6 +5421,16 @@ impl ThunkSchedule {
                     let is_int8 = u32::from_le_bytes(attrs[28..32].try_into().unwrap());
                     let max_cells = u32::from_le_bytes(attrs[32..36].try_into().unwrap());
                     let scale_bits = u32::from_le_bytes(attrs[36..40].try_into().unwrap());
+                    let batch = if attrs.len() >= 48 {
+                        u32::from_le_bytes(attrs[40..44].try_into().unwrap()).max(1)
+                    } else {
+                        1
+                    };
+                    let past_cap = if attrs.len() >= 48 {
+                        u32::from_le_bytes(attrs[44..48].try_into().unwrap())
+                    } else {
+                        0
+                    };
                     let node_bytes = |nid: rlx_ir::NodeId| -> usize {
                         let n = graph.node(nid);
                         n.shape.num_elements().unwrap_or(0) * n.shape.dtype().size_bytes().max(1)
@@ -5446,6 +5456,8 @@ impl ThunkSchedule {
                             is_int8,
                             max_cells,
                             scale_bits,
+                            batch,
+                            past_cap,
                         },
                         past_kv_bytes: node_bytes(node.inputs[1]),
                         aux_bytes: node_bytes(node.inputs[3]),

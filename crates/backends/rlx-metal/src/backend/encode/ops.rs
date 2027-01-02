@@ -11893,6 +11893,7 @@ pub(crate) fn encode_qwen4_kv_q8_attend(
         args.group_size,
         args.is_int8,
     );
+    let batch_h = args.batch.max(1) as u64;
     if use_split && use_gqa4 && args.seq_q >= 4 {
         let total_rows4 = (args.heads / 4) * args.seq_q;
         enc.set_compute_pipeline_state(&k.qwen4_kv_attend_q8_split_gqa4);
@@ -11905,7 +11906,7 @@ pub(crate) fn encode_qwen4_kv_q8_attend(
         enc.dispatch_thread_groups(
             crate::mtl::MTLSize {
                 width: total_rows4 as u64,
-                height: 1,
+                height: batch_h,
                 depth: 1,
             },
             crate::mtl::MTLSize {
@@ -11926,7 +11927,7 @@ pub(crate) fn encode_qwen4_kv_q8_attend(
         enc.dispatch_thread_groups(
             crate::mtl::MTLSize {
                 width: total_rows as u64,
-                height: 1,
+                height: batch_h,
                 depth: 1,
             },
             crate::mtl::MTLSize {
@@ -11947,7 +11948,7 @@ pub(crate) fn encode_qwen4_kv_q8_attend(
         enc.dispatch_thread_groups(
             crate::mtl::MTLSize {
                 width: (total_rows4 as u64).div_ceil(4),
-                height: 1,
+                height: batch_h,
                 depth: 1,
             },
             crate::mtl::MTLSize {
@@ -11967,7 +11968,7 @@ pub(crate) fn encode_qwen4_kv_q8_attend(
         enc.dispatch_thread_groups(
             crate::mtl::MTLSize {
                 width: (total_rows as u64).div_ceil(4),
-                height: 1,
+                height: batch_h,
                 depth: 1,
             },
             crate::mtl::MTLSize {
